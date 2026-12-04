@@ -5403,16 +5403,48 @@ entries left in `log.jsonl` are dropped by their index on reload.
   stream is one blob, so a FULL report still reads the blob
   whole — and the scope: there is no radix tree, so no
   `radix-tree-keys` / `radix-tree-nodes`.
+- **Non-voting learners** — since v0.93.0 `add-learner server_id
+  host:port` (`add-learner` / `remove-learner` on the CLI, or the
+  `add_learner` / `remove_learner` client ops on the wire) adds a
+  server as a learner: it catches up through
+  replication like a server being added — the leader replicates
+  the log to it and waits for it to catch up before committing
+  the one `add_learner` entry — and it serves stale reads from
+  its follower lease like any other follower, but it never votes
+  (RequestVote and RequestPreVote are refused outright, with no
+  term bump), never stands for election (its timer loop never
+  times out into one), and is never counted toward a quorum: the
+  learner set is kept out of the voting config, and every quorum
+  check — commit, election, lease, leadership confirmation —
+  intersects with the voting config(s), so a learner's ack can
+  never commit an entry or elect a leader. The learner set rides
+  meta.json, snapshot.json, and InstallSnapshot payloads like the
+  config, so a learner survives restarts and a node catching up
+  through a snapshot adopts the learner set it was written with;
+  a removed learner keeps receiving replication until it has
+  applied its own removal, like a removed voter, and the
+  membership status reports the learners alongside the config
+  (`membership-status` prints them as `learners (non-voting)`).
+  A learner add is not a voting change, so it needs no joint
+  consensus and runs independently of voting membership changes;
+  a server that is a learner cannot be added as a voter until it
+  is removed as a learner first, and a server that becomes a
+  voter stops being a learner. `tests/test_learner.py` proves
+  it: the learner catches up and replicates, the voting config
+  stays three nodes, a learner's vote rounds are refused, a new
+  leader is elected from the voters alone after the old one dies,
+  a write with only the leader and the learner up times out
+  instead of committing, a stale read is served from the learner,
+  removal drops it everywhere and stops replication to it, and
+  restart and snapshot catch-up both keep it a learner. The
+  honest limit is the promotion: there is no learner-to-voter
+  step yet — warming a node up and then promoting it still takes
+  a remove-learner followed by an add-server, with the catch-up
+  run twice.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: XINFO is now complete in all four
-  forms (STREAM, GROUPS, CONSUMERS, FULL), and the stream surface
-  is otherwise covered too (XADD with inline trim and NOMKSTREAM,
-  XRANGE / XREVRANGE, XTRIM with KEEPREF / DELREF / ACKED, XDEL,
-  XREADGROUP with BLOCK / NOACK / CLAIM, XAUTOCLAIM, XPENDING,
-  XGROUP CREATE / SETID / DESTROY / DELCONSUMER /
-  CREATECONSUMER), so the next real thing is a Raft surface:
-  a non-voting learner — a server that catches up through
-  replication and serves stale reads but never votes or stands
-  for election, so a new node can warm up before it joins the
-  voting config.
+  by the next run — candidate: the learner's missing step is
+  promotion — a single joint transition that moves a caught-up
+  learner into the voting config without removing it and
+  re-adding it — or, on the data surface, the next Redis type
+  after streams and hashes: a sorted set.

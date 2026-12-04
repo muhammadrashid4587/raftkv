@@ -436,6 +436,25 @@ class RaftNode:
         # but not yet in self.config (so they cannot vote or count
         # toward commit). Cleared when the add's config entry commits.
         self._non_voting: set[str] = set()
+        # Learners (non-voting members, since v0.93.0): servers that
+        # receive replication and serve stale reads but never vote,
+        # never stand for election, and are never counted toward a
+        # quorum. ``learners`` is the learner set, mapped to its
+        # address (this node's own address is None until start()
+        # records it) — the same shape as ``config``, and persisted
+        # the same way (meta.json, snapshot.json, log entries), so a
+        # learner survives restarts and a node that installs a
+        # snapshot adopts the learner set it was written with. A
+        # learner is deliberately NOT in ``config``: every quorum
+        # check intersects with the voting config(s), so keeping
+        # learners out of it is what keeps them out of commit,
+        # election, lease, and leadership-confirmation quorums.
+        # ``_learner_removal_pending`` mirrors ``_removal_pending``:
+        # peer -> index of the remove_learner entry, so the leader
+        # keeps replicating to a removed learner until it has applied
+        # its own removal instead of cutting it off mid-transfer.
+        self.learners: dict[str, tuple[str, int] | None] = {}
+        self._learner_removal_pending: dict[str, int] = {}
         # The membership change currently being driven by this leader,
         # {"op", "server_id", "index" (or None until appended)} — or
         # None. Only one change at a time: a second request is rejected
@@ -641,6 +660,7 @@ class RaftNode:
     def _load_persistent_state(self) -> None:
         meta_config = False
         meta_joint = False
+        meta_learners = False
         removed_from_meta: bool | None = None
         was_member_from_meta: bool | None = None
         meta_exists = self._meta_path.exists()
@@ -670,6 +690,16 @@ class RaftNode:
             if "joint_new" in meta:
                 meta_joint = True
                 self._joint_new = _config_dict_of(meta["joint_new"])
+            # The learner set as of the last applied prefix, same
+            # newest-first rule as the config: meta.json written
+            # before learners existed has no "learners" key, so the
+            # snapshot's set (or none) stands.
+            if meta.get("learners") is not None:
+                meta_learners = True
+                self.learners = {
+                    str(mid): (tuple(addr) if addr else None)
+                    for mid, addr in meta["learners"]
+                }
         # The snapshot comes first: it defines the state machine's
         # starting point and which log indices are already covered.
         if self._snapshot_path.exists():
@@ -712,6 +742,14 @@ class RaftNode:
             # (newer) already supplied one above.
             if snap.get("joint_new") is not None and not meta_joint:
                 self._joint_new = _config_dict_of(snap["joint_new"])
+            # The learner set as of the snapshot, unless meta.json
+            # (newer) already supplied one above. Snapshots written
+            # before learners existed carry no "learners" key.
+            if snap.get("learners") is not None and not meta_learners:
+                self.learners = {
+                    str(mid): (tuple(addr) if addr else None)
+                    for mid, addr in snap["learners"]
+                }
         # The address book follows the config: every voting member
         # except this node. A stale --peers list on the command line
         # cannot resurrect a removed server, and a server added since
@@ -775,6 +813,10 @@ class RaftNode:
             # otherwise): a restart mid-transition resumes in joint
             # phase instead of forgetting the change halfway.
             "joint_new": self._joint_list(),
+            # The learner set (see __init__): a restart of a learner
+            # comes back a learner, and a restart of any other node
+            # keeps knowing who the learners are.
+            "learners": self._learners_list(),
             # Removal and membership (see _is_removed): a restart of
             # a removed node stays removed, and a joining server
             # that restarts mid-add comes back not-removed.
@@ -871,6 +913,9 @@ class RaftNode:
             # taken mid-transition carries it, so a follower that
             # installs the snapshot resumes in joint phase.
             "joint_new": self._joint_list(),
+            # The learner set, so a node that installs this snapshot
+            # adopts it (see _install_snapshot_payload).
+            "learners": self._learners_list(),
             # The dedup table as [client_id, request_id, result]
             # triples: a CAS result is part of the reply a retry must
             # get back, so it rides in the snapshot with the key.
@@ -908,6 +953,18 @@ class RaftNode:
         """The voting config as JSON: [[id, [host, port] | null], ...]
         in sorted id order, so meta.json and snapshot.json agree."""
         return _config_list_of(self.config)
+
+    def _learners_list(self) -> list:
+        """The learner set as JSON, same shape and ordering as
+        _config_list, so meta.json and snapshot.json agree."""
+        return _config_list_of(self.learners)
+
+    def _is_learner(self) -> bool:
+        """True if this node is a non-voting learner: it receives
+        replication and serves stale reads, but it has no vote to
+        give and must never stand for election. A learner is not in
+        the voting config by construction (see __init__)."""
+        return self.id in self.learners
 
     def _joint_list(self) -> list | None:
         """C-new as JSON while a joint transition is in flight, else
@@ -957,15 +1014,17 @@ class RaftNode:
 
     def _rebuild_peers_from_config(self) -> None:
         """Reset the address book from the voting config (every member
-        except this node). Non-voting catch-up peers are re-added by
-        the leader when it drives an add; a plain restart never
-        resurrects a removed server from a stale --peers list. During
-        a joint transition the address book is the union of both
-        configs: the leader must replicate to every server in either
-        one, including a server being added (in C-new only) and a
-        server being removed (in C-old only)."""
+        except this node), plus the learner set: the leader must
+        replicate to learners too. Non-voting catch-up peers are
+        re-added by the leader when it drives an add; a plain restart
+        never resurrects a removed server from a stale --peers list.
+        During a joint transition the address book is the union of
+        both configs: the leader must replicate to every server in
+        either one, including a server being added (in C-new only) and
+        a server being removed (in C-old only)."""
         members = dict(self._joint_new or {})
         members.update(self.config)
+        members.update(self.learners)
         self.peers = {mid: addr for mid, addr in members.items()
                       if mid != self.id and addr is not None}
 
@@ -1035,9 +1094,15 @@ class RaftNode:
             for mid in new_config:
                 if mid not in old_config:
                     self._non_voting.discard(mid)
+                    # A server that becomes a voter stops being a
+                    # learner: the two sets are disjoint by
+                    # construction, and a voter must never hit the
+                    # learner vote/election guards.
+                    self.learners.pop(mid, None)
             for mid in old_config:
                 if mid not in new_config:
                     self._non_voting.discard(mid)
+                    self.learners.pop(mid, None)
                     self._apply_removal(mid, old_config)
         elif op == "add_server":
             addr = command.get("addr")
@@ -1045,10 +1110,48 @@ class RaftNode:
             if server_id != self.id and addr is not None:
                 self.peers[server_id] = tuple(addr)
             self._non_voting.discard(server_id)
+            self.learners.pop(server_id, None)
         elif op == "remove_server":
             self.config.pop(server_id, None)
             self._non_voting.discard(server_id)
+            self.learners.pop(server_id, None)
             self._apply_removal(server_id)
+        elif op == "add_learner":
+            # A learner joins the learner set, not the voting config:
+            # it gets replicated to (it is in self.peers) but never
+            # votes and never counts toward a quorum — see __init__.
+            # A server the leader first meets through this entry has
+            # no leader state yet: replicate the whole log to it from
+            # index 1, like a joint entry does for a new server.
+            # A voting member (or one mid-transition in C-new) can
+            # never be a learner: an add_learner entry that raced a
+            # voting add is ignored here, deterministically on every
+            # node, so the sets stay disjoint. The one node whose
+            # config cannot be trusted for that check is the learner
+            # itself: a fresh node's constructor config still names
+            # itself a voter until a config entry corrects it, so the
+            # entry naming it a learner is authoritative for it — it
+            # drops itself from its own config view. A voting change
+            # for the same server ordered after this entry still wins:
+            # its final_config adopts C-new and pops the server from
+            # the learner set.
+            if server_id == self.id:
+                self.config.pop(self.id, None)
+            elif (server_id in self.config
+                    or (self._joint_new is not None
+                        and server_id in self._joint_new)):
+                return
+            addr = command.get("addr")
+            self.learners[server_id] = tuple(addr) if addr else None
+            if server_id != self.id and addr is not None:
+                self.peers[server_id] = tuple(addr)
+            if (self.role == "leader"
+                    and server_id != self.id
+                    and server_id not in self.next_index):
+                self._init_peer_state(server_id, 1)
+        elif op == "remove_learner":
+            self.learners.pop(server_id, None)
+            self._apply_learner_removal(server_id)
         # Membership is learned here too: a server the change adds
         # (in C-new, or the subject of a legacy add) is a member from
         # the joint entry on, and one the change keeps is still one —
@@ -1106,6 +1209,41 @@ class RaftNode:
             # Follower (or a node that just stepped down): it does
             # not replicate, so the peer can leave the address book
             # and the leader-state tables at once.
+            self.peers.pop(server_id, None)
+            for table in (self.next_index, self.match_index):
+                table.pop(server_id, None)
+            self._in_flight.pop(server_id, None)
+            self._next_to_send.pop(server_id, None)
+            self._pipeline_epoch.pop(server_id, None)
+            self._pipeline_acks.pop(server_id, None)
+            self._max_in_flight.pop(server_id, None)
+            self._peer_retry_after.pop(server_id, None)
+            self._pipeline_failures.pop(server_id, None)
+            self._replicating.discard(server_id)
+
+    def _apply_learner_removal(self, server_id: str) -> None:
+        """Bookkeeping for a server leaving the learner set. Lock held.
+
+        Unlike a voting removal this is not a removal event: the
+        server was never a member, so it is not marked removed and it
+        keeps its server socket. A leader keeps replicating to the
+        ex-learner until its commit index reaches this entry (see
+        _apply_append_reply), so it actually learns it is out instead
+        of timing out on heartbeats it will never get again — and
+        until then it still believes it is a learner, so it still
+        refuses to stand for election. A follower (or a node that
+        just stepped down) drops the peer from the address book and
+        the leader-state tables at once, like _apply_removal. The
+        server itself just stops being a learner: it becomes a plain
+        non-member node, like a server whose add never completed.
+        """
+        if server_id == self.id:
+            return
+        if self.role == "leader":
+            # self.last_applied is this entry's index: _apply_committed
+            # increments it before calling here.
+            self._learner_removal_pending[server_id] = self.last_applied
+        else:
             self.peers.pop(server_id, None)
             for table in (self.next_index, self.match_index):
                 table.pop(server_id, None)
@@ -1251,12 +1389,14 @@ class RaftNode:
             "config": sorted(self.config),
             "joint_new": (sorted(self._joint_new)
                           if self._joint_new is not None else None),
+            "learners": sorted(self.learners),
             "phase": phase,
             "change_in_progress": self._membership_change_in_progress(),
             "pending_change": pending,
             "joint_committed": self._joint_new is not None,
             "non_voting": sorted(self._non_voting),
             "removal_pending": dict(self._removal_pending),
+            "learner_removal_pending": dict(self._learner_removal_pending),
         }
 
     def _group_commit_status(self) -> dict:
@@ -1492,6 +1632,7 @@ class RaftNode:
             # Everything else applies to the KV store exactly as before.
             op = entry["command"].get("op")
             if op in ("add_server", "remove_server",
+                      "add_learner", "remove_learner",
                       "joint_config", "final_config"):
                 self._apply_config_entry(entry["command"])
             elif op == "noop":
@@ -2169,6 +2310,7 @@ class RaftNode:
                     "config": sorted(self.config),
                     "joint_new": (sorted(self._joint_new)
                                   if self._joint_new is not None else None),
+                    "learners": sorted(self.learners),
                     "membership": self._membership_status(),
                     "peers": sorted(self.peers),
                     "removed": self._is_removed(),
@@ -2184,6 +2326,11 @@ class RaftNode:
         with self.lock:
             if self._is_removed():
                 # No longer a member: our vote must not count anywhere.
+                return {"type": "request_vote_response",
+                        "term": self.current_term, "vote_granted": False}
+            if self._is_learner():
+                # A learner has no vote to give: it never votes, so no
+                # candidate can win on a learner's grant.
                 return {"type": "request_vote_response",
                         "term": self.current_term, "vote_granted": False}
             if term < self.current_term:
@@ -2235,6 +2382,11 @@ class RaftNode:
         candidate = msg["candidate_id"]
         with self.lock:
             if self._is_removed():
+                return {"type": "request_pre_vote_response",
+                        "term": self.current_term, "pre_vote_granted": False}
+            if self._is_learner():
+                # A learner has no vote to give, in the pre-vote round
+                # either: it must never help start an election.
                 return {"type": "request_pre_vote_response",
                         "term": self.current_term, "pre_vote_granted": False}
             if term <= self.current_term:
@@ -2393,7 +2545,7 @@ class RaftNode:
                 last_included_index, last_included_term,
                 msg.get("data") or {}, msg.get("config"),
                 msg.get("dedup"), msg.get("joint_new"),
-                msg.get("expiry"))
+                msg.get("expiry"), learners=msg.get("learners"))
 
     def _on_snapshot_chunk(self, msg: dict, last_included_index: int,
                            last_included_term: int) -> dict:
@@ -2457,13 +2609,14 @@ class RaftNode:
             last_included_index, last_included_term,
             payload.get("data") or {}, payload.get("config"),
             payload.get("dedup"), payload.get("joint_new"),
-            payload.get("expiry"))
+            payload.get("expiry"), learners=payload.get("learners"))
 
     def _install_snapshot_payload(self, last_included_index: int,
                                   last_included_term: int, data: dict,
                                   config, dedup,
                                   joint_new=None,
-                                  expiry=None) -> dict:
+                                  expiry=None,
+                                  learners=None) -> dict:
         """Install a fully received snapshot (lock held).
 
         The follower replaces its state machine with the snapshot's
@@ -2504,6 +2657,17 @@ class RaftNode:
                 self.config = {
                     str(mid): (tuple(addr) if addr else None)
                     for mid, addr in config
+                }
+                self._rebuild_peers_from_config()
+            # The learner set as of the snapshot: adopt it the same
+            # way. Snapshots from before learners existed carry no
+            # "learners" key and leave ours alone. A learner is
+            # never a member, so adopting the set cannot remove this
+            # node — see the membership block below.
+            if learners is not None:
+                self.learners = {
+                    str(mid): (tuple(addr) if addr else None)
+                    for mid, addr in learners
                 }
                 self._rebuild_peers_from_config()
             # The joint phase as of the snapshot: adopt it when the
@@ -2710,7 +2874,8 @@ class RaftNode:
 
     def _on_client(self, msg: dict) -> dict:
         op = msg.get("op")
-        if op in ("add_server", "remove_server"):
+        if op in ("add_server", "remove_server",
+                  "add_learner", "remove_learner"):
             return self._on_membership_request(msg)
         if op == "mget":
             if self._is_removed():
@@ -5366,16 +5531,20 @@ class RaftNode:
     # Membership changes (Raft §6, single-server)
     # ------------------------------------------------------------------
     def _on_membership_request(self, msg: dict) -> dict:
-        """Handle a client add_server / remove_server request.
+        """Handle a client add_server / remove_server / add_learner /
+        remove_learner request.
 
-        Only the leader drives a change, and only one change at a time
-        (see _membership_change_in_progress). An add first replicates
-        the log to the new server as a non-voting peer and waits for it
-        to catch up; only then is the change submitted, in two phases
-        (see _submit_joint_change): a joint_config entry (C-old,new),
-        then a final_config entry (C-new). A leader that removes
-        itself steps down as soon as the final entry commits (in
-        _apply_config_entry). Runs on a connection thread; the
+        Only the leader drives a change, and only one voting change at
+        a time (see _membership_change_in_progress). An add first
+        replicates the log to the new server as a non-voting peer and
+        waits for it to catch up; only then is the change submitted,
+        in two phases for a voter (see _submit_joint_change): a
+        joint_config entry (C-old,new), then a final_config entry
+        (C-new). A learner add is simpler — a learner is not a voting
+        change, so it needs no joint consensus and no in-flight flag:
+        catch it up, then commit one add_learner entry. A leader that
+        removes itself steps down as soon as the final entry commits
+        (in _apply_config_entry). Runs on a connection thread; the
         catch-up and commit waits happen outside the lock.
         """
         op = msg.get("op")
@@ -5389,10 +5558,7 @@ class RaftNode:
                         "error": "this node was removed from the cluster"}
             if self.role != "leader":
                 return self._redirect()
-            if self._membership_change_in_progress():
-                return {"type": "client_response", "status": "error",
-                        "error": "a membership change is already in progress"}
-            if op == "add_server":
+            if op == "add_learner":
                 addr = msg.get("addr")
                 if not addr or len(addr) != 2:
                     return {"type": "client_response", "status": "error",
@@ -5400,26 +5566,59 @@ class RaftNode:
                 if server_id in self.config:
                     return {"type": "client_response", "status": "error",
                             "error": f"{server_id} is already a member"}
+                if server_id in self.learners:
+                    return {"type": "client_response", "status": "error",
+                            "error": f"{server_id} is already a learner"}
                 if any(a == (addr[0], int(addr[1]))
                        for a in self.peers.values()) or (
                         self._self_addr is not None
                         and self._self_addr == (addr[0], int(addr[1]))):
                     return {"type": "client_response", "status": "error",
                             "error": f"address {addr} is already in use"}
-                self._membership_change = {
-                    "op": op, "server_id": server_id, "index": None}
-            else:  # remove_server
-                if server_id not in self.config:
+            elif op == "remove_learner":
+                if server_id not in self.learners:
                     return {"type": "client_response", "status": "error",
-                            "error": f"{server_id} is not a member"}
-                if len(self.config) <= 1:
+                            "error": f"{server_id} is not a learner"}
+            else:
+                if self._membership_change_in_progress():
                     return {"type": "client_response", "status": "error",
-                            "error": "cannot remove the last member"}
-                self._membership_change = {
-                    "op": op, "server_id": server_id, "index": None}
+                            "error": "a membership change is already in progress"}
+                if op == "add_server":
+                    addr = msg.get("addr")
+                    if not addr or len(addr) != 2:
+                        return {"type": "client_response", "status": "error",
+                                "error": "addr [host, port] is required"}
+                    if server_id in self.config:
+                        return {"type": "client_response", "status": "error",
+                                "error": f"{server_id} is already a member"}
+                    if server_id in self.learners:
+                        return {"type": "client_response", "status": "error",
+                                "error": f"{server_id} is a learner; remove "
+                                         "it as a learner first"}
+                    if any(a == (addr[0], int(addr[1]))
+                           for a in self.peers.values()) or (
+                            self._self_addr is not None
+                            and self._self_addr == (addr[0], int(addr[1]))):
+                        return {"type": "client_response", "status": "error",
+                                "error": f"address {addr} is already in use"}
+                    self._membership_change = {
+                        "op": op, "server_id": server_id, "index": None}
+                else:  # remove_server
+                    if server_id not in self.config:
+                        return {"type": "client_response", "status": "error",
+                                "error": f"{server_id} is not a member"}
+                    if len(self.config) <= 1:
+                        return {"type": "client_response", "status": "error",
+                                "error": "cannot remove the last member"}
+                    self._membership_change = {
+                        "op": op, "server_id": server_id, "index": None}
         try:
             if op == "add_server":
                 return self._add_server(server_id, (addr[0], int(addr[1])))
+            if op == "add_learner":
+                return self._add_learner(server_id, (addr[0], int(addr[1])))
+            if op == "remove_learner":
+                return self._remove_learner(server_id)
             return self._remove_server(server_id)
         finally:
             with self.lock:
@@ -5482,6 +5681,56 @@ class RaftNode:
         self._pipeline_failures.pop(server_id, None)
         self._replicating.discard(server_id)
 
+    def _add_learner(self, server_id: str, addr: tuple[str, int]) -> dict:
+        """Add one learner: catch it up as a peer, then commit the
+        config entry that records it as a learner. Caller holds no
+        lock (no flag is set for a learner add).
+
+        Unlike _add_server there is no joint consensus: a learner is
+        not a voting change, so one add_learner entry is the whole
+        change, and it commits on a majority of the voting config
+        alone — the learner's own ack never counts toward it. The
+        catch-up wait is the same shape as a voter's: the server must
+        hold the log before it is recorded, so a learner never joins
+        with a stale state machine and its first stale read is a real
+        one."""
+        with self.lock:
+            target = self._last_log_index()
+            self.peers[server_id] = addr
+            self._init_peer_state(server_id, 1)
+        # Drive replication to the new peer right away instead of
+        # waiting for the next heartbeat; heartbeats keep driving it
+        # afterwards through _send_heartbeats.
+        threading.Thread(target=self._replicate_to_peer, args=(server_id,),
+                         daemon=True).start()
+        deadline = time.monotonic() + self.membership_catchup_timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.role != "leader":
+                    self._drop_catchup_peer(server_id)
+                    return {"type": "client_response", "status": "error",
+                            "error": "lost leadership while adding learner"}
+                if self.match_index.get(server_id, 0) >= target:
+                    break
+            time.sleep(0.02)
+        else:
+            with self.lock:
+                self._drop_catchup_peer(server_id)
+            return {"type": "client_response", "status": "error",
+                    "error": f"{server_id} did not catch up in time"}
+        # Caught up: the one learner entry (see _apply_config_entry).
+        return self._submit_config_entry(
+            {"op": "add_learner", "server_id": server_id,
+             "addr": [addr[0], addr[1]]})
+
+    def _remove_learner(self, server_id: str) -> dict:
+        """Remove one learner: commit the config entry that drops it
+        from the learner set. The leader keeps replicating to it
+        until it has applied the entry (see _apply_learner_removal),
+        so it learns it is out. Caller holds no lock."""
+        return self._submit_config_entry(
+            {"op": "remove_learner", "server_id": server_id})
+
     def _remove_server(self, server_id: str) -> dict:
         """Remove one server: the two-phase change (joint entry, then
         final). The entry is replicated to the removed server too (it
@@ -5500,7 +5749,12 @@ class RaftNode:
                 return self._redirect()
             entry = {"term": self.current_term, "command": command}
             index = self._append_entry(entry)
-            if self._membership_change is not None:
+            # Only a voting change carries the in-flight flag: a
+            # learner entry must not stamp a voting change's index —
+            # the flag's index is how _membership_change_in_progress
+            # knows whether the voting change's entry committed.
+            if (command.get("op") in ("joint_config", "final_config")
+                    and self._membership_change is not None):
                 self._membership_change["index"] = index
             peers = list(self.peers)
 
@@ -6945,6 +7199,25 @@ class RaftNode:
                 self._peer_retry_after.pop(peer, None)
                 self._pipeline_failures.pop(peer, None)
                 self._replicating.discard(peer)
+            # A removed learner just reported a commit index at or past
+            # its removal entry: it has applied the removal, so it
+            # knows it is out. Stop replicating to it now, exactly like
+            # a removed voter above.
+            learner_pending = self._learner_removal_pending.get(peer)
+            if (learner_pending is not None
+                    and int(resp.get("commit_index", 0)) >= learner_pending):
+                del self._learner_removal_pending[peer]
+                self.peers.pop(peer, None)
+                for table in (self.next_index, self.match_index):
+                    table.pop(peer, None)
+                self._in_flight.pop(peer, None)
+                self._next_to_send.pop(peer, None)
+                self._pipeline_epoch.pop(peer, None)
+                self._pipeline_acks.pop(peer, None)
+                self._max_in_flight.pop(peer, None)
+                self._peer_retry_after.pop(peer, None)
+                self._pipeline_failures.pop(peer, None)
+                self._replicating.discard(peer)
             return
         # Log mismatch: back up and retry from the follower's hint.
         # Bump the epoch and clear the window — every other batch in
@@ -7187,6 +7460,10 @@ class RaftNode:
                 # follower that installs this snapshot resumes in
                 # joint phase instead of forgetting the change.
                 "joint_new": self._joint_list(),
+                # The learner set, so a follower that installs this
+                # snapshot adopts it — a learner catching up through
+                # a snapshot stays a learner.
+                "learners": self._learners_list(),
                 # The live TTL deadlines as of the snapshot index,
                 # so the follower keeps expiring keys on schedule.
                 "expiry": self.sm.expiries(),
@@ -7380,14 +7657,16 @@ class RaftNode:
                 not granted
                 or self.role == "leader"
                 or self._is_removed()
+                or self._is_learner()
                 or self.current_term != term_before
                 or self._last_heartbeat != heartbeat_mark
             ):
                 # No mandate, or something changed while we asked: a
                 # leader contacted us, we stepped down to a newer term,
-                # we were removed from the cluster, or we granted a
-                # vote. Back off and try again after a fresh randomized
-                # timeout instead of spinning.
+                # we were removed from the cluster, we are a learner
+                # (a learner never stands for election), or we granted
+                # a vote. Back off and try again after a fresh
+                # randomized timeout instead of spinning.
                 self._reset_election_timer()
                 return
             self.current_term += 1
@@ -7458,6 +7737,19 @@ class RaftNode:
                     role = "follower"
                     timed_out = False
                     heartbeat_due = False
+                elif self._is_learner():
+                    # A learner never stands for election: it only
+                    # replicates and serves stale reads. Its timer
+                    # still sweeps wall-expired keys, like any other
+                    # node holding state — a learner's stale reads must
+                    # not return keys whose wall deadline passed.
+                    role = "follower"
+                    timed_out = False
+                    heartbeat_due = False
+                    now = time.monotonic()
+                    if now - self._last_wall_sweep >= WALL_TTL_SWEEP_INTERVAL:
+                        self._last_wall_sweep = now
+                        sweep_due = True
                 else:
                     role = self.role
                     now = time.monotonic()

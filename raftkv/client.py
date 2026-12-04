@@ -2812,6 +2812,8 @@ def _format_membership_status(status: dict) -> list[str]:
     lines.append(detail)
     if m.get("joint_new") is not None:
         lines.append("joint config: " + ", ".join(m["joint_new"]))
+    if m.get("learners"):
+        lines.append("learners (non-voting): " + ", ".join(m["learners"]))
     if m.get("non_voting"):
         lines.append("non-voting (catching up): "
                      + ", ".join(m["non_voting"]))
@@ -6934,6 +6936,18 @@ def main(argv: list[str] | None = None) -> int:
                            help="add a server to the cluster (Raft §6)")
     p_add.add_argument("server_id")
     p_add.add_argument("addr", help="the new server as host:port")
+    p_add_learner = sub.add_parser(
+        "add-learner",
+        help="add a server as a non-voting learner: it catches up "
+             "through replication and serves stale reads, but never "
+             "votes, never stands for election, and never counts "
+             "toward a quorum")
+    p_add_learner.add_argument("server_id")
+    p_add_learner.add_argument("addr", help="the new learner as host:port")
+    p_remove_learner = sub.add_parser(
+        "remove-learner",
+        help="remove a learner from the cluster")
+    p_remove_learner.add_argument("server_id")
     p_watch = sub.add_parser(
         "watch",
         help="long-poll for committed changes to a key (or key prefix): "
@@ -7056,7 +7070,13 @@ def main(argv: list[str] | None = None) -> int:
         msg["server_id"] = args.server_id
         ahost, _, aport = args.addr.rpartition(":")
         msg["addr"] = [ahost, int(aport)]
+    elif op == "add_learner":
+        msg["server_id"] = args.server_id
+        ahost, _, aport = args.addr.rpartition(":")
+        msg["addr"] = [ahost, int(aport)]
     elif op == "remove_server":
+        msg["server_id"] = args.server_id
+    elif op == "remove_learner":
         msg["server_id"] = args.server_id
     if op == "set":
         msg["value"] = args.value
