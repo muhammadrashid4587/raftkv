@@ -181,6 +181,15 @@ HMGET_MAX_FIELDS = 1000
 # never a real use — the same scale as the pfadd cap above, for the
 # same reason.
 GEOADD_MAX_MEMBERS = 1000
+# Largest number of members one ``zadd`` may carry. The members
+# ride in one log entry and one frame, so an unbounded list would
+# let one entry grow without limit (and replicate that growth to
+# every node). 1,000 members is far past a real use of one ZADD
+# call — a client adding more splits the batch, like an mget client
+# splits a batch past 1000 keys — so it only rejects nonsense,
+# never a real use — the same scale as the geoadd cap above, for
+# the same reason.
+ZADD_MAX_MEMBERS = 1000
 # Redis's coordinate ranges for a ``geoadd``: longitude -180..180,
 # latitude -85.05112878..85.05112878 (the latitude of the Mercator
 # projection's edge — beyond it the geohash math breaks down, and
@@ -1840,6 +1849,16 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
+                elif (op == "zadd" and result is not None
+                        and result.get("status") == "ok"):
+                    # A successful zadd fires like a set, with the
+                    # new (sorted-set blob) value: a failed zadd
+                    # wrote nothing, so it fires nothing, like a
+                    # failed hset.
+                    self.watch.notify(entry["command"]["key"],
+                                      self.sm.get(entry["command"]["key"]),
+                                      "set",
+                                      index=self.last_applied)
                 elif (op == "hdel" and result is not None
                         and result.get("status") == "ok"
                         and result.get("hdel", 0) > 0):
@@ -2090,7 +2109,7 @@ class RaftNode:
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "geoadd", "xadd", "xtrim", "xdel",
+                           "geoadd", "zadd", "xadd", "xtrim", "xdel",
                            "xgroup_create",
                            "xreadgroup", "xreadgroup_multi", "xack",
                            "xgroup_setid",
@@ -3166,6 +3185,7 @@ class RaftNode:
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
+                      "zadd", "zrange", "zscore", "zcard",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3188,6 +3208,7 @@ class RaftNode:
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
+                             "zadd/zrange/zscore/zcard/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -3608,6 +3629,91 @@ class RaftNode:
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
+        if op == "zrange":
+            # The members of a sorted set in a score-order range:
+            # the members from ``start`` to ``stop`` inclusive, in
+            # score order — score first, member name second — Redis
+            # ZRANGE. It rides the same ReadIndex/lease path as a
+            # ``get`` — one leadership confirmation, one apply
+            # wait — so the members reflect the committed state as
+            # of the read index it names, exactly as linearizable,
+            # and a session read carries the same watermark a get
+            # would. A string key is a client error, not a list:
+            # the payload carries its own "status": "error" (see
+            # _serve_read), like hget's wrongtype. The bounds must
+            # be integers (a bool is not one) — negative counts
+            # back from the end, out-of-range bounds are clamped
+            # at serve time — and ``withscores`` must be a bool
+            # when one is given, so a malformed range is a client
+            # error, not a list of nonsense; the store validates
+            # the bounds itself too, so a hand-built request is
+            # an error there as well.
+            start = msg.get("start", 0)
+            stop = msg.get("stop", -1)
+            withscores = msg.get("withscores", False)
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange start and stop must be "
+                                 "integers"}
+            if not isinstance(withscores, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange withscores must be a bool"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zrange_key=key,
+                                    zrange_start=start,
+                                    zrange_stop=stop,
+                                    zrange_withscores=withscores,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zscore":
+            # One member's score: the score of ``member`` in the
+            # sorted set at this key — None when the key does not
+            # exist or the member is not in the set, Redis ZSCORE.
+            # It rides the same ReadIndex/lease path as a ``get``
+            # — one leadership confirmation, one apply wait — so
+            # the score reflects the committed state as of the
+            # read index it names, exactly as linearizable, and a
+            # session read carries the same watermark a get would.
+            # A string key is a client error, not a score: the
+            # payload carries its own "status": "error" (see
+            # _serve_read), like hget's wrongtype. The member must
+            # be a string — an empty one names a real member, like
+            # Redis — so only a non-string is rejected here.
+            member = msg.get("member")
+            if not isinstance(member, str):
+                return {"type": "client_response", "status": "error",
+                        "error": "zscore member must be a string"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zscore_key=key,
+                                    zscore_member=member,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zcard":
+            # The size of a sorted set: the number of members at
+            # this key — 0 when the key does not exist, Redis
+            # ZCARD. It rides the same ReadIndex/lease path as a
+            # ``get`` — one leadership confirmation, one apply
+            # wait — so the count reflects the committed state as
+            # of the read index it names, exactly as linearizable,
+            # and a session read carries the same watermark a get
+            # would. A string key is a client error, not a count:
+            # the payload carries its own "status": "error" (see
+            # _serve_read), like hlen's wrongtype.
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zcard_key=key,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
         if op == "xlen":
             # The size of a stream: the number of entries at this
             # key — 0 when the key does not exist, Redis XLEN.
@@ -3964,6 +4070,33 @@ class RaftNode:
                                  "-85.05112878..85.05112878"}
             command["members"] = [[float(m[0]), float(m[1]), m[2]]
                                   for m in members]
+        if op == "zadd":
+            # Add members with scores to a sorted set: the pairs
+            # must be a non-empty list of at most ZADD_MAX_MEMBERS
+            # [member, score] pairs — the member a string, the
+            # score a finite number (a bool is not one) — an empty
+            # list names nothing to add, and a longer one would
+            # ride in one frame and one log entry without bound.
+            # Whether the key holds a sorted set (and how many
+            # members are new) is decided at apply time, like a
+            # CAS, not here. A score is normalized to float here,
+            # on the leader, before the entry is logged, so every
+            # node stores the same JSON number for it.
+            pairs = msg.get("pairs")
+            if (not isinstance(pairs, list) or not pairs
+                    or len(pairs) > ZADD_MAX_MEMBERS
+                    or any(not isinstance(p, (list, tuple))
+                           or len(p) != 2
+                           or not isinstance(p[0], str)
+                           or not isinstance(p[1], (int, float))
+                           or isinstance(p[1], bool)
+                           or not math.isfinite(p[1])
+                           for p in pairs)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zadd pairs must be a list of 1 to "
+                                 f"{ZADD_MAX_MEMBERS} [member, score] "
+                                 "pairs with a finite score"}
+            command["pairs"] = [[m, float(s)] for m, s in pairs]
         if op == "xadd":
             # Append one entry to a stream, Redis XADD: the pairs
             # must be a non-empty list of at most XADD_MAX_FIELDS
@@ -6247,6 +6380,13 @@ class RaftNode:
                     hscan_cursor: int = 0,
                     hscan_match: str | None = None,
                     hscan_count: int = 10,
+                    zrange_key: str | None = None,
+                    zrange_start: int = 0,
+                    zrange_stop: int = -1,
+                    zrange_withscores: bool = False,
+                    zscore_key: str | None = None,
+                    zscore_member: str | None = None,
+                    zcard_key: str | None = None,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -6381,6 +6521,28 @@ class RaftNode:
         value is a client error, not a page. The reply carries
         ``cursor`` — the offset to resume from, 0 when the scan
         is done — and ``pairs``, the page in sorted field order.
+        ``zrange_key`` serves the members of a sorted set in a
+        range instead — the members from ``zrange_start`` to
+        ``zrange_stop`` inclusive, in score order — score first,
+        member name second — Redis ZRANGE — read off the applied
+        state machine the same way, so it is exactly as
+        linearizable as a ``get``; a plain string value is a
+        client error, not a list, and a bad bound is one too.
+        Negative bounds count back from the end and out-of-range
+        bounds are clamped, like a getrange. The reply carries
+        ``members`` — the member names, or the [member, score]
+        pairs when ``zrange_withscores`` is set.
+        ``zscore_key`` serves one member's score instead — the
+        score of ``zscore_member`` in the sorted set at that key,
+        None for a missing key or a missing member, Redis ZSCORE
+        — read off the applied state machine the same way, so it
+        is exactly as linearizable as a ``get``; a plain string
+        value is a client error, not a score.
+        ``zcard_key`` serves the size of a sorted set instead —
+        the number of members at that key, 0 for a missing key,
+        Redis ZCARD — read off the applied state machine the same
+        way, so it is exactly as linearizable as a ``get``; a
+        plain string value is a client error, not a count.
         ``xlen_key`` serves the size of a stream instead — the
         number of entries at that key, 0 for a missing key,
         Redis XLEN — read off the applied state machine the same
@@ -6777,6 +6939,47 @@ class RaftNode:
                         hscan_key, hscan_cursor, hscan_match,
                         hscan_count)
                     return {"cursor": next_cursor, "pairs": pairs}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if zrange_key is not None:
+                # The members of a sorted set in a range: the
+                # members from start to stop inclusive, in score
+                # order — score first, member name second — or
+                # the [member, score] pairs with withscores,
+                # Redis ZRANGE — with the same wrongtype rule as
+                # hscan: a plain string value is a client error,
+                # not a list, carried the same way, overriding
+                # the "ok" in the response literal. A bad bound
+                # is the same kind of error, from the store's
+                # own validation.
+                try:
+                    return {"members": self.sm.zrange(
+                        zrange_key, zrange_start, zrange_stop,
+                        zrange_withscores)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zscore_key is not None:
+                # One member's score: the score of the member at
+                # this key — None for a missing key or a missing
+                # member, Redis ZSCORE — with the same wrongtype
+                # rule as zrange: a plain string value is a
+                # client error, not a score, carried the same
+                # way, overriding the "ok" in the response
+                # literal.
+                try:
+                    return {"score": self.sm.zscore(
+                        zscore_key, zscore_member)}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if zcard_key is not None:
+                # The size of a sorted set: the number of members
+                # at this key — 0 for a missing key, Redis ZCARD
+                # — with the same wrongtype rule as zscore: a
+                # plain string value is a client error, not a
+                # count, carried the same way, overriding the
+                # "ok" in the response literal.
+                try:
+                    return {"zcard": self.sm.zcard(zcard_key)}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if xlen_key is not None:

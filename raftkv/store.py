@@ -205,6 +205,78 @@ def geo_distance(lon1: float, lat1: float, lon2: float,
     return 2 * GEO_EARTH_RADIUS_M * math.asin(math.sqrt(a))
 
 
+# Sorted sets (ZADD / ZRANGE), Redis-style scored member sets. A
+# sorted set rides in _data as a JSON object with a marker prefix,
+# the same trick the hash and the geo set use — one string in the
+# same keyspace every other value lives in, so snapshots, the
+# sorted index, TTL expiry, and `get` all treat a sorted-set key
+# like any other key — with the prefix so a ZADD / ZRANGE can tell
+# a sorted set apart from a plain string and answer WRONGTYPE on
+# the latter instead of parsing bytes as scores. The JSON maps
+# member names to scores (numbers), dumped with sorted keys and
+# no spaces, so the encoding is a pure function of the members:
+# every node applying the same log computes the same bytes. The
+# ordering a ZRANGE serves is score first, member name second —
+# Redis's order, so two members with the same score come back in
+# lexicographic order — and it is computed from the map at read
+# time, not stored: the blob holds the scores, the sort is a pure
+# function of them. The honest limit is the encoding itself: a
+# plain `get` on a sorted-set key returns the encoded blob, not
+# a member, exactly as it does for a hash key, and a member's
+# score is a JSON number — a float that round-trips through
+# json.dumps / json.loads, so a score like 0.1 + 0.2 reads back
+# with full repr precision, the same as incrbyfloat's floats.
+ZSET_PREFIX = "\x00raftkv-zset\x00"
+
+# Largest number of members one ``zadd`` may carry. The members
+# ride in one log entry and one frame, so an unbounded list would
+# let one entry grow without limit — the same scale as the geoadd
+# cap, for the same reason.
+ZADD_MAX_MEMBERS = 1000
+
+
+def is_zset(value) -> bool:
+    """Whether ``value`` is a sorted-set blob: a string carrying
+    the marker prefix and a JSON object of member to score pairs
+    behind it, every score a finite number (a bool is not one).
+    A plain string can only pass this by being hand-built to the
+    exact shape — the same class of collision the hash check has
+    — so a ZADD / ZRANGE trusts the shape."""
+    if not isinstance(value, str) or not value.startswith(ZSET_PREFIX):
+        return False
+    try:
+        members = json.loads(value[len(ZSET_PREFIX):])
+    except (ValueError, TypeError):
+        return False
+    return (isinstance(members, dict)
+            and all(isinstance(m, str) and isinstance(s, (int, float))
+                    and not isinstance(s, bool) and math.isfinite(s)
+                    for m, s in members.items()))
+
+
+def _zset_members(value: str) -> dict[str, float]:
+    """The member map behind a sorted-set blob. Only called on
+    values ``is_zset`` already accepted, so the JSON is a dict of
+    member to finite score and the parse cannot fail."""
+    return json.loads(value[len(ZSET_PREFIX):])
+
+
+def _zset_value(members: dict[str, float]) -> str:
+    """A member map as a stored blob: the marker prefix plus the
+    members as JSON, keys sorted and no spaces, so the same
+    members always encode to the same bytes on every node."""
+    return ZSET_PREFIX + json.dumps(members, sort_keys=True,
+                                    separators=(",", ":"))
+
+
+def _zset_ordered(members: dict[str, float]) -> list[tuple[str, float]]:
+    """The members of a sorted set in Redis order — score first,
+    member name second, so ties break lexicographically — as
+    (member, score) pairs. A pure function of the map, so every
+    node orders the same members the same way."""
+    return sorted(members.items(), key=lambda item: (item[1], item[0]))
+
+
 # Streams (XADD), Redis-style append-only logs. A stream rides in
 # _data as a JSON object with a marker prefix, the same trick the
 # hash and the geo set use — one string in the same keyspace every
@@ -1224,7 +1296,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
-        "geoadd", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
+        "geoadd", "zadd", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", and "xgroup_createconsumer" —
@@ -2262,6 +2334,72 @@ class KVStore:
             self._data[key] = _geo_value(positions)
             return {"type": "client_response", "status": "ok",
                     "geoadd": added}
+        elif op == "zadd":
+            # Add members with scores to a sorted set, Redis
+            # ZADD: each member is a [member, score] pair, and
+            # the reply carries ``zadd`` — the number of members
+            # that did not exist before (a member whose score is
+            # updated is not counted, and a member repeated in
+            # one call counts once, at its last score). The
+            # outcome is decided here, at this exact point in
+            # the log, so a retry with the same session id
+            # returns the first attempt's count from the dedup
+            # table instead of adding twice. A missing key is
+            # created as an empty sorted set; a key holding a
+            # plain string fails with WRONGTYPE, like an hset
+            # — a zadd must not parse bytes as scores — and
+            # writes nothing at all, like a failed hset. A
+            # successful zadd keeps the key's deadline, like an
+            # hset: it is an update of the value, not a fresh
+            # set, so it must not resurrect a key that is about
+            # to expire. A new key joins the sorted index, like
+            # a set of a new key. The members ride in _data as
+            # a JSON blob with the sorted-set marker prefix, so
+            # they survive snapshots and replay exactly like
+            # any other value — and the stored blob is a pure
+            # function of the members, so every node computes
+            # the same bytes. The pairs were validated on the
+            # leader before the entry was logged (a non-empty
+            # list of at most ZADD_MAX_MEMBERS pairs, each a
+            # string member and a finite score), so by apply
+            # time they are well-formed — a hand-built log entry
+            # with bad pairs still raises rather than silently
+            # writing nonsense.
+            key = command["key"]
+            pairs = command.get("pairs")
+            if (not isinstance(pairs, list) or not pairs
+                    or len(pairs) > ZADD_MAX_MEMBERS
+                    or any(not isinstance(p, (list, tuple))
+                           or len(p) != 2
+                           or not isinstance(p[0], str)
+                           or not isinstance(p[1], (int, float))
+                           or isinstance(p[1], bool)
+                           or not math.isfinite(p[1])
+                           for p in pairs)):
+                raise ValueError(
+                    "zadd pairs must be a non-empty list of "
+                    f"at most {ZADD_MAX_MEMBERS} [member, score] "
+                    "pairs with a finite score")
+            current = self._data.get(key)
+            if current is not None and not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zadd_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zadd failed: value of "
+                                 f"{key!r} is not a sorted set"}
+            members = (_zset_members(current)
+                       if current is not None else {})
+            added = 0
+            for member, score in pairs:
+                if member not in members:
+                    added += 1
+                members[member] = float(score)
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    "zadd": added}
         elif op == "xadd":
             # Append one entry to a stream, Redis XADD: the entry
             # is a list of [field, value] pairs, and the reply
@@ -5448,6 +5586,88 @@ class KVStore:
         lon2, lat2 = members[member2]
         metres = geo_distance(lon1, lat1, lon2, lat2)
         return metres / GEO_UNIT_METRES[unit.lower()]
+
+    def zscore(self, key: str, member: str) -> float | None:
+        """The score of ``member`` in the sorted set at ``key``,
+        Redis ZSCORE: None when the key does not exist or the
+        member is not in the set, like Redis answering nil.
+        Raises TypeError when the value is not a sorted set, like
+        pfcount on a plain string. Pure read: no log entry, no
+        state change."""
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not is_zset(value):
+            raise TypeError(
+                f"zscore failed: value of {key!r} is not a "
+                "sorted set")
+        return _zset_members(value).get(member)
+
+    def zcard(self, key: str) -> int:
+        """The number of members in the sorted set at ``key`` — 0
+        when the key does not exist, Redis ZCARD. Raises
+        TypeError when the value is not a sorted set, like zscore
+        on a plain string. Pure read: no log entry, no state
+        change."""
+        value = self._data.get(key)
+        if value is None:
+            return 0
+        if not is_zset(value):
+            raise TypeError(
+                f"zcard failed: value of {key!r} is not a "
+                "sorted set")
+        return len(_zset_members(value))
+
+    def zrange(self, key: str, start: int, stop: int,
+               withscores: bool = False) -> list:
+        """The members of the sorted set at ``key`` from ``start``
+        to ``stop`` inclusive, in score order — score first,
+        member name second, so ties break lexicographically —
+        Redis ZRANGE. A negative index counts back from the end
+        of the set (-1 is the highest-scored member), and an
+        index past either end is clamped to the set — so a range
+        past the end, or with start past stop, is [] rather than
+        an error, like a getrange with start past end. A missing
+        key holds no members, so any range of it is []. With
+        ``withscores`` each member rides along with its score as
+        a [member, score] pair, like Redis's WITHSCORES, instead
+        of a bare member. Raises TypeError when the value is not
+        a sorted set, like zscore on a plain string, and
+        ValueError for a bad bound: both must be integers (a bool
+        is not one) — the bounds are checked before the key is
+        looked up, so a bad bound is an error even on a missing
+        key, like xrange parsing its bounds first. Pure read: no
+        log entry, no state change."""
+        if (not isinstance(start, int) or isinstance(start, bool)
+                or not isinstance(stop, int)
+                or isinstance(stop, bool)):
+            raise ValueError(
+                "zrange start and stop must be integers")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrange failed: value of {key!r} is not a "
+                "sorted set")
+        ordered = _zset_ordered(_zset_members(value))
+        n = len(ordered)
+        if start < 0:
+            start += n
+        if stop < 0:
+            stop += n
+        if start < 0:
+            start = 0
+        if stop < 0:
+            stop = 0
+        if stop >= n:
+            stop = n - 1
+        if start > stop or n == 0:
+            return []
+        page = ordered[start:stop + 1]
+        if withscores:
+            return [[member, score] for member, score in page]
+        return [member for member, _ in page]
 
     def strlen(self, key: str) -> int:
         """Length of the string value at ``key`` — 0 when the key

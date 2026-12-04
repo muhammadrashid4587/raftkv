@@ -2554,6 +2554,120 @@ class Session:
         last_resp["pages"] = pages
         return last_resp
 
+    def zadd(self, key: str, members: dict[str, float]) -> dict:
+        """Add ``members`` — a dict of member to score — to the
+        sorted set at ``key``, Redis ZADD: a missing key is
+        created as an empty sorted set, and the reply carries
+        ``zadd`` — the number of members that did not exist
+        before (a member whose score is updated is not counted).
+        The outcome is decided at apply time, at the entry's
+        position in the log, so a retry with the same session id
+        returns the first attempt's count instead of adding
+        twice, and a successful zadd keeps the key's TTL deadline,
+        like a CAS. A plain string value fails with
+        ``zadd_failed`` and reason ``wrongtype`` instead of
+        writing. A successful zadd advances the write watermark
+        from the reply's index, like any other write — and so
+        does a failed one, since it still committed its entry."""
+        return self._write({"type": "client", "op": "zadd",
+                            "key": key,
+                            "pairs": [[m, s]
+                                      for m, s in members.items()]})
+
+    def zrange(self, key: str, start: int = 0, stop: int = -1,
+               withscores: bool = False) -> dict:
+        """Ask for the members of the sorted set at ``key`` from
+        ``start`` to ``stop`` inclusive, in score order — score
+        first, member name second — Redis ZRANGE: an empty list
+        when the key does not exist or the range is empty, and a
+        client error — not a list — when the key holds a plain
+        string. With ``withscores`` each member rides along with
+        its score as a [member, score] pair. It rides the same
+        ReadIndex path as ``get``, so it carries the same session
+        watermark and advances the read watermark from the reply's
+        ``read_index`` exactly the same way: a range queried
+        after your own write shows the members that write added,
+        and a later read never goes backwards past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zrange", "key": key,
+                     "start": start, "stop": stop,
+                     "withscores": withscores,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def zscore(self, key: str, member: str) -> dict:
+        """Ask for the score of ``member`` in the sorted set at
+        ``key``, Redis ZSCORE: None when the key does not exist
+        or the member is not in the set, and a client error —
+        not a score — when the key holds a plain string. It rides
+        the same ReadIndex path as ``get``, so it carries the same
+        session watermark and advances the read watermark from
+        the reply's ``read_index`` exactly the same way: a score
+        queried after your own write shows the score that write
+        set, and a later read never goes backwards past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zscore", "key": key,
+                     "member": member,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def zcard(self, key: str) -> dict:
+        """Ask for the number of members in the sorted set at
+        ``key``, Redis ZCARD: 0 when the key does not exist, and
+        a client error — not a count — when the key holds a plain
+        string. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a count queried after your own write shows
+        the members that write added, and a later read never
+        goes backwards past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zcard", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -2908,6 +3022,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel",
+                    "zadd",
                     "setex",
                     "expireat",
                     "pexpireat"):
@@ -2921,7 +3036,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, setex, expireat, or "
+                               "hdel, zadd, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
     if not isinstance(key, str):
@@ -3755,6 +3870,29 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline hdel fields must be a "
                                    "list of 1 to 1000 strings"}
         msg["fields"] = list(fields)
+    if name == "zadd":
+        # ``pairs`` rides along with a pipelined zadd, validated
+        # here so a malformed one never goes on the wire: a
+        # non-empty list of at most 1000 [member, score] pairs —
+        # the member a string, the score a finite number (a bool
+        # is not one) — the same shape the server enforces (the
+        # server also caps it, so a huge list is still a client
+        # error there, not a log entry).
+        pairs = op.get("pairs")
+        if (not isinstance(pairs, list) or not pairs
+                or len(pairs) > 1000
+                or any(not isinstance(p, (list, tuple))
+                       or len(p) != 2
+                       or not isinstance(p[0], str)
+                       or not isinstance(p[1], (int, float))
+                       or isinstance(p[1], bool)
+                       or not math.isfinite(p[1])
+                       for p in pairs)):
+            return None, {"type": "client_response", "status": "error",
+                          "error": "pipeline zadd pairs must be a "
+                                   "list of 1 to 1000 [member, score] "
+                                   "pairs with a finite score"}
+        msg["pairs"] = [[m, float(s)] for m, s in pairs]
     if name == "setex":
         # ``seconds`` rides along with a pipelined setex,
         # validated here so a malformed one never goes on the
@@ -5571,6 +5709,86 @@ def hlen(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def zadd(node_addr: tuple[str, int], key: str,
+         members: dict[str, float], timeout: float = 12.0) -> dict:
+    """Add ``members`` — a dict of member to score — to the sorted
+    set at ``key``, following leader redirects like ``request`` —
+    Redis ZADD.
+
+    One request appends the zadd entry, so the count it returns is
+    decided at the entry's position in the log: the reply is the
+    plain zadd response (``status`` ``ok`` with ``zadd`` — the
+    number of members that did not exist before — or
+    ``zadd_failed`` with reason ``wrongtype`` when the current
+    value is a plain string). A missing key is created as an empty
+    sorted set; at most 1000 pairs per call. A successful zadd
+    keeps the key's TTL deadline, like a CAS."""
+    return request(node_addr, {"type": "client", "op": "zadd",
+                               "key": key,
+                               "pairs": [[m, s]
+                                         for m, s in members.items()]},
+                   timeout=timeout)
+
+
+def zrange(node_addr: tuple[str, int], key: str, start: int = 0,
+           stop: int = -1, withscores: bool = False,
+           timeout: float = 12.0) -> dict:
+    """Ask for the members of the sorted set at ``key`` from
+    ``start`` to ``stop`` inclusive, in score order, following
+    leader redirects like ``request`` — Redis ZRANGE.
+
+    One request serves the members through the leader's ReadIndex
+    path, so it reflects the committed state as of one read index,
+    exactly as linearizable as a ``get``. The reply is the plain
+    zrange response (``status`` ``ok`` with ``members`` — the
+    member names, or the [member, score] pairs with withscores,
+    an empty list when the key does not exist or the range is
+    empty — plus the ``read_index`` / ``read_term`` it was
+    measured at). A plain string value is a client error, not a
+    list."""
+    return request(node_addr, {"type": "client", "op": "zrange",
+                               "key": key, "start": start,
+                               "stop": stop,
+                               "withscores": withscores},
+                   timeout=timeout)
+
+
+def zscore(node_addr: tuple[str, int], key: str, member: str,
+           timeout: float = 12.0) -> dict:
+    """Ask for the score of ``member`` in the sorted set at
+    ``key``, following leader redirects like ``request`` — Redis
+    ZSCORE.
+
+    One request serves the score through the leader's ReadIndex
+    path, so it reflects the committed state as of one read index,
+    exactly as linearizable as a ``get``. The reply is the plain
+    zscore response (``status`` ``ok`` with ``score`` — the
+    member's score, None when the key does not exist or the member
+    is not in the set — plus the ``read_index`` / ``read_term`` it
+    was measured at). A plain string value is a client error, not
+    a score."""
+    return request(node_addr, {"type": "client", "op": "zscore",
+                               "key": key, "member": member},
+                   timeout=timeout)
+
+
+def zcard(node_addr: tuple[str, int], key: str,
+          timeout: float = 12.0) -> dict:
+    """Ask for the number of members in the sorted set at ``key``,
+    following leader redirects like ``request`` — Redis ZCARD.
+
+    One request serves the count through the leader's ReadIndex
+    path, so it reflects the committed state as of one read index,
+    exactly as linearizable as a ``get``. The reply is the plain
+    zcard response (``status`` ``ok`` with ``zcard`` — the number
+    of members, 0 when the key does not exist — plus the
+    ``read_index`` / ``read_term`` it was measured at). A plain
+    string value is a client error, not a count."""
+    return request(node_addr, {"type": "client", "op": "zcard",
+                               "key": key},
+                   timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -6932,6 +7150,50 @@ def main(argv: list[str] | None = None) -> int:
     p_hscan.add_argument("--count", type=int, default=10,
                          help="fields examined per page "
                               "(default 10, at most 1000)")
+    p_zadd = sub.add_parser(
+        "zadd",
+        help="add members with scores to the sorted set at key and "
+             "print the number of members that did not exist "
+             "before; a missing key is created as an empty "
+             "sorted set")
+    p_zadd.add_argument("key")
+    p_zadd.add_argument("pairs", nargs="+",
+                        help="member score pairs: m1 1.5 m2 2 ... "
+                             "(at most 1000 pairs)")
+    p_zadd.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zadd.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_zrange = sub.add_parser(
+        "zrange",
+        help="print the members of the sorted set at key from start "
+             "to stop inclusive, in score order, as JSON ([] when "
+             "the key does not exist or the range is empty)")
+    p_zrange.add_argument("key")
+    p_zrange.add_argument("start", type=int, nargs="?", default=0,
+                          help="first index, 0-based, negative counts "
+                               "back from the end (default 0)")
+    p_zrange.add_argument("stop", type=int, nargs="?", default=-1,
+                          help="last index inclusive, 0-based, negative "
+                               "counts back from the end (default -1)")
+    p_zrange.add_argument("--withscores", action="store_true",
+                          help="print [member, score] pairs instead of "
+                               "bare member names")
+    p_zscore = sub.add_parser(
+        "zscore",
+        help="print the score of member in the sorted set at key (or "
+             "(nil) when the key does not exist or the member is "
+             "not in the set)")
+    p_zscore.add_argument("key")
+    p_zscore.add_argument("member")
+    p_zcard = sub.add_parser(
+        "zcard",
+        help="print the number of members in the sorted set at key "
+             "(0 when the key does not exist)")
+    p_zcard.add_argument("key")
     p_add = sub.add_parser("add-server",
                            help="add a server to the cluster (Raft §6)")
     p_add.add_argument("server_id")
@@ -7048,6 +7310,7 @@ def main(argv: list[str] | None = None) -> int:
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
+              "zadd", "zrange", "zscore", "zcard",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -7377,11 +7640,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.match is not None:
             msg["match"] = args.match
         msg["count"] = args.count
+    if op == "zadd":
+        if len(args.pairs) % 2:
+            parser.error("zadd takes alternating members and scores: "
+                         "m1 1.5 m2 2 ...")
+        pairs = []
+        for i in range(0, len(args.pairs), 2):
+            try:
+                score = float(args.pairs[i + 1])
+            except ValueError:
+                parser.error("zadd score must be a number: "
+                             f"{args.pairs[i + 1]!r}")
+            pairs.append([args.pairs[i], score])
+        msg["pairs"] = pairs
+    if op == "zrange":
+        msg["start"] = args.start
+        msg["stop"] = args.stop
+        msg["withscores"] = args.withscores
+    if op == "zscore":
+        msg["member"] = args.member
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
-              "setex",
+              "zadd", "setex",
               "expireat",
               "pexpireat", "xadd", "xtrim", "xdel", "xgroup_create",
               "xreadgroup", "xreadgroup_multi", "xack", "xclaim",
@@ -7575,6 +7857,15 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "hscan":
             print(json.dumps({"cursor": resp.get("cursor"),
                               "pairs": resp.get("pairs")}))
+        elif op == "zadd":
+            print(resp.get("zadd"))
+        elif op == "zrange":
+            print(json.dumps(resp.get("members")))
+        elif op == "zscore":
+            score = resp.get("score")
+            print(score if score is not None else "(nil)")
+        elif op == "zcard":
+            print(resp.get("zcard"))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

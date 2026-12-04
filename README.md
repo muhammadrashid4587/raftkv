@@ -5464,7 +5464,40 @@ entries left in `log.jsonl` are dropped by their index on reload.
   cannot be promoted, a down learner fails the promote and stays
   a learner until it catches up, and a promoted node restarts
   as a voter, not a learner.
-  The roadmap is exhausted again, so the next real thing is a
-  new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: on the data surface, the next
-  Redis type after streams and hashes: a sorted set.
+- **Sorted sets (ZADD / ZRANGE / ZSCORE / ZCARD)** — since v0.95.0
+  `zadd key member score [member score ...]` (`zadd` on the CLI, or
+  the `zadd` client op on the wire) adds members with scores to the
+  sorted set at a key — a missing key is created as an empty sorted
+  set — and answers the number of members that did not exist
+  before, so updating a member's score is not counted and a member
+  repeated in one call counts once, at its last score. The members
+  ride in the state machine as a JSON blob with a sorted-set marker
+  prefix, the same trick the hash and the geo set use, so they
+  survive snapshots and replay exactly like any other value, and
+  the blob is a pure function of the members, so every node
+  computes the same bytes. A key holding a plain string fails with
+  WRONGTYPE instead of parsing bytes as scores, and a zadd keeps
+  the key's TTL deadline, like an hset. `zrange key [start] [stop]
+  [--withscores]` (`zrange` on the CLI) reads the members from
+  start to stop inclusive, in score order — score first, member
+  name second, so ties break lexicographically — with negative
+  indexes counting back from the end and out-of-range bounds
+  clamped, like a getrange, and `--withscores` riding each member
+  along with its score as a [member, score] pair. `zscore key
+  member` answers one member's score — None when the key or the
+  member is missing — and `zcard key` the member count, 0 when
+  the key does not exist. All three reads ride the same ReadIndex
+  path as a get, so they are exactly as linearizable, and a plain
+  string value is a client error, not a member list, a score, or
+  a count. `tests/test_sorted_set.py` proves it: the count and
+  the score-update rule, the score-then-member order with
+  WITHSCORES, negative indexes and clamping, the missing-key and
+  missing-member answers, WRONGTYPE on a string key at the wire
+  and in the store, bad pairs and bad bounds rejected, the dedup
+  retry returning the first attempt's count, read-your-writes
+  through a Session, the TTL deadline surviving a zadd, snapshot
+  load, and a restart keeping the set.
+  The next real thing on this surface is removal and rank:
+  ZREM to delete members (deleting the last one deleting the key,
+  like an hdel), ZRANK to answer a member's position, and
+  ZREVRANGE for the members highest-scored first.
