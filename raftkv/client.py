@@ -2006,17 +2006,20 @@ class Session:
         holds no entries yet — ``groups`` — how many consumer
         groups the stream has — ``entries_added`` — since v0.87.0
         the count of entries ever appended, which survives trims
-        and deletes — and ``first_entry`` / ``last_entry``
-        — the [id, {field: value}] pairs at the ends of the stream,
-        None when it holds no entries. A missing key is a client
-        error — not an empty report — and a plain string value is
-        one too. A bad key never goes on the wire and returns the
-        server's error shape instead. It rides the same ReadIndex
-        path as ``get``, so it carries the same session watermark
-        and advances the read watermark from the reply's
-        ``read_index`` exactly the same way: a report queried
-        after your own xadd counts the entry that xadd appended,
-        and a later read never goes backwards past it."""
+        and deletes — ``max_deleted_entry_id`` — since v0.88.0
+        the ID of the last entry a trim or delete took, "0-0"
+        when nothing was ever deleted — and ``first_entry`` /
+        ``last_entry`` — the [id, {field: value}] pairs at the
+        ends of the stream, None when it holds no entries. A
+        missing key is a client error — not an empty report — and
+        a plain string value is one too. A bad key never goes on
+        the wire and returns the server's error shape instead. It
+        rides the same ReadIndex path as ``get``, so it carries
+        the same session watermark and advances the read watermark
+        from the reply's ``read_index`` exactly the same way: a
+        report queried after your own xadd counts the entry that
+        xadd appended, and a later read never goes backwards past
+        it."""
         if self.last_read_index > self.last_write_index:
             min_index = self.last_read_index
             term = self.last_read_term
@@ -5302,12 +5305,15 @@ def xinfo_stream(node_addr: tuple[str, int], key: str,
     xinfo response (``status`` ``ok`` with ``length`` — the number
     of entries — ``last_generated_id`` — the top ID, "0-0" when
     the stream holds no entries yet — ``groups`` — how many
-    consumer groups the stream has — and ``first_entry`` /
-    ``last_entry`` — the [id, {field: value}] pairs at the ends of
-    the stream, None when it holds no entries — plus the
-    ``read_index`` / ``read_term`` they were measured at). A
-    missing key is a client error, not an empty report, and a
-    plain string value is one too."""
+    consumer groups the stream has — ``entries_added`` — since
+    v0.87.0 the count of entries ever appended —
+    ``max_deleted_entry_id`` — since v0.88.0 the ID of the last
+    entry a trim or delete took, "0-0" when nothing was ever
+    deleted — and ``first_entry`` / ``last_entry`` — the [id,
+    {field: value}] pairs at the ends of the stream, None when it
+    holds no entries — plus the ``read_index`` / ``read_term``
+    they were measured at). A missing key is a client error, not
+    an empty report, and a plain string value is one too."""
     return request(node_addr, {"type": "client", "op": "xinfo",
                                "sub": "STREAM", "key": key},
                    timeout=timeout)
@@ -7430,6 +7436,8 @@ def main(argv: list[str] | None = None) -> int:
                         resp.get("last_generated_id"),
                     "groups": resp.get("groups"),
                     "entries_added": resp.get("entries_added"),
+                    "max_deleted_entry_id":
+                        resp.get("max_deleted_entry_id"),
                     "first_entry": resp.get("first_entry"),
                     "last_entry": resp.get("last_entry")}))
         elif op == "geodist":

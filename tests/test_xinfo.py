@@ -2,8 +2,8 @@
 CONSUMERS (v0.70.0).
 
 ``xinfo_stream key`` reports the stream itself — its length, top ID,
-group count, entries-added count (since v0.87.0), and first / last
-entry. ``xinfo_groups key`` lists one
+group count, entries-added count (since v0.87.0), max-deleted-entry-id
+(since v0.88.0), and first / last entry. ``xinfo_groups key`` lists one
 dict per consumer group — its last-delivered ID, entries-read count,
 lag, and pending count. ``xinfo_consumers key group`` lists one dict
 per consumer — its pending count, its idle time, the milliseconds since
@@ -153,6 +153,7 @@ class TestXInfoStore(unittest.TestCase):
             "last_generated_id": "101-0",
             "groups": 1,
             "entries_added": 3,
+            "max_deleted_entry_id": "0-0",
             "first_entry": ["100-5", {"a": "100-5"}],
             "last_entry": ["101-0", {"a": "101-0"}]})
 
@@ -168,6 +169,7 @@ class TestXInfoStore(unittest.TestCase):
             "last_generated_id": "0-0",
             "groups": 1,
             "entries_added": 0,
+            "max_deleted_entry_id": "0-0",
             "first_entry": None,
             "last_entry": None})
 
@@ -243,6 +245,110 @@ class TestXInfoStore(unittest.TestCase):
         self.assertEqual(store.xinfo_stream("s")["length"], 1)
         self.assertEqual(
             store.xinfo_stream("s")["entries_added"], 3)
+
+    def test_max_deleted_entry_id_tracks_trim_and_delete(self):
+        """XINFO STREAM `max-deleted-entry-id` (since v0.88.0) is
+        the ID of the last entry a trim or delete took: three
+        appends, an XTRIM that keeps one, and an XDEL that takes
+        another, leave the max at the greatest ID that went — the
+        trimmed head first, then the deleted tail — while
+        entries-added still counts all three appends."""
+        store = _seed_store()
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "0-0")
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 1})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "100-6")
+        store.apply({"op": "xdel", "key": "s", "ids": ["101-0"]})
+        self.assertEqual(store.xinfo_stream("s")["length"], 0)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "101-0")
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
+
+    def test_max_deleted_entry_id_never_moves_backwards(self):
+        """Deleting the newest entry first, then trimming older
+        ones, leaves the max at the newest: the record is the
+        greatest ID ever deleted, not the most recent deletion —
+        an xdel of an entry already gone cannot rewind it
+        either."""
+        store = _seed_store()
+        store.apply({"op": "xdel", "key": "s", "ids": ["101-0"]})
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "101-0")
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 1})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "101-0")
+
+    def test_max_deleted_entry_id_minid_trim(self):
+        """A MINID trim records the greatest ID below the bound —
+        the last entry the bound took, not the bound itself."""
+        store = _seed_store()
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MINID", "threshold": "101-0"})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "100-6")
+
+    def test_max_deleted_entry_id_counts_inline_trimmed_append(self):
+        """An entry appended by an xadd with an inline MAXLEN 0
+        trim — trimmed straight back out the moment it lands —
+        still counts as deleted: it was appended and then taken,
+        so the max is its ID. The trim empties the stream and
+        deletes the key, so the record dies with it: a fresh
+        stream after that starts at "0-0" again, like Redis."""
+        store = KVStore()
+        resp = store.apply({"op": "xadd", "key": "s",
+                            "pairs": [["a", "1"]], "id": "100-5",
+                            "trim_strategy": "MAXLEN",
+                            "trim_threshold": 0})
+        self.assertEqual(resp.get("xadd"), "100-5")
+        self.assertEqual(resp.get("trimmed"), 1)
+        self.assertIsNone(store.get("s"))
+        resp = store.apply({"op": "xadd", "key": "s",
+                            "pairs": [["a", "2"]], "id": "100-6"})
+        self.assertEqual(resp.get("xadd"), "100-6")
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "0-0")
+
+    def test_max_deleted_entry_id_on_pre_counter_blob(self):
+        """A stream blob written before v0.88.0 carries no
+        max-deleted record: XINFO STREAM reports "0-0" — the
+        entries it lost to trims before the upgrade are not
+        knowable — and the first delete after the upgrade starts
+        the record from the greatest ID that delete took, so a
+        later delete of an already-gone entry cannot move it."""
+        store = KVStore()
+        stream = {"last": "101-0",
+                  "entries": [["100-5", {"a": "1"}],
+                              ["101-0", {"a": "2"}]],
+                  "entries_added": 3}
+        store.apply({"op": "xadd", "key": "s",
+                     "pairs": [["a", "0"]], "id": "100-0"})
+        # Replace the blob with a hand-built pre-v0.88.0 one: two
+        # entries and an entries-added count, no max-deleted
+        # record — as if an earlier version wrote it and a trim
+        # had already taken a third.
+        from raftkv.store import STREAM_PREFIX
+        store._data["s"] = STREAM_PREFIX + json.dumps(
+            stream, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(store.xinfo_stream("s")["length"], 2)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "0-0")
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 1})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "100-5")
+        store.apply({"op": "xdel", "key": "s", "ids": ["100-5"]})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["max_deleted_entry_id"], "100-5")
 
     def test_groups_report_last_delivered_lag_and_pending(self):
         """XINFO GROUPS answers one dict per group, sorted by name:
@@ -484,6 +590,7 @@ class TestXInfoCluster(unittest.TestCase):
                     "last_generated_id": "101-0",
                     "groups": 1,
                     "entries_added": 3,
+                    "max_deleted_entry_id": "0-0",
                     "first_entry": ["100-5", {"a": "100-5"}],
                     "last_entry": ["101-0", {"a": "101-0"}]})
                 self.assertEqual(node.sm.xinfo_groups("events"), [
@@ -587,6 +694,52 @@ class TestXInfoCluster(unittest.TestCase):
             self.assertEqual(resp.get("status"), "ok", resp)
             self.assertEqual(resp.get("length"), 2, resp)
             self.assertEqual(resp.get("entries_added"), 5, resp)
+        finally:
+            cluster.stop_all()
+
+    def test_max_deleted_entry_id_replicates_and_survives_trim(self):
+        """XINFO STREAM `max-deleted-entry-id` replicates to every
+        node and survives a later trim: five appends, an XDEL of
+        the newest, and an XTRIM that keeps two, leave length 2
+        and max-deleted-entry-id at the deleted newest on every
+        node — the later trim of older entries cannot move it
+        backwards — and the Session method reports the same ID,
+        since it rides the same ReadIndex path."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for entry_id in ("100-1", "100-2", "100-3", "100-4",
+                             "100-5"):
+                resp = xadd(addr, pairs=(("n", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            msg = {"type": "client", "op": "xdel", "key": "events",
+                   "ids": ["100-5"]}
+            resp = client_request(addr, msg)
+            self.assertEqual(resp.get("xdel"), 1, resp)
+            msg = {"type": "client", "op": "xtrim", "key": "events",
+                   "strategy": "MAXLEN", "threshold": 2}
+            resp = client_request(addr, msg)
+            self.assertEqual(resp.get("xtrim"), 2, resp)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                report = cluster.nodes[node_id].sm.xinfo_stream(
+                    "events")
+                self.assertEqual(report["length"], 2, report)
+                self.assertEqual(report["entries_added"], 5, report)
+                self.assertEqual(report["max_deleted_entry_id"],
+                                 "100-5", report)
+            session = Session(addr)
+            resp = session.xinfo_stream("events")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("length"), 2, resp)
+            self.assertEqual(resp.get("max_deleted_entry_id"),
+                             "100-5", resp)
         finally:
             cluster.stop_all()
 
@@ -925,6 +1078,7 @@ class TestXInfoCluster(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue()), {
                 "length": 1, "last_generated_id": "100-5",
                 "groups": 1, "entries_added": 1,
+                "max_deleted_entry_id": "0-0",
                 "first_entry": ["100-5", {"a": "1"}],
                 "last_entry": ["100-5", {"a": "1"}]})
             out = io.StringIO()

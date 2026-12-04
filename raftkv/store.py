@@ -223,9 +223,20 @@ def geo_distance(lon1: float, lat1: float, lon2: float,
 # stream created before v0.87.0 carries no counter until its next
 # append, when it starts from the entries still present — the
 # entries it lost to trims before the upgrade are not counted).
+# Since v0.88.0 it also carries an optional
+# "max_deleted_entry_id" — the ID of the last entry a trim or
+# delete took, "0-0" when nothing was ever deleted — advanced at
+# apply time whenever a trim or delete drops an entry, to the
+# greatest ID among the ones that went, so it never moves
+# backwards when an older entry goes after a newer one already
+# did. A stream created before v0.88.0 carries no field until
+# its first delete after the upgrade, and reports "0-0" until
+# then — the entries it lost before the upgrade are not
+# knowable, like the pre-v0.87.0 counter.
 # A stream deleted outright — trimmed to empty, or DEL'd — loses
-# the counter with the key, like Redis, so a fresh stream starts
-# at 0 again. XINFO STREAM reports it as "entries_added". A plain `get` on
+# both counters with the key, like Redis, so a fresh stream starts
+# at 0 again. XINFO STREAM reports them as "entries_added" and
+# "max_deleted_entry_id". A plain `get` on
 # a stream key returns the encoded blob, not an entry, exactly as
 # it does for a hash key. XTRIM (v0.66.0) trims the entries from
 # the front — MAXLEN keeps at most N, MINID drops every entry
@@ -632,14 +643,19 @@ def is_stream(value) -> bool:
     marker prefix and a JSON object with "last" and "entries" —
     and, since v0.67.0, an optional "groups" consumer-group map,
     and since v0.87.0 an optional "entries_added" — the count of
-    entries ever appended, a non-negative integer — behind it. A
-    plain string can only pass this by being hand-built to the
+    entries ever appended, a non-negative integer — and since
+    v0.88.0 an optional "max_deleted_entry_id" — the ID of the
+    last entry a trim or delete took, an explicit "ms-seq" ID
+    (0-0 allowed, it means nothing was ever deleted) — behind it.
+    A plain string can only pass this by being hand-built to the
     exact shape — the same class of collision the hash check has
     — so an XADD trusts the shape. A stream created before groups
     existed carries no "groups" key, and reads like one with no
     groups; one created before v0.87.0 carries no "entries_added"
     key, and reads like one whose count is the entries still
-    present."""
+    present; one created before v0.88.0 carries no
+    "max_deleted_entry_id" key, and reads like one from which
+    nothing was ever deleted."""
     if not isinstance(value, str) or not value.startswith(STREAM_PREFIX):
         return False
     try:
@@ -649,7 +665,8 @@ def is_stream(value) -> bool:
     if (not isinstance(data, dict)
             or not {"last", "entries"} <= set(data)
             or not set(data) <= {"last", "entries", "groups",
-                                 "entries_added"}):
+                                 "entries_added",
+                                 "max_deleted_entry_id"}):
         return False
     last = data["last"]
     if last is not None:
@@ -676,6 +693,18 @@ def is_stream(value) -> bool:
         if (not isinstance(added, int) or isinstance(added, bool)
                 or added < 0):
             return False
+    if "max_deleted_entry_id" in data:
+        deleted = data["max_deleted_entry_id"]
+        if not isinstance(deleted, str):
+            return False
+        try:
+            _, deleted_seq = parse_stream_id(deleted)
+        except ValueError:
+            return False
+        if deleted_seq is None:
+            # A recorded deletion is always fully explicit —
+            # "ms-*" is a request, never a stored ID.
+            return False
     if "groups" in data and not _is_group_map(data["groups"]):
         return False
     return True
@@ -683,11 +712,11 @@ def is_stream(value) -> bool:
 
 def _stream_data(value: str) -> dict:
     """The {"last": ..., "entries": ...} dict behind a stream blob
-    — with the optional "groups" and "entries_added" keys when
-    the stream has them. Only called on values ``is_stream``
-    already accepted, so the JSON is a dict with a valid last ID
-    and a list of [id, fields] entries and the parse cannot
-    fail."""
+    — with the optional "groups", "entries_added", and
+    "max_deleted_entry_id" keys when the stream has them. Only
+    called on values ``is_stream`` already accepted, so the JSON
+    is a dict with a valid last ID and a list of [id, fields]
+    entries and the parse cannot fail."""
     return json.loads(value[len(STREAM_PREFIX):])
 
 
@@ -716,6 +745,28 @@ def _acked_by_every_group(entry_id: str, groups: dict) -> bool:
         if entry_id in group["pending"]:
             return False
     return True
+
+
+def _note_deleted(stream: dict, deleted_ids) -> None:
+    """Record the greatest ID among ``deleted_ids`` as the
+    stream's ``max_deleted_entry_id`` (since v0.88.0) — the ID of
+    the last entry a trim or delete took, "0-0" when nothing was
+    ever deleted — taking the max of the new IDs and the recorded
+    one, since a delete can take an older entry after a newer one
+    already went: an xdel of a middle entry after the head was
+    trimmed, or a trim that only reaches older entries because a
+    newer one was deleted first. A stream created before v0.88.0
+    carries no field and starts from "0-0": the entries it lost
+    to trims before the upgrade are not knowable, like the
+    pre-v0.87.0 entries-added counter. Nothing to record when the
+    list is empty."""
+    if not deleted_ids:
+        return
+    newest = max(_parse_stored_stream_id(i) for i in deleted_ids)
+    current = stream.get("max_deleted_entry_id")
+    if (current is None
+            or newest > _parse_stored_stream_id(current)):
+        stream["max_deleted_entry_id"] = f"{newest[0]}-{newest[1]}"
 
 
 def _trim_stream(stream: dict, strategy: str, threshold,
@@ -765,6 +816,13 @@ def _trim_stream(stream: dict, strategy: str, threshold,
                 for entry_id in list(pending):
                     if entry_id in gone:
                         del pending[entry_id]
+        # The greatest ID among the entries that went is the new
+        # max-deleted-entry-id (since v0.88.0): the removed
+        # entries are a prefix in ID order, so the last one is
+        # the greatest — and it never moves backwards, since a
+        # newer deletion already recorded stays recorded.
+        _note_deleted(stream,
+                      [entry_id for entry_id, _f in entries[:removed]])
         stream["entries"] = entries[removed:]
     return removed
 
@@ -2500,6 +2558,12 @@ class KVStore:
                     for entry_id in list(pending):
                         if entry_id in gone:
                             del pending[entry_id]
+                # The greatest ID among the entries that went is
+                # the new max-deleted-entry-id (since v0.88.0),
+                # and it never moves backwards — a delete of an
+                # older entry after a newer one already went
+                # leaves the newer one recorded.
+                _note_deleted(stream, gone)
                 self._data[key] = _stream_value(stream)
             return {"type": "client_response", "status": "ok",
                     "xdel": removed}
@@ -4381,7 +4445,13 @@ class KVStore:
         that shrink ``length`` (a stream created before v0.87.0
         reports the entries still present until its next append
         starts the counter from there — the entries it lost to
-        trims before the upgrade are not counted) — and
+        trims before the upgrade are not counted) —
+        ``max_deleted_entry_id`` — since v0.88.0 the ID of the
+        last entry a trim or delete took, "0-0" when nothing was
+        ever deleted (a stream created before v0.88.0 reports
+        "0-0" until its first delete after the upgrade starts the
+        record from there — the entries it lost before the
+        upgrade are not knowable) — and
         ``first_entry`` / ``last_entry`` the [id,
         {field: value}] pairs at the ends of the stream, None
         when it holds no entries. Raises TypeError when the value
@@ -4409,6 +4479,8 @@ class KVStore:
                 "groups": len(stream.get("groups", {})),
                 "entries_added": stream.get("entries_added",
                                             len(entries)),
+                "max_deleted_entry_id": stream.get(
+                    "max_deleted_entry_id", "0-0"),
                 "first_entry": ([entries[0][0], dict(entries[0][1])]
                                 if entries else None),
                 "last_entry": ([entries[-1][0], dict(entries[-1][1])]
