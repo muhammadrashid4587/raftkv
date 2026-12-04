@@ -4480,7 +4480,10 @@ entries left in `log.jsonl` are dropped by their index on reload.
   clamping at 0, missing keys and groups, wrongtype, and bad
   arguments; the stamps surviving a snapshot load; and
   cluster-level the full flow replicated to every node, idle times
-  that grow as time passes, the filters end to end, an ack
+  that grow as time passes, the filters end to end (the positive
+  idle filtering — a minimum keeping only the genuinely older
+  entry — and the CLI `--idle` flag were only proven in v0.90.0,
+  see below), an ack
   dropping the entry while the summary form still answers, bad
   arguments as client errors with no log entry, session methods,
   the module functions from a follower, snapshot + restart
@@ -5238,14 +5241,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the counters cannot prove the count, and cluster-level the lag
   replicated to every node and reported by the Session after a
   trim.
+  (The roadmap note after this one named XPENDING with an `IDLE`
+  minimum-idle-time filter as the next candidate — that was stale:
+  the filter shipped in v0.71.0 as `min_idle_ms` on
+  `xpending_entries` and `--idle` on the CLI, and this run checked
+  the code before writing anything, like the v0.84.0 run did for
+  the per-entry form. What the filter never had was end-to-end
+  proof that it filters by real idle time through the wire, so
+  that is what this run shipped instead.)
+- **Streams (XPENDING `IDLE` filter: end-to-end coverage)** — done in v0.90.0,
+  Dec 4, 2026: the `IDLE` minimum-idle-time filter on the
+  per-entry XPENDING — `min_idle_ms` on `Session.xpending_entries`
+  and `client.xpending_entries`, `--idle` on the `xpending` CLI
+  command, carried through the leader's validation and the
+  ReadIndex path since v0.71.0 — is now proven end to end, not
+  just at the store: a cluster test delivers two entries a second
+  apart and shows a 500ms minimum keeping only the older one,
+  with the idle values proving the gap is real, and the minimum
+  composing with the consumer filter; the Session method and the
+  module function from a follower both answer it, including a bad
+  minimum idle rejected client-side; and the CLI answers
+  `--idle 0` with the fresh entry and `--idle 1000000000` with
+  nothing. No behaviour changed — the filter, the store read, and
+  the wire shape are exactly as v0.71.0 shipped them — only the
+  proof that they work through every layer.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: XPENDING with an `IDLE`
-  minimum-idle-time filter (Redis 6.2+) — the per-entry XPENDING
-  report lists every pending entry with its idle time already,
-  but there is no way to ask for only the entries idle at least
-  N milliseconds, so a reaper has to fetch the whole list and
-  filter it client-side; it would need the idle filter carried
-  through the store read, the Session and client methods, and
-  the CLI, with the same "0-0" start and COUNT cap the range
-  form already has.
+  by the next run — candidate: waking a blocked XREADGROUP CLAIM
+  read when a pending entry crosses the idle threshold mid-BLOCK
+  (Redis 8.4's wakeup) — the Features section records the honest
+  limit today: a blocked CLAIM read waits out its block and then
+  claims whatever is idle at apply time, instead of waking the
+  moment an entry becomes claimable; closing that gap needs a
+  wakeup timer on the threshold, not just the watch on stream
+  changes.

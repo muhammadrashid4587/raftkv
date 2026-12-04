@@ -347,6 +347,59 @@ class TestXPendingEntriesCluster(unittest.TestCase):
         finally:
             cluster.stop_all()
 
+    def test_min_idle_filter_keeps_only_older_entries(self):
+        """The minimum idle filters by real idle time end to end,
+        not just the degenerate huge-minimum case: an entry
+        delivered a second ago is kept by a 500ms minimum while
+        one delivered just now is not, and the filter composes
+        with the consumer filter."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for entry_id in ("100-5", "100-6"):
+                resp = xadd(addr, pairs=(("a", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xgroup_create(addr, start_id="0")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xreadgroup(addr, consumer="c1", count=1)
+            self.assertEqual([e[0] for e in resp.get("entries")],
+                             ["100-5"])
+            # A second between the deliveries, so the first entry
+            # has been idle ~1000ms when the second is handed out.
+            time.sleep(1.0)
+            resp = xreadgroup(addr, consumer="c1")
+            self.assertEqual([e[0] for e in resp.get("entries")],
+                             ["100-6"])
+            # A 500ms minimum keeps only the older entry; 0 keeps
+            # both, and the idle values prove the gap is real.
+            resp = xpending_entries(addr, min_idle_ms=500)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            entries = resp.get("entries")
+            self.assertEqual([e["id"] for e in entries], ["100-5"],
+                             resp)
+            self.assertGreaterEqual(entries[0]["idle"], 900, resp)
+            resp = xpending_entries(addr, min_idle_ms=0)
+            entries = resp.get("entries")
+            self.assertEqual([e["id"] for e in entries],
+                             ["100-5", "100-6"], resp)
+            self.assertLess(entries[1]["idle"], 500, resp)
+            # The minimum idle composes with the consumer filter:
+            # c1 holds the older entry, so it survives both
+            # filters together, and nobody's entries survive a
+            # minimum the fresh entry cannot meet.
+            resp = xpending_entries(addr, consumer="c1",
+                                    min_idle_ms=500)
+            self.assertEqual([e["id"] for e in
+                              resp.get("entries")], ["100-5"], resp)
+            resp = xpending_entries(addr, consumer="c1",
+                                    min_idle_ms=10 ** 9)
+            self.assertEqual(resp.get("entries"), [], resp)
+        finally:
+            cluster.stop_all()
+
     def test_invalid_args_rejected_with_no_log_entry(self):
         cluster = Cluster(3)
         try:
@@ -431,6 +484,19 @@ class TestXPendingEntriesCluster(unittest.TestCase):
                 resp = session.xpending_entries("events", "workers",
                                                 count=0)
                 self.assertEqual(resp.get("entries"), [], resp)
+                # A minimum idle of 0 keeps the fresh entry; a huge
+                # one keeps nothing — the idle filter rides the
+                # session method like the consumer and count do.
+                resp = session.xpending_entries("events", "workers",
+                                                min_idle_ms=0)
+                self.assertEqual(len(resp.get("entries")), 1, resp)
+                resp = session.xpending_entries("events", "workers",
+                                                min_idle_ms=10 ** 9)
+                self.assertEqual(resp.get("entries"), [], resp)
+                # A bad minimum idle never goes on the wire.
+                resp = session.xpending_entries("events", "workers",
+                                                min_idle_ms=-1)
+                self.assertEqual(resp.get("status"), "error", resp)
                 # A bad group never goes on the wire, and a missing
                 # key or group is an error, not an empty list.
                 resp = session.xpending_entries("events", "")
@@ -474,6 +540,16 @@ class TestXPendingEntriesCluster(unittest.TestCase):
             self.assertEqual(entry["consumer"], "c1", resp)
             self.assertEqual(entry["deliveries"], 1, resp)
             self.assertIsInstance(entry["idle"], int, resp)
+            # The minimum idle rides the module function too: 0
+            # keeps the fresh entry, a huge minimum keeps nothing.
+            resp = client_xpending_entries(follower_addr, "events",
+                                           "workers", min_idle_ms=0)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(len(resp.get("entries")), 1, resp)
+            resp = client_xpending_entries(follower_addr, "events",
+                                           "workers",
+                                           min_idle_ms=10 ** 9)
+            self.assertEqual(resp.get("entries"), [], resp)
             # A bad group never goes on the wire.
             self.assertEqual(
                 client_xpending_entries(follower_addr, "events", "")
@@ -582,6 +658,24 @@ class TestXPendingEntriesCluster(unittest.TestCase):
                                   "--consumer", "nobody"])
             self.assertEqual(rc, 0, out.getvalue())
             self.assertEqual(json.loads(out.getvalue()), [])
+            # The --idle filter rides the CLI too: a huge minimum
+            # keeps nothing, 0 keeps the fresh entry.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xpending",
+                                  "events", "workers", "-", "+",
+                                  "--idle", "1000000000"])
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), [])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xpending",
+                                  "events", "workers", "-", "+",
+                                  "--idle", "0"])
+            self.assertEqual(rc, 0, out.getvalue())
+            entries = json.loads(out.getvalue())
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["id"], "100-5")
             # A missing key errors.
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
