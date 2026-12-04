@@ -122,6 +122,17 @@ def groups_of(value):
     return data.get("groups", {})
 
 
+def entries_of(value):
+    """The [(id, fields), ...] entries behind a stream blob, or
+    None when the key holds nothing."""
+    if value is None:
+        return None
+    assert is_stream(value), value
+    data = json.loads(value[len(STREAM_PREFIX):])
+    return [(entry_id, dict(fields))
+            for entry_id, fields in data["entries"]]
+
+
 def count_entries(node, request_id):
     """How many entries in a node's in-memory log carry request_id."""
     return sum(1 for e in node.log
@@ -477,36 +488,68 @@ class TestXReadGroupStore(unittest.TestCase):
     def test_xtrim_keepref_keeps_pending_but_skips_data(self):
         """KEEPREF keeps the pending reference of a trimmed entry:
         it still counts in XPENDING, but a later explicit-ID
-        re-read skips it, since its data is gone — and ACKED
-        behaves like KEEPREF in this version."""
-        for mode in ("KEEPREF", "ACKED"):
-            store = KVStore()
-            for entry_id in ("100-5", "100-6", "101-0"):
-                store.apply({"op": "xadd", "key": "s",
-                             "pairs": [["a", entry_id]],
-                             "id": entry_id})
-            store.apply({"op": "xgroup_create", "key": "s",
-                         "group": "g", "start_id": "0"})
-            store.apply({"op": "xreadgroup", "key": "s",
-                         "group": "g", "consumer": "c1", "id": ">"})
-            result = store.apply({"op": "xtrim", "key": "s",
-                                  "strategy": "MAXLEN", "threshold": 1,
-                                  "mode": mode})
-            self.assertEqual(result["xtrim"], 2, result)
-            self.assertEqual(store.xpending("s", "g"),
-                             {"pending": 3, "min_id": "100-5",
-                              "max_id": "101-0",
-                              "consumers": [["c1", 3]]}, mode)
-            result = store.apply({"op": "xreadgroup", "key": "s",
-                                  "group": "g", "consumer": "c1",
-                                  "id": "0"})
-            self.assertEqual(result["entries"],
-                             [["101-0", {"a": "101-0"}]], mode)
-            # The skipped entries are still pending, and still
-            # ackable — the reference survived the trim.
-            result = store.apply({"op": "xack", "key": "s",
-                                  "group": "g", "ids": ["100-5"]})
-            self.assertEqual(result["xack"], 1, result)
+        re-read skips it, since its data is gone."""
+        store = KVStore()
+        for entry_id in ("100-5", "100-6", "101-0"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "s",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">"})
+        result = store.apply({"op": "xtrim", "key": "s",
+                              "strategy": "MAXLEN", "threshold": 1,
+                              "mode": "KEEPREF"})
+        self.assertEqual(result["xtrim"], 2, result)
+        self.assertEqual(store.xpending("s", "g"),
+                         {"pending": 3, "min_id": "100-5",
+                          "max_id": "101-0",
+                          "consumers": [["c1", 3]]})
+        result = store.apply({"op": "xreadgroup", "key": "s",
+                              "group": "g", "consumer": "c1",
+                              "id": "0"})
+        self.assertEqual(result["entries"],
+                         [["101-0", {"a": "101-0"}]])
+        # The skipped entries are still pending, and still
+        # ackable \u2014 the reference survived the trim.
+        result = store.apply({"op": "xack", "key": "s",
+                              "group": "g", "ids": ["100-5"]})
+        self.assertEqual(result["xack"], 1, result)
+
+    def test_xtrim_acked_blocked_by_unacked_then_frees(self):
+        """ACKED (since v0.86.0) drops only entries already acked
+        by every group: with all three entries read but none
+        acked, a trim to one entry removes nothing and the
+        entries and their pending references all stay; acking
+        the two oldest frees exactly those two, and the newest
+        \u2014 still pending \u2014 stays."""
+        store = KVStore()
+        for entry_id in ("100-5", "100-6", "101-0"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "s",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">"})
+        result = store.apply({"op": "xtrim", "key": "s",
+                              "strategy": "MAXLEN", "threshold": 1,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 0, result)
+        self.assertEqual([e[0] for e in entries_of(store.get("s"))],
+                         ["100-5", "100-6", "101-0"])
+        self.assertEqual(store.xpending("s", "g")["pending"], 3)
+        store.apply({"op": "xack", "key": "s", "group": "g",
+                     "ids": ["100-5", "100-6"]})
+        result = store.apply({"op": "xtrim", "key": "s",
+                              "strategy": "MAXLEN", "threshold": 1,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 2, result)
+        self.assertEqual([e[0] for e in entries_of(store.get("s"))],
+                         ["101-0"])
+        self.assertEqual(store.xpending("s", "g"),
+                         {"pending": 1, "min_id": "101-0",
+                          "max_id": "101-0",
+                          "consumers": [["c1", 1]]})
 
     def test_xreadgroup_peek_is_read_only(self):
         """The peek behind a blocking readgroup answers the entries

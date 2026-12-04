@@ -464,6 +464,32 @@ class TestStreamsStore(unittest.TestCase):
         self.assertEqual(pending["pending"], 2, pending)
         self.assertEqual(pending["min_id"], "100-2", pending)
 
+    def test_xadd_inline_trim_acked(self):
+        """An inline trim with ACKED drops only entries already
+        acked by every group: 100-1 acked goes, 100-2 still
+        pending blocks the trim even though the threshold says
+        it should go, and the new entry still lands."""
+        store = KVStore()
+        for entry_id in ("100-1", "100-2", "100-3"):
+            store.apply({"op": "xadd", "key": "events",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "events",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "events",
+                     "group": "g", "consumer": "c1", "id": ">"})
+        store.apply({"op": "xack", "key": "events", "group": "g",
+                     "ids": ["100-1"]})
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "100-4"]], "id": "100-4",
+                              "trim_strategy": "MAXLEN",
+                              "trim_threshold": 3,
+                              "trim_mode": "ACKED"})
+        self.assertEqual(result["xadd"], "100-4", result)
+        self.assertEqual(result["trimmed"], 1, result)
+        self.assertEqual([e[0] for e in entries_of(
+            store.get("events"))], ["100-2", "100-3", "100-4"])
+        self.assertEqual(store.xpending("events", "g")["pending"], 2)
+
     def test_xadd_wrongtype_leaves_value_untouched(self):
         """A plain string value fails an xadd with xadd_failed /
         wrongtype and writes nothing."""
@@ -2001,6 +2027,160 @@ class TestXtrim(unittest.TestCase):
             store.apply({"op": "xadd", "key": "events",
                          "pairs": [["n", "back"]],
                          "id": f"{top_ms}-{int(top_seq) + 1}"})
+
+    def test_xtrim_acked_drops_only_fully_acked(self):
+        """ACKED (since v0.86.0) drops only entries already acked
+        by every group — MAXLEN and MINID alike — and the acked
+        entries were pending nowhere, so XPENDING agrees."""
+        store = self._five()
+        store.apply({"op": "xgroup_create", "key": "events",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "events",
+                     "group": "g", "consumer": "c1", "id": ">"})
+        store.apply({"op": "xack", "key": "events", "group": "g",
+                     "ids": ["100-1", "100-2", "100-3"]})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 2,
+                              "mode": "ACKED"})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["xtrim"], 3, result)
+        self.assertEqual([e[0] for e in entries_of(
+            store.get("events"))], ["100-4", "100-5"])
+        self.assertEqual(store.xpending("events", "g")["pending"], 2)
+        # MINID: the same rule on the other strategy — 100-4 is
+        # still pending, so nothing below 100-5 goes.
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MINID", "threshold": "100-5",
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 0, result)
+        store.apply({"op": "xack", "key": "events", "group": "g",
+                     "ids": ["100-4"]})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MINID", "threshold": "100-5",
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 1, result)
+        self.assertEqual([e[0] for e in entries_of(
+            store.get("events"))], ["100-5"])
+
+    def test_xtrim_acked_unread_group_blocks(self):
+        """A group created at "0" that never read the entries
+        blocks an ACKED trim entirely — it has read nothing, so
+        nothing is acked by it — while a group created at "$"
+        after the entries landed counts them as read (and, with
+        an empty pending list, acked), so it frees the trim.
+        A group created on an empty stream, whose last_delivered
+        is None, blocks everything appended after it until it
+        reads."""
+        store = self._five()
+        store.apply({"op": "xgroup_create", "key": "events",
+                     "group": "g", "start_id": "0"})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 2,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 0, result)
+        self.assertEqual(len(entries_of(store.get("events"))), 5)
+        store = self._five()
+        store.apply({"op": "xgroup_create", "key": "events",
+                     "group": "g", "start_id": "$"})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 2,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 3, result)
+        store = KVStore()
+        store.apply({"op": "xgroup_create", "key": "events",
+                     "group": "g", "start_id": "$", "mkstream": True})
+        for i in range(1, 4):
+            store.apply({"op": "xadd", "key": "events",
+                         "pairs": [["n", str(i)]], "id": f"100-{i}"})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 1,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 0, result)
+        store.apply({"op": "xreadgroup", "key": "events",
+                     "group": "g", "consumer": "c1", "id": ">"})
+        store.apply({"op": "xack", "key": "events", "group": "g",
+                     "ids": ["100-1", "100-2"]})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 1,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 2, result)
+
+    def test_xtrim_acked_needs_every_group(self):
+        """Two groups: one acked everything, the other read but
+        acked nothing — the trim waits for the second group, and
+        frees as soon as it acks."""
+        store = self._five()
+        for group in ("g1", "g2"):
+            store.apply({"op": "xgroup_create", "key": "events",
+                         "group": group, "start_id": "0"})
+            store.apply({"op": "xreadgroup", "key": "events",
+                         "group": group, "consumer": "c1", "id": ">"})
+        store.apply({"op": "xack", "key": "events", "group": "g1",
+                     "ids": ["100-1", "100-2", "100-3", "100-4",
+                             "100-5"]})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 2,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 0, result)
+        store.apply({"op": "xack", "key": "events", "group": "g2",
+                     "ids": ["100-1", "100-2", "100-3"]})
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 2,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 3, result)
+        self.assertEqual([e[0] for e in entries_of(
+            store.get("events"))], ["100-4", "100-5"])
+
+    def test_xtrim_acked_no_groups_trims_like_default(self):
+        """With no consumer groups at all, every entry is acked
+        by every group vacuously, so ACKED trims exactly like
+        the default mode."""
+        store = self._five()
+        result = store.apply({"op": "xtrim", "key": "events",
+                              "strategy": "MAXLEN", "threshold": 2,
+                              "mode": "ACKED"})
+        self.assertEqual(result["xtrim"], 3, result)
+        self.assertEqual([e[0] for e in entries_of(
+            store.get("events"))], ["100-4", "100-5"])
+
+    def test_xtrim_acked_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                for i in range(1, 6):
+                    resp = session.xadd("events", {"n": str(i)},
+                                        id=f"100-{i}")
+                    self.assertEqual(resp.get("status"), "ok", resp)
+                resp = session.xgroup_create("events", "g", "0")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                resp = session.xreadgroup("events", "g", "c1", ">")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                resp = session.xack("events", "g", "100-1", "100-2",
+                                    "100-3")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                # 100-4 is still pending, so the trim stops at
+                # three even though the threshold allows four.
+                resp = session.xtrim("events", "MAXLEN", 1,
+                                     mode="ACKED")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("xtrim"), 3, resp)
+                # A session read after its own trim sees the trim.
+                resp = session.xlen("events")
+                self.assertEqual(resp.get("xlen"), 2, resp)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                self.assertEqual(
+                    [e[0] for e in entries_of(
+                        cluster.nodes[node_id].sm.get("events"))],
+                    ["100-4", "100-5"])
+        finally:
+            cluster.stop_all()
 
     def test_xtrim_survives_snapshot_load(self):
         """A trimmed stream is a plain string in the store, so a

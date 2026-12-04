@@ -3944,11 +3944,9 @@ class RaftNode:
             # govern consumer-group references, and there are
             # consumer groups now — DELREF (and no mode at all)
             # drops the pending reference of a trimmed entry,
-            # KEEPREF keeps it — so the mode is recorded and
-            # honoured at apply time. ACKED is recorded too, and
-            # behaves like KEEPREF there: dropping only entries
-            # already acked by every group would need per-entry
-            # read tracking the store does not keep yet.
+            # KEEPREF keeps it, and ACKED (since v0.86.0) drops
+            # only entries already acked by every group — so the
+            # mode is recorded and honoured at apply time.
             strategy = msg.get("strategy")
             if (not isinstance(strategy, str)
                     or strategy.upper() not in ("MAXLEN", "MINID")):

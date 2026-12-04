@@ -806,7 +806,9 @@ logic and the failure handling, not the key-value API on top.
   `del`, and the mode governs consumer-group references exactly
   like xtrim's: DELREF — and no mode at all, the default —
   drops the pending reference of a trimmed entry, KEEPREF keeps
-  it, and ACKED behaves like KEEPREF in this version. It is a
+  it, and ACKED (since v0.86.0) drops only entries already acked
+  by every group, stopping at the first one some group has not
+  acked. It is a
   pipeline op too. A bad trim — a bad strategy, a threshold of
   the wrong shape, a threshold / approximate flag / mode without
   a strategy — is a client error and appends nothing. The honest
@@ -934,8 +936,11 @@ logic and the failure handling, not the key-value API on top.
   mode at all, the default — drops the pending reference of a
   trimmed entry, so the entry stops being pending in every group;
   KEEPREF keeps it, so the entry stays pending even though its
-  data is gone; ACKED is accepted and behaves like KEEPREF in
-  this version. The honest limit is the same
+  data is gone; ACKED (since v0.86.0) drops only entries already
+  acked by every group — an entry counts as acked by a group
+  when the group has read it and it is no longer pending there —
+  stopping at the first entry some group has not acked, so a
+  later acked entry behind an unacked one stays. The honest limit is the same
   growth as xadd: the whole stream is one blob, so a trim still
   rewrites the blob whole — there is no index over entries.
 - **Streams (XREADGROUP)** — since v0.67.0 `xgroup_create key group
@@ -5041,3 +5046,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   instead of behaving like KEEPREF — the mode the store accepts
   today but does not honour, which needs the per-entry read
   tracking the store does not keep yet.
+- **Streams (XTRIM ACKED mode enforced)** — done in v0.86.0,
+  Dec 4, 2026: `xtrim key MAXLEN [~|=] n | MINID [~|=] id ACKED`
+  — and the same mode on an XADD inline trim — now drops only
+  entries already acked by every consumer group, instead of
+  behaving like KEEPREF the way it did since v0.66.0. An entry
+  counts as acked by a group when the group has read it — its ID
+  is at or below the group's last_delivered — and it is no longer
+  pending there, since an ack removes it from the pending list;
+  a group that never read an entry blocks it, and a group created
+  at "$" after the entries landed counts them as read, like a
+  SETID past them. The trim is a prefix: it stops at the first
+  entry some group has not acked, so a later acked entry behind
+  an unacked one stays, and the stream never gains a hole in the
+  middle. With no groups at all every entry is acked vacuously,
+  so ACKED trims exactly like the default mode. The enforcement
+  needed no new state — last_delivered plus the pending list is
+  the per-entry read tracking the store already kept — and both
+  trim paths share it: the xtrim apply path now calls the same
+  `_trim_stream` the inline XADD trim uses, instead of carrying
+  its own copy of the logic, so the two can never drift apart
+  again. A dropped entry is acked everywhere by definition, so
+  it is pending nowhere and there are no references left to drop.
+  `Session.xtrim`, `client.xtrim`, `xtrim` on the CLI, and the
+  inline trim through `Session.xadd` / `client.xadd` / the CLI
+  `--trim-mode` / the pipeline op — the mode was already
+  validated at every layer, so nothing about the wire shape
+  changed, only what apply time does with it.
+  `tests/test_streams.py` proves it: store-level MAXLEN and MINID
+  dropping only fully-acked entries, a group that never read
+  blocking the trim, a "$" group freeing it, a group created on
+  an empty stream blocking until it reads and acks, two groups
+  where one holds the trim until it acks, no groups trimming
+  like the default, the inline trim dropping only the acked
+  head, and cluster-level the Session trim replicated to every
+  node; and `tests/test_xreadgroup.py` proves it from the
+  group's side: a trim blocked by unacked entries leaves the
+  entries and their pending references in place, and acking the
+  oldest two frees exactly those two.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XINFO STREAM `entries-added`,
+  the count of entries ever appended that survives trims — the
+  one Redis stream field this store cannot report yet, because
+  the stream blob keeps only the entries still in the stream
+  and the top ID, so the count would need a counter carried in
+  the blob and advanced at apply time.

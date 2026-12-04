@@ -678,6 +678,25 @@ def _stream_value(stream: dict) -> str:
                                       separators=(",", ":"))
 
 
+def _acked_by_every_group(entry_id: str, groups: dict) -> bool:
+    """Whether every consumer group has acked ``entry_id``: the
+    group read it — its ID is at or below the group's
+    last_delivered — and it is no longer pending there, since an
+    ack removes it from the pending list. A group whose
+    last_delivered is None has read nothing yet, so nothing is
+    acked by it; a group created with SETID past the entry counts
+    it as read, exactly as Redis does. With no groups at all the
+    answer is vacuously True."""
+    entry = _parse_stored_stream_id(entry_id)
+    for group in groups.values():
+        last = group["last_delivered"]
+        if last is None or entry > _parse_stored_stream_id(last):
+            return False
+        if entry_id in group["pending"]:
+            return False
+    return True
+
+
 def _trim_stream(stream: dict, strategy: str, threshold,
                  mode: str | None) -> int:
     """Trim ``stream``'s entries from the front, in place, the
@@ -687,11 +706,16 @@ def _trim_stream(stream: dict, strategy: str, threshold,
     ("last") never moves: trimming removes entries, it does not
     rewind the stream. A trimmed entry stops being pending in
     every group under DELREF, and no mode at all — the default —
-    while KEEPREF (and ACKED, which behaves like it here) keeps
-    the pending reference even though the entry's data is gone.
-    The caller decides what an empty stream means — XTRIM deletes
-    the key, and an inline XADD trim deletes it too, since the
-    stream is gone either way."""
+    while KEEPREF keeps the pending reference even though the
+    entry's data is gone. ACKED drops only entries already acked
+    by every group, and stops at the first entry some group has
+    not acked, so a later acked entry behind an unacked one stays
+    — the trim is a prefix, never a hole in the middle. A dropped
+    entry is acked everywhere by definition, so it is pending
+    nowhere and there are no references left to drop. The caller
+    decides what an empty stream means — XTRIM deletes the key,
+    and an inline XADD trim deletes it too, since the stream is
+    gone either way."""
     entries = stream["entries"]
     if strategy == "MAXLEN":
         removed = max(0, len(entries) - threshold)
@@ -703,6 +727,15 @@ def _trim_stream(stream: dict, strategy: str, threshold,
                 removed += 1
             else:
                 break
+    if mode == "ACKED":
+        acked = 0
+        for entry_id, _fields in entries[:removed]:
+            if _acked_by_every_group(entry_id,
+                                     stream.get("groups", {})):
+                acked += 1
+            else:
+                break
+        removed = acked
     if removed:
         if mode not in ("KEEPREF", "ACKED"):
             gone = {entry_id for entry_id, _f in entries[:removed]}
@@ -2294,17 +2327,18 @@ class KVStore:
             # entry stays pending (and still counts in XPENDING)
             # even though its data is gone, and a later XREADGROUP
             # with an explicit ID simply skips it, since there is
-            # nothing left to return. ACKED is accepted and
-            # behaves like KEEPREF in this version: dropping only
-            # entries already acked by every group would need
-            # per-entry read tracking the store does not keep yet.
-            # The strategy and threshold were validated on the
-            # leader before the entry was logged (MAXLEN with a
-            # non-negative integer threshold, MINID with a bound
-            # a range bound can parse), so by apply time they
-            # are well-formed — a hand-built log entry with a bad
-            # strategy or threshold still raises rather than
-            # silently trimming nonsense.
+            # nothing left to return. ACKED (since v0.86.0) drops
+            # only entries already acked by every group, stopping
+            # at the first one some group has not acked — the
+            # per-entry read tracking is the group's
+            # last_delivered plus its pending list, so no new
+            # state was needed. The strategy and threshold were
+            # validated on the leader before the entry was logged
+            # (MAXLEN with a non-negative integer threshold, MINID
+            # with a bound a range bound can parse), so by apply
+            # time they are well-formed — a hand-built log entry
+            # with a bad strategy or threshold still raises rather
+            # than silently trimming nonsense.
             key = command["key"]
             strategy = command.get("strategy")
             threshold = command.get("threshold")
@@ -2322,7 +2356,7 @@ class KVStore:
                 if not isinstance(threshold, str):
                     raise ValueError(
                         "xtrim MINID threshold must be a string")
-                min_id = parse_stream_range_bound(threshold)
+                parse_stream_range_bound(threshold)
             current = self._data.get(key)
             if current is None:
                 return {"type": "client_response", "status": "ok",
@@ -2335,37 +2369,21 @@ class KVStore:
                         "error": "xtrim failed: value of "
                                  f"{key!r} is not a stream"}
             stream = _stream_data(current)
-            entries = stream["entries"]
-            if strategy == "MAXLEN":
-                removed = max(0, len(entries) - threshold)
-                kept = entries[removed:]
-            else:
-                removed = 0
-                for entry_id, _fields in entries:
-                    if parse_stream_id(entry_id) < min_id:
-                        removed += 1
-                    else:
-                        break
-                kept = entries[removed:]
-            if removed:
-                # Trimming drops the pending references of the
-                # entries that went — DELREF, and no mode at all
-                # — so a trimmed entry stops being pending in
-                # every group; KEEPREF (and ACKED, which behaves
-                # like it here) keeps them, so the entry stays
-                # pending even though its data is gone. A trim
-                # that empties the stream deletes the key
-                # outright, groups and all, so there is nothing
-                # left to drop there.
-                mode = command.get("mode")
-                if mode not in ("KEEPREF", "ACKED"):
-                    gone = {entry_id for entry_id, _f
-                            in entries[:removed]}
-                    for group in stream.get("groups", {}).values():
-                        pending = group["pending"]
-                        for entry_id in list(pending):
-                            if entry_id in gone:
-                                del pending[entry_id]
+            # The trim itself lives in _trim_stream, the same one
+            # an inline XADD trim uses, so the two can never drift
+            # apart: MAXLEN / MINID pick the candidate prefix and
+            # the mode decides what goes — DELREF, and no mode at
+            # all, drops the pending references of the entries
+            # that went; KEEPREF keeps them, so the entry stays
+            # pending even though its data is gone; ACKED drops
+            # only entries already acked by every group, stopping
+            # at the first one some group has not acked. A trim
+            # that empties the stream deletes the key outright,
+            # groups and all, so there is nothing left to drop
+            # there.
+            mode = command.get("mode")
+            removed = _trim_stream(stream, strategy, threshold, mode)
+            kept = stream["entries"]
             if not kept:
                 del self._data[key]
                 idx = bisect.bisect_left(self._keys, key)

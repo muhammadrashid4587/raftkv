@@ -1187,7 +1187,9 @@ class Session:
         or ACKED when one is given: those govern consumer-group
         references — DELREF, and no mode at all, drops the pending
         reference of a trimmed entry, KEEPREF keeps it, and ACKED
-        behaves like KEEPREF in this version. A bad strategy,
+        (since v0.86.0) drops only entries already acked by every
+        group, stopping at the first one some group has not acked.
+        A bad strategy,
         threshold, or mode never goes on the wire and returns the
         server's error shape instead. The outcome is decided at
         apply time, at the entry's position in the log, so a retry
@@ -4571,7 +4573,9 @@ def xtrim(node_addr: tuple[str, int], key: str, strategy: str,
     DELREF, or ACKED when one is given: those govern consumer-group
     references — DELREF, and no mode at all, drops the pending
     reference of a trimmed entry, KEEPREF keeps it, and ACKED
-    behaves like KEEPREF in this version. A bad strategy,
+    (since v0.86.0) drops only entries already acked by every
+    group, stopping at the first one some group has not acked.
+    A bad strategy,
     threshold, or mode never goes on the wire and returns the
     server's error shape instead. A successful xtrim keeps the
     key's TTL deadline when entries remain, like an xadd, and a
@@ -6313,7 +6317,8 @@ def main(argv: list[str] | None = None) -> int:
                              "inline trim: DELREF (the default) "
                              "drops the pending reference of a "
                              "trimmed entry, KEEPREF keeps it, "
-                             "ACKED behaves like KEEPREF")
+                             "ACKED drops only entries acked by "
+                             "every group")
     p_xadd.add_argument("--client-id", default=None,
                         help="session id for at-most-once writes: a retry "
                              "with the same client id + request id returns "
@@ -6408,7 +6413,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="consumer-group reference mode: DELREF "
                               "(the default) drops the pending "
                               "reference of a trimmed entry, KEEPREF "
-                              "keeps it, ACKED behaves like KEEPREF")
+                              "keeps it, ACKED drops only entries "
+                              "acked by every group")
     p_xtrim.add_argument("--client-id", default=None,
                         help="session id for at-most-once writes: a retry "
                              "with the same client id + request id returns "
