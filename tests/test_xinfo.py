@@ -479,6 +479,169 @@ class TestXInfoStore(unittest.TestCase):
             loaded.xinfo_consumers("s", "h", 1700000003000),
             [{"name": "c3", "pending": 0, "idle": 1000, "lag": 2}])
 
+    def test_group_lag_survives_trim_of_unread_entries(self):
+        """XINFO GROUPS lag (since v0.89.0) is counted from the
+        entries-added counter, not the entries still in the
+        stream: five appends, a group that read two, and a trim
+        that takes a third entry the group never read leave the
+        lag at 3 — the trimmed entry still counts, and so do the
+        two that survive — and reading the rest brings it to 0,
+        since the group has passed the trimmed entry by then."""
+        store = KVStore()
+        for entry_id in ("100-1", "100-2", "100-3", "100-4",
+                         "100-5"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "s",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">", "count": 2,
+                     "seen_ms": 1700000000000})
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 3)
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 2})
+        self.assertEqual(store.xinfo_stream("s")["length"], 2)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 5)
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 3)
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">",
+                     "seen_ms": 1700000001000})
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 0)
+
+    def test_group_lag_survives_xdel_of_unread_entry(self):
+        """An XDEL that takes an entry past the group's last
+        delivery leaves the lag alone: the entry was appended
+        after the delivery and never read, so it still counts —
+        the old count from the surviving entries would have
+        dropped it."""
+        store = _seed_store()
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 1)
+        store.apply({"op": "xdel", "key": "s", "ids": ["101-0"]})
+        self.assertEqual(store.xinfo_stream("s")["length"], 2)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 1)
+
+    def test_consumer_lag_survives_trim_of_unread_entries(self):
+        """XINFO CONSUMERS lag (since v0.89.0) is counted from
+        the entries-added counter too: a consumer that read two
+        of five keeps a lag of 3 after a trim takes a third entry
+        it never read, and reading the rest brings it to 0."""
+        store = KVStore()
+        for entry_id in ("100-1", "100-2", "100-3", "100-4",
+                         "100-5"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "s",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">", "count": 2,
+                     "seen_ms": 1700000000000})
+        self.assertEqual(
+            store.xinfo_consumers("s", "g", 1700000003000),
+            [{"name": "c1", "pending": 2, "idle": 3000, "lag": 3}])
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 2})
+        # The trim drops the pending references too — the default
+        # mode is DELREF — but the consumer stays listed, and
+        # its lag is still 3.
+        self.assertEqual(
+            store.xinfo_consumers("s", "g", 1700000003000),
+            [{"name": "c1", "pending": 0, "idle": 3000, "lag": 3}])
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">",
+                     "seen_ms": 1700000001000})
+        self.assertEqual(
+            store.xinfo_consumers("s", "g", 1700000003000),
+            [{"name": "c1", "pending": 2, "idle": 2000, "lag": 0}])
+
+    def test_setid_rewind_recomputes_lag(self):
+        """A SETID that rewinds the read position recomputes the
+        lag from the new position: a group that had read to the
+        second of three entries and is set back to the first
+        owes two again, not the one it owed before the rewind."""
+        store = _seed_store()
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 1)
+        store.apply({"op": "xgroup_setid", "key": "s", "group": "g",
+                     "id": "100-5"})
+        self.assertEqual(store.xinfo_groups("s")[0], {
+            "name": "g", "last_delivered_id": "100-5",
+            "entries_read": None, "lag": 2, "pending": 2})
+
+    def test_group_lag_dollar_create_counts_only_new_entries(self):
+        """A group created with "$" starts its lag at the entries
+        added after it: three entries already there do not count,
+        and reading the two appended after it brings the lag to
+        0."""
+        store = KVStore()
+        for entry_id in ("100-5", "100-6", "101-0"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "s",
+                     "group": "g", "start_id": "$"})
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 0)
+        for entry_id in ("102-0", "103-0"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 2)
+        store.apply({"op": "xreadgroup", "key": "s", "group": "g",
+                     "consumer": "c1", "id": ">",
+                     "seen_ms": 1700000000000})
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 0)
+
+    def test_group_without_entries_upto_falls_back(self):
+        """A group from before v0.89.0 carries no entries-upto
+        count: when the counters can prove the count — nothing
+        was ever deleted — its lag is still exact, and when they
+        cannot — a trim took an entry past its last delivery —
+        it falls back to counting the entries still in the
+        stream, the old undercount, rather than guessing. The
+        same holds for the consumer's lag."""
+        store = KVStore()
+        stream = {"last": "100-5",
+                  "entries": [["100-1", {"a": "1"}],
+                              ["100-2", {"a": "2"}],
+                              ["100-3", {"a": "3"}],
+                              ["100-4", {"a": "4"}],
+                              ["100-5", {"a": "5"}]],
+                  "entries_added": 5,
+                  "groups": {"g": {
+                      "last_delivered": "100-2",
+                      "pending": {
+                          "100-1": {"consumer": "c1",
+                                    "deliveries": 1},
+                          "100-2": {"consumer": "c1",
+                                    "deliveries": 1}},
+                      "consumers": {
+                          "c1": {"last_seen_ms": 1700000000000,
+                                 "last_delivered_id": "100-2"}}}}}
+        store.apply({"op": "xadd", "key": "s",
+                     "pairs": [["a", "0"]], "id": "100-0"})
+        # Replace the blob with a hand-built pre-v0.89.0 one: a
+        # group with no entries-upto count, as if an earlier
+        # version wrote it.
+        from raftkv.store import STREAM_PREFIX
+        store._data["s"] = STREAM_PREFIX + json.dumps(
+            stream, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 3)
+        self.assertEqual(
+            store.xinfo_consumers("s", "g", 1700000003000),
+            [{"name": "c1", "pending": 2, "idle": 3000, "lag": 3}])
+        # A trim that takes 100-3 — past the group's last
+        # delivery, never read — leaves the counters unable to
+        # prove the split, so both lags fall back to the two
+        # entries still past it, one short of the true three.
+        # The trim drops the pending references too — the
+        # default mode is DELREF — but the group and consumer
+        # stay listed.
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 2})
+        self.assertEqual(store.xinfo_groups("s")[0]["lag"], 2)
+        self.assertEqual(
+            store.xinfo_consumers("s", "g", 1700000003000),
+            [{"name": "c1", "pending": 0, "idle": 3000, "lag": 2}])
+
     def test_consumer_that_only_polled_is_not_listed(self):
         """A consumer that only ever polled an empty group was
         never handed an entry, so the read wrote nothing and the
@@ -694,6 +857,60 @@ class TestXInfoCluster(unittest.TestCase):
             self.assertEqual(resp.get("status"), "ok", resp)
             self.assertEqual(resp.get("length"), 2, resp)
             self.assertEqual(resp.get("entries_added"), 5, resp)
+        finally:
+            cluster.stop_all()
+
+    def test_group_lag_replicates_and_survives_trim(self):
+        """XINFO GROUPS / CONSUMERS lag replicates to every node
+        and survives a trim: five appends, a group that read two,
+        and a trim that takes a third entry the group never read
+        leave the lag at 3 on every node — and the Session
+        methods report the same count, since they ride the same
+        ReadIndex path."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for entry_id in ("100-1", "100-2", "100-3", "100-4",
+                             "100-5"):
+                resp = xadd(addr, pairs=(("n", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xgroup_create(addr, start_id="0")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xreadgroup(addr, consumer="c1", count=2)
+            self.assertEqual([e[0] for e in resp.get("entries")],
+                             ["100-1", "100-2"])
+            msg = {"type": "client", "op": "xtrim", "key": "events",
+                   "strategy": "MAXLEN", "threshold": 2}
+            resp = client_request(addr, msg)
+            self.assertEqual(resp.get("xtrim"), 3, resp)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                node = cluster.nodes[node_id]
+                self.assertEqual(node.sm.xinfo_groups("events"), [
+                    {"name": "workers",
+                     "last_delivered_id": "100-2",
+                     "entries_read": None, "lag": 3,
+                     "pending": 0}])
+                consumers = node.sm.xinfo_consumers(
+                    "events", "workers", 1700000003000)
+                self.assertEqual(
+                    [(c["name"], c["pending"], c["lag"])
+                     for c in consumers],
+                    [("c1", 0, 3)])
+            session = Session(addr)
+            resp = session.xinfo_groups("events")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("groups")[0]["lag"], 3, resp)
+            resp = session.xinfo_consumers("events", "workers")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(
+                resp.get("consumers")[0]["lag"], 3, resp)
         finally:
             cluster.stop_all()
 

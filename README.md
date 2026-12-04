@@ -1327,25 +1327,38 @@ logic and the failure handling, not the key-value API on top.
   with "$" and nothing has been handed out yet — `entries_read` —
   the count an XGROUP SETID ... ENTRIESREAD set, None when no
   SETID ever set it — `lag` — the entries appended after the
-  group's last delivery that it has not read yet — and `pending` —
-  the entries handed out and not yet acked. CONSUMERS reports one
-  dict per consumer of the group, sorted by consumer name: `name`,
-  `pending` — the entries handed out to that consumer and not yet
-  acked — `idle` — the milliseconds since that consumer was last
-  handed an entry, None when it was never handed one through a
-  delivery this version stamped — and, since v0.74.0, `lag` — the
-  entries in the stream past the newest entry ever handed to that
-  consumer, the per-consumer analogue of the group's lag, None
-  when its deliveries all came from replays of pre-v0.74.0 log
-  entries, which carry no last-delivered ID. The idle time is
+  group's last delivery that it has not read yet, counted from
+  `entries-added` since v0.89.0 — `entries-added` minus the
+  entries appended at or before its last delivery, a count the
+  group carries in the blob and every ">" delivery advances, so
+  a trim or delete that took entries the group never read no
+  longer makes it undercount; the lag follows the position, not
+  `entries_read` — a SETID that sets ENTRIESREAD reports the
+  count it set, and the lag follows the ID it moved to — and
+  `pending` — the entries handed out and not yet acked.
+  CONSUMERS reports one dict per consumer of the group, sorted
+  by consumer name: `name`, `pending` — the entries handed out
+  to that consumer and not yet acked — `idle` — the milliseconds
+  since that consumer was last handed an entry, None when it was
+  never handed one through a delivery this version stamped — and,
+  since v0.74.0, `lag` — the entries in the stream past the
+  newest entry ever handed to that consumer, the per-consumer
+  analogue of the group's lag, counted from `entries-added`
+  since v0.89.0 the same way — `entries-added` minus the entries
+  appended at or before that newest entry, a count the
+  consumer's record carries and every delivery that moves it
+  advances — None when its deliveries all came from replays of
+  pre-v0.74.0 log entries, which carry no last-delivered ID.
+  The idle time is
   tracked, not guessed: every xreadgroup stamps the consumer's
   last-seen millisecond — fixed by the leader at log time, like an
   xadd auto ID, so every replica records the same stamp and a
   replay or a snapshot restores it exactly — in the group's
   `consumers` map in the stream blob, so it survives snapshots
   and replay like the rest of the group, and a delivery records
-  the newest entry ID it handed that consumer there too, so the
-  lag is tracked the same way. A NOACK delivery stamps it too,
+  the newest entry ID it handed that consumer there too, and the
+  entries appended at or before it, so the lag is tracked the
+  same way. A NOACK delivery stamps it too,
   and so does a re-read — and a claim records the newest entry it
   claimed as the claiming consumer's last delivery, though never
   moving a last delivery backwards past an entry the consumer was
@@ -1367,9 +1380,19 @@ logic and the failure handling, not the key-value API on top.
   case before it is served, so every node reports the same
   spelling. The honest limits are the same growth as xadd — the
   whole stream is one blob, so a report still reads the blob whole
-  — and the scope: the lag is counted from the entries still in
-  the stream, so a trim makes it undercount the entries a group
-  or a consumer never read, and entries handed to other consumers
+  — and the scope: the lag is counted from `entries-added` since
+  v0.89.0, so a trim no longer makes it undercount — but a group
+  or consumer from before v0.89.0 carries no count of its own, so
+  its lag is derived from the counters when they can prove it and
+  counted from the entries still in the stream when they cannot,
+  which still undercounts when a trim took entries past its last
+  delivery; and a claim of an entry the counters cannot place
+  leaves a consumer's count where it was, so its lag can
+  undercount until its next ">" delivery; and a delivery that
+  carries a group past entries deleted from the middle of its
+  unread range leaves its count short by those entries, so its
+  lag can overcount by them until the counters can prove the
+  position again; and entries handed to other consumers
   count as lag for this one, since it has not read them — the lag
   is how far behind the stream head the consumer sits, not how
   many entries it still holds pending; there is no radix tree, so
@@ -5176,3 +5199,53 @@ entries left in `log.jsonl` are dropped by their index on reload.
   entries a group never read, and now that both `entries-added`
   and `max-deleted-entry-id` are tracked, the lag can be
   computed from the counters instead of the surviving entries.
+- **Streams (XINFO GROUPS / CONSUMERS `lag` from `entries-added`)** — done in v0.89.0,
+  Dec 4, 2026: XINFO GROUPS and XINFO CONSUMERS now count `lag`
+  from the `entries-added` counter — `entries-added` minus the
+  entries appended at or before the group's last delivery, or
+  the consumer's newest delivery — instead of counting the
+  entries still in the stream, so a trim or delete that took
+  entries a group or consumer never read no longer makes the lag
+  undercount. The count rides in the stream blob as an optional
+  `entries_upto` key on the group and on each consumer record:
+  a create sets it from the start ID ("$" the entries added so
+  far, "0" zero), a ">" delivery advances it past the entries it
+  handed out, a SETID recomputes it from the ID it moved to, and
+  a claim advances the claiming consumer's count when the
+  counters can place the claimed entry — while `entries_read`,
+  the count a SETID ... ENTRIESREAD sets, stays a reported field
+  only: the lag follows the position, not the count a SETID set.
+  A group or consumer from before v0.89.0 carries no count, so
+  its lag is derived from the counters when they can prove it
+  and counted from the surviving entries when they cannot, which
+  still undercounts when a trim took entries past its last
+  delivery; a claim the counters cannot place leaves a
+  consumer's count where it was, so its lag can undercount until
+  its next ">" delivery; and a delivery that carries a group
+  past entries deleted from the middle of its unread range
+  leaves its count short by those entries, so its lag can
+  overcount by them until the counters can prove the position
+  again. `Session.xinfo_groups`, `Session.xinfo_consumers`,
+  `client.xinfo_groups`, `client.xinfo_consumers`, and `xinfo
+  GROUPS|CONSUMERS` on the CLI all report it — the reply shapes
+  are unchanged — and the counts ride snapshots and replay like
+  the rest of the blob, so every node agrees on them.
+  `tests/test_xinfo.py` proves it: store-level the group and
+  consumer lag surviving an XTRIM and an XDEL of entries never
+  read, a SETID rewind recomputing the lag from the new position,
+  a "$" group counting only the entries added after it, a
+  pre-v0.89.0 group falling back to the surviving entries when
+  the counters cannot prove the count, and cluster-level the lag
+  replicated to every node and reported by the Session after a
+  trim.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XPENDING with an `IDLE`
+  minimum-idle-time filter (Redis 6.2+) — the per-entry XPENDING
+  report lists every pending entry with its idle time already,
+  but there is no way to ask for only the entries idle at least
+  N milliseconds, so a reaper has to fetch the whole list and
+  filter it client-side; it would need the idle filter carried
+  through the store read, the Session and client methods, and
+  the CLI, with the same "0-0" start and COUNT cap the range
+  form already has.

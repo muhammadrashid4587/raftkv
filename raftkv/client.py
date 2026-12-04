@@ -2049,7 +2049,10 @@ class Session:
         ``entries_read`` — the count an XGROUP SETID ...
         ENTRIESREAD set, None when no SETID ever set it —
         ``lag`` — the entries appended after the group's last
-        delivery that it has not read yet — and ``pending`` — the
+        delivery that it has not read yet, counted from the
+        entries-added counter since v0.89.0, so a trim or delete
+        that took entries the group never read no longer makes it
+        undercount — and ``pending`` — the
         entries handed out and not yet acked. A missing key is a
         client error — not an empty list — and a plain string
         value is one too. A bad key never goes on the wire and
@@ -2090,7 +2093,10 @@ class Session:
         entry, None when it was never handed one through a
         delivery this version stamped — and ``lag`` — the entries
         in the stream past the newest entry ever handed to that
-        consumer, None when no stamped delivery recorded one. A
+        consumer, counted from the entries-added counter since
+        v0.89.0, so a trim or delete that took entries the
+        consumer never read no longer makes it undercount, None
+        when no stamped delivery recorded one. A
         missing key or group is a client error — not an empty
         list — and a plain string value is one too. A bad group
         never goes on the wire and returns the server's error
@@ -5353,7 +5359,8 @@ def xinfo_consumers(node_addr: tuple[str, int], key: str, group: str,
     ``name``, ``pending``, ``idle`` the milliseconds since
     that consumer was last handed an entry, and ``lag`` the
     entries in the stream past the newest entry ever handed
-    to that consumer — plus the
+    to that consumer, counted from the entries-added counter
+    since v0.89.0 — plus the
     ``read_index`` / ``read_term`` they were measured at). A
     missing key or group is a client error, not an empty list,
     and a plain string value is one too. A bad group never goes

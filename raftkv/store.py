@@ -270,7 +270,23 @@ def geo_distance(lon1: float, lat1: float, lon2: float,
 # how long each consumer has been idle. Since v0.74.0 the record
 # also carries "last_delivered_id" — the newest entry ID ever
 # handed to that consumer, so XINFO CONSUMERS can report the
-# consumer's lag: the entries in the stream past that ID. A
+# consumer's lag: the entries in the stream past that ID. Since
+# v0.89.0 the group may also carry "entries_upto" — the number of
+# entries appended at or before its last_delivered, and each
+# consumer record may carry one too, the number appended at or
+# before that consumer's last_delivered_id — so XINFO GROUPS and
+# XINFO CONSUMERS can report the lag from the entries-added
+# counter (entries_added minus entries_upto) instead of counting
+# the entries still in the stream, which undercounts whenever a
+# trim or delete took entries the group or consumer never read.
+# The count is maintained where last_delivered moves: a create
+# sets it from the start ID ("$" the entries added so far, "0"
+# zero), a ">" delivery advances it past the entries it handed
+# out, and a SETID recomputes it from the ID it moved to — a
+# group or consumer from before v0.89.0 carries no count, and
+# reads like one whose lag is derived from the counters when
+# they can prove it and counted from the surviving entries when
+# they cannot. A
 # consumer only appears there
 # once it has been handed at least one entry: a readgroup that
 # hands out nothing writes nothing at all, so a consumer that
@@ -411,8 +427,67 @@ def parse_stream_range_bound(bound: str) -> tuple[int, int]:
     return ms, seq
 
 
+def _entries_appended_up_to(stream, id_str):
+    """The number of entries appended at or before ``id_str`` —
+    the entries still in the stream at or below it, plus the ones
+    a trim or delete took at or below it — or None when the
+    stream's counters cannot prove the second half. The taken
+    entries are ``entries_added`` minus the entries still present,
+    and every one of them counts when the greatest ID ever taken
+    (``max_deleted_entry_id``) is at or below ``id_str`` — and
+    there are none to add when nothing was ever taken — but when
+    entries past ``id_str`` were taken, the split between the
+    taken entries at or below it and past it is not recorded, so
+    the count is unknown and the caller falls back to counting
+    the surviving entries. A stream created before v0.87.0
+    carries no ``entries_added`` and reports the entries still
+    present as the count, so the taken half reads as zero — the
+    same approximation XINFO STREAM already makes for it — and
+    one created before v0.88.0 carries no ``max_deleted_entry_id``,
+    so a taken half past ``id_str`` reads as unknown rather than
+    guessed. Pure read: no state change."""
+    entries = stream["entries"]
+    upto = _parse_stored_stream_id(id_str)
+    surviving = sum(1 for eid, _fields in entries
+                    if parse_stream_id(eid) <= upto)
+    added = stream.get("entries_added", len(entries))
+    taken = added - len(entries)
+    if taken <= 0:
+        return surviving
+    max_deleted = stream.get("max_deleted_entry_id")
+    if (max_deleted is not None
+            and _parse_stored_stream_id(max_deleted) <= upto):
+        return surviving + taken
+    return None
+
+
+def _lag_after(stream, entries_added, last_id, entries_upto):
+    """The lag past ``last_id`` — the entries appended after it
+    that have not been read yet — counted from the entries-added
+    counter: ``entries_added`` minus the entries appended at or
+    before ``last_id``. That count is ``entries_upto`` when the
+    group or consumer carries one, else derived from the stream's
+    counters when they can prove it, else the entries still in
+    the stream past the ID — the count that undercounts whenever
+    a trim or delete took entries past the ID that were never
+    read. ``last_id`` None means nothing was ever delivered, so
+    every entry added counts. Clamped at 0, so a count that runs
+    past the entries added never reads negative. Pure read: no
+    state change."""
+    if last_id is None:
+        return entries_added
+    upto = entries_upto
+    if upto is None:
+        upto = _entries_appended_up_to(stream, last_id)
+    if upto is not None:
+        return max(0, entries_added - upto)
+    after = _parse_stored_stream_id(last_id)
+    return sum(1 for eid, _fields in stream["entries"]
+               if parse_stream_id(eid) > after)
+
+
 def _stamp_consumer_delivery(state, consumer, seen_ms,
-                             delivered_id=None):
+                             delivered_id=None, stream=None):
     """Record that ``consumer`` was handed an entry at wall-clock
     millisecond ``seen_ms`` — fixed by the leader at log time, like
     an xadd auto ID — in the group's "consumers" map:
@@ -423,7 +498,18 @@ def _stamp_consumer_delivery(state, consumer, seen_ms,
     ``delivered_id`` of None leaves the last-delivered ID alone,
     so a stamp that names no entry still records the sighting.
     A record written before v0.74.0 carries no last-delivered ID;
-    stamping it adds one, and until then its lag reads None."""
+    stamping it adds one, and until then its lag reads None.
+    Since v0.89.0 the stamp also keeps ``entries_upto`` — the
+    number of entries appended at or before the consumer's newest
+    delivery, so XINFO CONSUMERS can count its lag from the
+    entries-added counter: when the delivery is the group's
+    newest, that is the group's own ``entries_upto``, and
+    otherwise it is derived from the stream's counters when they
+    can prove it (``stream`` carries them) — a delivery the
+    counters cannot place leaves the count where it was, so the
+    lag falls back to the surviving entries rather than guessing.
+    The count never moves backwards: a delivery only ever hands
+    the consumer entries at or past what it was handed before."""
     consumers = state.setdefault("consumers", {})
     record = consumers.get(consumer)
     if record is None:
@@ -436,10 +522,18 @@ def _stamp_consumer_delivery(state, consumer, seen_ms,
                 or _parse_stored_stream_id(delivered_id)
                 > _parse_stored_stream_id(previous)):
             record["last_delivered_id"] = delivered_id
+            if (delivered_id == state["last_delivered"]
+                    and "entries_upto" in state):
+                record["entries_upto"] = state["entries_upto"]
+            elif stream is not None:
+                derived = _entries_appended_up_to(stream,
+                                                  delivered_id)
+                if derived is not None:
+                    record["entries_upto"] = derived
 
 
 def _xreadgroup_deliver(entries, state, consumer, id_str, count,
-                        noack, seen_ms):
+                        noack, seen_ms, stream=None):
     """Hand out entries for one stream to one consumer of one
     group — the shared delivery step of a single-stream xreadgroup
     and a multi-stream one. With ``id`` ">" the entries appended
@@ -464,7 +558,16 @@ def _xreadgroup_deliver(entries, state, consumer, id_str, count,
     time or write the stream blob back — the caller does that once
     per stream, with the newest entry handed. ``count`` is the
     budget for this stream alone: a caller sharing one budget
-    across streams passes what is left of it."""
+    across streams passes what is left of it. Since v0.89.0 a
+    ">" delivery also advances the group's ``entries_upto`` — the
+    entries appended at or before its new last delivery, so XINFO
+    GROUPS can count the lag from the entries-added counter:
+    derived from the stream's counters when they can prove it
+    (``stream`` carries them — a peek passes none, so a peek
+    advances nothing), and otherwise carried forward from the
+    count the group already held plus the entries this delivery
+    handed out. A re-read never moves it: it hands out entries
+    the group was already carried past."""
     if id_str == ">":
         # New entries: everything after the group's last
         # delivery.
@@ -484,6 +587,13 @@ def _xreadgroup_deliver(entries, state, consumer, id_str, count,
                         info["delivered_ms"] = seen_ms
                     state["pending"][eid] = info
             state["last_delivered"] = chosen[-1][0]
+            if stream is not None:
+                derived = _entries_appended_up_to(
+                    stream, chosen[-1][0])
+                if derived is not None:
+                    state["entries_upto"] = derived
+                elif "entries_upto" in state:
+                    state["entries_upto"] += len(chosen)
         return chosen
     # Pending entries: the consumer's own unacked ones, at or
     # after the given ID.
@@ -553,13 +663,21 @@ def _is_group_map(groups) -> bool:
     which carry no stamp. Since v0.69.0 a group may also carry
     "entries_read" — the count an XGROUP SETID ... ENTRIESREAD
     set, a non-negative integer, absent when no SETID ever set
-    it. Since v0.70.0 a group may also carry "consumers" — a map
+    it. Since v0.89.0 a group may also carry "entries_upto" — the
+    number of entries appended at or before its last_delivered,
+    a non-negative integer, absent for a group from before
+    v0.89.0 or one created at an ID the counters cannot place.
+    Since v0.70.0 a group may also carry "consumers" — a map
     of consumer name to {"last_seen_ms": n, "last_delivered_id":
     "ms-seq"} — the wall-clock millisecond of that consumer's
     last delivery, a non-negative integer, and the newest entry
     ID ever handed to that consumer, absent for a consumer whose
     deliveries all came from replays of pre-v0.74.0 log entries,
-    which carry no last-delivered ID. A plain string can only pass
+    which carry no last-delivered ID — and since v0.89.0 the
+    record may also carry "entries_upto", the number of entries
+    appended at or before that newest entry, a non-negative
+    integer, absent when the counters could not place the
+    delivery. A plain string can only pass
     this by being hand-built to the exact shape — the same class of
     collision the hash check has — so an XREADGROUP trusts the
     shape."""
@@ -571,7 +689,8 @@ def _is_group_map(groups) -> bool:
         if (not isinstance(group, dict)
                 or not {"last_delivered", "pending"} <= set(group)
                 or not set(group) <= {"last_delivered", "pending",
-                                      "entries_read", "consumers"}):
+                                      "entries_read", "consumers",
+                                      "entries_upto"}):
             return False
         last = group["last_delivered"]
         if last is not None:
@@ -585,6 +704,12 @@ def _is_group_map(groups) -> bool:
                     or isinstance(entries_read, bool)
                     or entries_read < 0):
                 return False
+        if "entries_upto" in group:
+            entries_upto = group["entries_upto"]
+            if (not isinstance(entries_upto, int)
+                    or isinstance(entries_upto, bool)
+                    or entries_upto < 0):
+                return False
         if "consumers" in group:
             consumers = group["consumers"]
             if not isinstance(consumers, dict):
@@ -595,7 +720,8 @@ def _is_group_map(groups) -> bool:
                 if (not isinstance(seen, dict)
                         or not {"last_seen_ms"} <= set(seen)
                         or not set(seen) <= {"last_seen_ms",
-                                             "last_delivered_id"}):
+                                             "last_delivered_id",
+                                             "entries_upto"}):
                     return False
                 last_seen = seen["last_seen_ms"]
                 if (not isinstance(last_seen, int)
@@ -607,6 +733,12 @@ def _is_group_map(groups) -> bool:
                         _parse_stored_stream_id(
                             seen["last_delivered_id"])
                     except ValueError:
+                        return False
+                if "entries_upto" in seen:
+                    entries_upto = seen["entries_upto"]
+                    if (not isinstance(entries_upto, int)
+                            or isinstance(entries_upto, bool)
+                            or entries_upto < 0):
                         return False
         pending = group["pending"]
         if not isinstance(pending, dict):
@@ -2579,7 +2711,14 @@ class KVStore:
             # the group's entries-read count (Redis's ENTRIESREAD
             # option), a non-negative integer stored alongside
             # the group in the blob, so XINFO GROUPS reports it
-            # at once instead of only after a later SETID. The
+            # at once instead of only after a later SETID. Since
+            # v0.89.0 the group also carries ``entries_upto`` at
+            # birth — the entries appended at or before its start
+            # ID, so XINFO GROUPS can count its lag from the
+            # entries-added counter from the start: "$" the
+            # entries added so far, "0" zero, and any other ID
+            # the count the stream's counters can prove for it,
+            # or nothing at all when they cannot. The
             # reply carries ``xgroup_create`` 1. A missing key is
             # created as an empty stream when
             # ``mkstream`` rides along, like an xadd creating its
@@ -2658,6 +2797,16 @@ class KVStore:
                            "pending": {}}
             if entries_read is not None:
                 group_state["entries_read"] = entries_read
+            if start_id == "$":
+                group_state["entries_upto"] = stream.get(
+                    "entries_added", len(stream["entries"]))
+            elif start_id == "0":
+                group_state["entries_upto"] = 0
+            else:
+                derived = _entries_appended_up_to(
+                    stream, last_delivered)
+                if derived is not None:
+                    group_state["entries_upto"] = derived
             groups[group] = group_state
             if key not in self._data:
                 bisect.insort(self._keys, key)
@@ -2841,7 +2990,7 @@ class KVStore:
                              else max(0, count - len(claimed_entries)))
                 chosen = _xreadgroup_deliver(
                     entries, state, consumer, id_str, remaining,
-                    noack, seen_ms)
+                    noack, seen_ms, stream)
             else:
                 # Pending entries: the consumer's own unacked
                 # ones, at or after the given ID. Since v0.76.0 a
@@ -2854,7 +3003,7 @@ class KVStore:
                 # without FORCE.
                 chosen = _xreadgroup_deliver(
                     entries, state, consumer, id_str, count,
-                    noack, seen_ms)
+                    noack, seen_ms, stream)
             # Claimed entries ride first, longest idle first,
             # then the new entries in ID order, like Redis —
             # and the reply names which were claimed, with each
@@ -2867,7 +3016,8 @@ class KVStore:
                     _stamp_consumer_delivery(
                         state, consumer, seen_ms,
                         max((eid for eid, _fields in handed),
-                            key=_parse_stored_stream_id))
+                            key=_parse_stored_stream_id),
+                        stream)
                 self._data[key] = _stream_value(stream)
             reply: dict = {"type": "client_response", "status": "ok",
                            "entries": [[eid, dict(fields)]
@@ -3079,7 +3229,7 @@ class KVStore:
                     else max(0, remaining - len(claimed_entries)))
                 chosen = _xreadgroup_deliver(
                     stream["entries"], state, consumer, id_str,
-                    stream_remaining, noack, seen_ms)
+                    stream_remaining, noack, seen_ms, stream)
                 # Claimed entries ride first, longest idle first,
                 # then the new entries in ID order, like Redis —
                 # and the reply names which were claimed, with
@@ -3094,7 +3244,8 @@ class KVStore:
                         _stamp_consumer_delivery(
                             state, consumer, seen_ms,
                             max((eid for eid, _fields in handed),
-                                key=_parse_stored_stream_id))
+                                key=_parse_stored_stream_id),
+                            stream)
                     self._data[key] = _stream_value(stream)
                     streams_out.append(
                         [key, [[eid, dict(fields)]
@@ -3317,7 +3468,8 @@ class KVStore:
                 _stamp_consumer_delivery(
                     state, consumer, seen_ms,
                     max((eid for eid, _fields in claimed),
-                        key=_parse_stored_stream_id))
+                        key=_parse_stored_stream_id),
+                    stream)
                 self._data[key] = _stream_value(stream)
             if justid:
                 return {"type": "client_response", "status": "ok",
@@ -3469,7 +3621,8 @@ class KVStore:
                     _stamp_consumer_delivery(
                         state, consumer, seen_ms,
                         max((eid for eid, _fields in claimed),
-                            key=_parse_stored_stream_id))
+                            key=_parse_stored_stream_id),
+                        stream)
                 self._data[key] = _stream_value(stream)
             if examined >= len(after):
                 next_id = "0-0"
@@ -3503,7 +3656,16 @@ class KVStore:
             # the group's entries-read count (Redis's ENTRIESREAD
             # option), a non-negative integer stored alongside
             # the group in the blob, so it survives snapshots and
-            # replay like the rest of the group. The pending
+            # replay like the rest of the group. Since v0.89.0 a
+            # SETID that moves the read position also recomputes
+            # the group's ``entries_upto`` — the entries appended
+            # at or before the ID it moved to, so the lag keeps
+            # counting from the entries-added counter — or drops
+            # it when the counters cannot prove the count for the
+            # new position, so the lag falls back to the surviving
+            # entries rather than trusting a stale count; a SETID
+            # to the ID the group already holds leaves it alone.
+            # The pending
             # entries are untouched: a SETID moves the read
             # position, it does not ack or drop anything. The
             # reply carries ``xgroup_setid`` 1, and ``changed`` 1
@@ -3582,6 +3744,17 @@ class KVStore:
             if state["last_delivered"] != last_delivered:
                 state["last_delivered"] = last_delivered
                 changed = True
+                if last_delivered is None:
+                    if state.get("entries_upto") != 0:
+                        state["entries_upto"] = 0
+                else:
+                    derived = _entries_appended_up_to(
+                        stream, last_delivered)
+                    if derived is None:
+                        if "entries_upto" in state:
+                            del state["entries_upto"]
+                    elif state.get("entries_upto") != derived:
+                        state["entries_upto"] = derived
             if (entries_read is not None
                     and state.get("entries_read") != entries_read):
                 state["entries_read"] = entries_read
@@ -4496,8 +4669,16 @@ class KVStore:
         ENTRIESREAD set, None when no SETID ever set it —
         ``lag`` — the entries appended after the group's last
         delivery that it has not read yet, counted from the
-        entries still in the stream — and ``pending`` — the
-        entries handed out and not yet acked. Raises TypeError
+        entries-added counter since v0.89.0 — ``entries_added``
+        minus the entries appended at or before its last
+        delivery, a count the group carries and every delivery
+        advances, so a trim or delete that took entries the group
+        never read no longer makes it undercount — and ``pending``
+        — the entries handed out and not yet acked. A group from
+        before v0.89.0 carries no such count, so its lag is
+        derived from the counters when they can prove it and
+        counted from the entries still in the stream when they
+        cannot, like before. Raises TypeError
         when the value is a plain string: an XINFO reads a stream,
         not bytes, so a string key is WRONGTYPE, like an xlen on
         a plain string. Raises ValueError when the key does not
@@ -4512,18 +4693,17 @@ class KVStore:
                 f"xinfo failed: value of {key!r} is not a stream")
         stream = _stream_data(value)
         entries = stream["entries"]
+        entries_added = stream.get("entries_added", len(entries))
         groups: list[dict] = []
         for name in sorted(stream.get("groups", {})):
             state = stream["groups"][name]
             last = state["last_delivered"]
-            after = ((0, 0) if last is None
-                     else _parse_stored_stream_id(last))
-            lag = sum(1 for eid, _fields in entries
-                      if parse_stream_id(eid) > after)
             groups.append({"name": name,
                            "last_delivered_id": last,
                            "entries_read": state.get("entries_read"),
-                           "lag": lag,
+                           "lag": _lag_after(stream, entries_added,
+                                             last,
+                                             state.get("entries_upto")),
                            "pending": len(state["pending"])})
         return groups
 
@@ -4540,11 +4720,17 @@ class KVStore:
         all came from replays of pre-v0.70.0 log entries) — and
         ``lag`` — the entries in the stream past the newest entry
         ever handed to that consumer, the per-consumer analogue
-        of the group's lag in XINFO GROUPS, None when the
-        consumer was never handed an entry through a delivery
-        this version stamped with a last-delivered ID (a
-        consumer whose entries all came from replays of
-        pre-v0.74.0 log entries). A consumer only appears once
+        of the group's lag in XINFO GROUPS, counted from the
+        entries-added counter since v0.89.0 — ``entries_added``
+        minus the entries appended at or before that newest
+        entry, a count the consumer's record carries and every
+        delivery that moves it advances, so a trim or delete that
+        took entries the consumer never read no longer makes it
+        undercount — None when the consumer was never handed an
+        entry through a delivery this version stamped with a
+        last-delivered ID (a consumer whose entries all came from
+        replays of pre-v0.74.0 log entries). A consumer only
+        appears once
         it has been handed at least one entry: a readgroup that
         hands out nothing writes nothing at all, so a consumer
         that only ever polled an empty group is not listed — and
@@ -4561,13 +4747,16 @@ class KVStore:
         does not exist or the group does not exist on it:
         Redis's NOGROUP, a missing group is an error, not an
         empty list. Pure read: no log entry, no state change.
-        The lag is counted from the entries still in the stream,
-        like the group lag, so a trim makes it undercount the
-        entries a consumer never read — and entries handed to
+        The lag is counted from the entries-added counter, like
+        the group lag, so a trim no longer makes it undercount
+        the entries a consumer never read — and entries handed to
         other consumers count as lag for this one, since it has
         not read them: the lag is how far behind the stream head
         the consumer sits, not how many entries it still holds
-        pending."""
+        pending. A consumer from before v0.89.0 carries no count
+        of its own, so its lag is derived from the counters when
+        they can prove it and counted from the entries still in
+        the stream when they cannot, like before."""
         value = self._data.get(key)
         if value is None:
             raise ValueError(
@@ -4578,6 +4767,7 @@ class KVStore:
                 f"xinfo failed: value of {key!r} is not a stream")
         stream = _stream_data(value)
         entries = stream["entries"]
+        entries_added = stream.get("entries_added", len(entries))
         groups = stream.get("groups", {})
         if group not in groups:
             raise ValueError(
@@ -4596,12 +4786,12 @@ class KVStore:
                     else max(0, now_ms - record["last_seen_ms"]))
             last = (None if record is None
                     else record.get("last_delivered_id"))
+            upto = (None if record is None
+                    else record.get("entries_upto"))
             if last is None:
                 lag = None
             else:
-                after = _parse_stored_stream_id(last)
-                lag = sum(1 for eid, _fields in entries
-                          if parse_stream_id(eid) > after)
+                lag = _lag_after(stream, entries_added, last, upto)
             consumers.append({"name": name,
                               "pending": counts.get(name, 0),
                               "idle": idle,
