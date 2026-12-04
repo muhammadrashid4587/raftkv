@@ -5529,3 +5529,30 @@ entries left in `log.jsonl` are dropped by their index on reload.
   The next real thing on this surface is range by score:
   ZRANGEBYSCORE / ZREVRANGEBYSCORE to read members whose scores
   fall in a range, and ZCOUNT to count them.
+  Since v0.97.0 the surface has it: `zrangebyscore key min max
+  [--withscores] [--limit offset count]` (`zrangebyscore` on the
+  CLI, or the `zrangebyscore` client op on the wire) reads the
+  members whose scores fall in [min, max], in score order —
+  score first, member name second, so ties break
+  lexicographically — and `zrevrangebyscore key max min
+  [--withscores] [--limit offset count]` reads the same members
+  highest-scored first, with the bounds riding max first, like
+  Redis. The bounds are numbers or Redis bound strings: "-inf"
+  / "+inf" for the ends, "(N" for an exclusive bound just past
+  N, so a range past the end or with min past max is [] rather
+  than an error, and the LIMIT counts into the matching members
+  — a negative offset counts as 0, a negative count means no
+  cap. `zcount key min max` (`zcount` on the CLI, or the
+  `zcount` client op on the wire) counts the members in the
+  range, 0 when the key does not exist or the range matches
+  nothing. All three reads ride the same ReadIndex path as a
+  get, so they are exactly as linearizable, and a plain string
+  value is a client error, not a list or a count. `tests/
+  test_sorted_set.py` proves it: the inclusive and exclusive
+  bounds with -inf / +inf, WITHSCORES and the LIMIT in both
+  directions, the empty range and the missing key, WRONGTYPE on
+  a string key at the wire and in the store, bad bounds and bad
+  limits rejected, read-your-writes through a Session, and a
+  restart keeping the set.
+  The next real thing on this surface is ZREMRANGEBYSCORE /
+  ZREMRANGEBYRANK, to delete members by score and by position.

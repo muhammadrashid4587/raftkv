@@ -283,6 +283,66 @@ def _zset_ordered(members: dict[str, float]) -> list[tuple[str, float]]:
     return sorted(members.items(), key=lambda item: (item[1], item[0]))
 
 
+def _parse_zscore_bound(value) -> tuple[float, bool]:
+    """One ZRANGEBYSCORE / ZCOUNT bound as (score, exclusive):
+    a number is an inclusive bound at that score, a string is
+    parsed the way Redis parses it — "-inf" / "+inf" (and "inf")
+    for the ends, "(N" for an exclusive bound just past N, "N"
+    for an inclusive one. A bool is not a number, and "nan" is
+    not a score: both are a ValueError, like a bad zrange bound.
+    An infinite score is legal — it can only come from an inf
+    spelling or an overflowing number, both of which Redis reads
+    as the end of the range — so only NaN is rejected."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(
+            "zrangebyscore bounds must be numbers or strings")
+    if isinstance(value, (int, float)):
+        score = float(value)
+        if math.isnan(score):
+            raise ValueError(
+                "zrangebyscore bounds must not be NaN")
+        return score, False
+    text = value
+    exclusive = text.startswith("(")
+    if exclusive:
+        text = text[1:]
+    lowered = text.lower()
+    if lowered in ("-inf", "-infinity"):
+        return math.inf * -1, exclusive
+    if lowered in ("+inf", "inf", "+infinity", "infinity"):
+        return math.inf, exclusive
+    try:
+        score = float(text)
+    except ValueError:
+        raise ValueError(
+            f"zrangebyscore bound {value!r} is not a number")
+    if math.isnan(score):
+        raise ValueError(
+            "zrangebyscore bounds must not be NaN")
+    return score, exclusive
+
+
+def _zset_in_score_range(
+        ordered: list[tuple[str, float]], low: float,
+        low_exclusive: bool, high: float,
+        high_exclusive: bool) -> list[tuple[str, float]]:
+    """The (member, score) pairs of ``ordered`` — already in
+    score order — whose scores fall in the range: at least
+    ``low`` (strictly past it when ``low_exclusive``) and at
+    most ``high`` (strictly below it when ``high_exclusive``).
+    A range whose low sits past its high matches nothing, like
+    Redis answering an empty list instead of an error. A pure
+    function of the list and the bounds."""
+    out = []
+    for member, score in ordered:
+        if score < low or (score == low and low_exclusive):
+            continue
+        if score > high or (score == high and high_exclusive):
+            continue
+        out.append((member, score))
+    return out
+
+
 # Streams (XADD), Redis-style append-only logs. A stream rides in
 # _data as a JSON object with a marker prefix, the same trick the
 # hash and the geo set use — one string in the same keyspace every
@@ -5815,6 +5875,142 @@ class KVStore:
         if withscores:
             return [[member, score] for member, score in page]
         return [member for member, _ in page]
+
+    def zrangebyscore(self, key: str, min_score, max_score,
+                      withscores: bool = False, offset: int = 0,
+                      count: int | None = None) -> list:
+        """The members of the sorted set at ``key`` whose scores
+        fall in [``min_score``, ``max_score``], in score order —
+        score first, member name second, so ties break
+        lexicographically — Redis ZRANGEBYSCORE. The bounds are
+        numbers or Redis bound strings: "-inf" / "+inf" for the
+        ends, "(N" for an exclusive bound just past N. With
+        ``withscores`` each member rides along with its score as
+        a [member, score] pair, like zrange's WITHSCORES. The
+        LIMIT rides as ``offset`` / ``count``: ``offset`` counts
+        into the matching members, a negative one counts as 0,
+        and a negative ``count`` means no cap, like Redis — a
+        missing key holds no members, so any range of it is [].
+        Raises TypeError when the value is not a sorted set,
+        like zrange on a plain string, and ValueError for a bad
+        bound, a bad limit, or a non-bool withscores — all
+        checked before the key is looked up, so a bad bound is
+        an error even on a missing key, like zrange. Pure read:
+        no log entry, no state change."""
+        low, low_exclusive = _parse_zscore_bound(min_score)
+        high, high_exclusive = _parse_zscore_bound(max_score)
+        if (not isinstance(offset, int) or isinstance(offset, bool)):
+            raise ValueError(
+                "zrangebyscore offset must be an integer")
+        if (count is not None
+                and (not isinstance(count, int)
+                     or isinstance(count, bool))):
+            raise ValueError(
+                "zrangebyscore count must be an integer")
+        if not isinstance(withscores, bool):
+            raise ValueError(
+                "zrangebyscore withscores must be a bool")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrangebyscore failed: value of {key!r} is not a "
+                "sorted set")
+        in_range = _zset_in_score_range(
+            _zset_ordered(_zset_members(value)),
+            low, low_exclusive, high, high_exclusive)
+        if offset < 0:
+            offset = 0
+        if count is not None and count < 0:
+            count = None
+        page = (in_range[offset:] if count is None
+                else in_range[offset:offset + count])
+        if withscores:
+            return [[member, score] for member, score in page]
+        return [member for member, _ in page]
+
+    def zrevrangebyscore(self, key: str, max_score, min_score,
+                         withscores: bool = False, offset: int = 0,
+                         count: int | None = None) -> list:
+        """The members of the sorted set at ``key`` whose scores
+        fall in [``min_score``, ``max_score``], in reverse score
+        order — highest score first, ties broken by member name
+        in reverse lexicographic order — Redis
+        ZREVRANGEBYSCORE. The bounds ride max first, like
+        Redis's argument order, and parse the same way as
+        zrangebyscore's: "-inf" / "+inf" for the ends, "(N" for
+        an exclusive bound. With ``withscores`` each member
+        rides along with its score as a [member, score] pair,
+        and the LIMIT rides as ``offset`` / ``count`` with the
+        same rules as zrangebyscore — a negative offset counts
+        as 0, a negative count means no cap — counted into the
+        reversed order, so the first page is the highest-scored
+        members. A missing key holds no members, so any range
+        of it is []. Raises TypeError when the value is not a
+        sorted set, like zrevrange on a plain string, and
+        ValueError for a bad bound, a bad limit, or a non-bool
+        withscores — all checked before the key is looked up,
+        like zrangebyscore. Pure read: no log entry, no state
+        change."""
+        high, high_exclusive = _parse_zscore_bound(max_score)
+        low, low_exclusive = _parse_zscore_bound(min_score)
+        if (not isinstance(offset, int) or isinstance(offset, bool)):
+            raise ValueError(
+                "zrevrangebyscore offset must be an integer")
+        if (count is not None
+                and (not isinstance(count, int)
+                     or isinstance(count, bool))):
+            raise ValueError(
+                "zrevrangebyscore count must be an integer")
+        if not isinstance(withscores, bool):
+            raise ValueError(
+                "zrevrangebyscore withscores must be a bool")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrevrangebyscore failed: value of {key!r} is "
+                "not a sorted set")
+        in_range = _zset_in_score_range(
+            _zset_ordered(_zset_members(value)),
+            low, low_exclusive, high, high_exclusive)
+        in_range.reverse()
+        if offset < 0:
+            offset = 0
+        if count is not None and count < 0:
+            count = None
+        page = (in_range[offset:] if count is None
+                else in_range[offset:offset + count])
+        if withscores:
+            return [[member, score] for member, score in page]
+        return [member for member, _ in page]
+
+    def zcount(self, key: str, min_score, max_score) -> int:
+        """The number of members of the sorted set at ``key``
+        whose scores fall in [``min_score``, ``max_score``],
+        Redis ZCOUNT: 0 when the key does not exist, and 0 when
+        the range matches nothing. The bounds parse the same way
+        as zrangebyscore's — "-inf" / "+inf" for the ends, "(N"
+        for an exclusive bound just past N. Raises TypeError
+        when the value is not a sorted set, like zcard on a
+        plain string, and ValueError for a bad bound — checked
+        before the key is looked up, so a bad bound is an error
+        even on a missing key, like zrangebyscore. Pure read: no
+        log entry, no state change."""
+        low, low_exclusive = _parse_zscore_bound(min_score)
+        high, high_exclusive = _parse_zscore_bound(max_score)
+        value = self._data.get(key)
+        if value is None:
+            return 0
+        if not is_zset(value):
+            raise TypeError(
+                f"zcount failed: value of {key!r} is not a "
+                "sorted set")
+        return len(_zset_in_score_range(
+            _zset_ordered(_zset_members(value)),
+            low, low_exclusive, high, high_exclusive))
 
     def strlen(self, key: str) -> int:
         """Length of the string value at ``key`` — 0 when the key

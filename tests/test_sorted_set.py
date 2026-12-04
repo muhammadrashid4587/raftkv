@@ -1,5 +1,6 @@
 """Tests for raftkv sorted sets (zadd / zrange / zscore / zcard /
-zrem / zrevrange / zrank).
+zrem / zrevrange / zrank / zrangebyscore / zrevrangebyscore /
+zcount).
 
 A zadd is a write replicated through the Raft log like any
 other: {"op": "zadd", "key": k, "pairs": [[m, s], ...]} adds
@@ -22,7 +23,12 @@ answers how many it actually removed; removing the last member
 deletes the key outright, like an hdel. A zrevrange reads members
 back highest-scored first, with the same index rules as a
 zrange, and a zrank answers one member's 0-based position in
-score order: None when the key or the member is missing.
+score order: None when the key or the member is missing. A
+zrangebyscore reads the members whose scores fall in [min, max]
+— "-inf" / "+inf" for the ends, "(N" for an exclusive bound —
+with a LIMIT riding as offset / count; a zrevrangebyscore reads
+the same members highest-scored first, with the bounds riding
+max first; a zcount counts them.
 """
 
 import threading
@@ -85,6 +91,38 @@ def zrevrange(addr, key="board", start=0, stop=-1, withscores=False):
 def zrank(addr, key="board", member="alice"):
     return client_request(addr, {"type": "client", "op": "zrank",
                                  "key": key, "member": member})
+
+
+def zrangebyscore(addr, key="board", min_score="-inf",
+                  max_score="+inf", withscores=False, offset=None,
+                  count=None):
+    msg = {"type": "client", "op": "zrangebyscore", "key": key,
+           "min": min_score, "max": max_score,
+           "withscores": withscores}
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    return client_request(addr, msg)
+
+
+def zrevrangebyscore(addr, key="board", max_score="+inf",
+                     min_score="-inf", withscores=False, offset=None,
+                     count=None):
+    msg = {"type": "client", "op": "zrevrangebyscore", "key": key,
+           "max": max_score, "min": min_score,
+           "withscores": withscores}
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    return client_request(addr, msg)
+
+
+def zcount(addr, key="board", min_score="-inf", max_score="+inf"):
+    return client_request(addr, {"type": "client", "op": "zcount",
+                                 "key": key, "min": min_score,
+                                 "max": max_score})
 
 
 def watch_in_thread(addr, key, timeout=5.0):
@@ -408,6 +446,127 @@ class TestSortedSetStore(unittest.TestCase):
         for start, stop in ((0.5, -1), (0, "x"), (True, -1)):
             with self.assertRaises(ValueError):
                 store.zrevrange("b", start, stop)
+
+    def test_zrangebyscore_filters_by_score_range(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Score order is dan 0.5, alice 1.0, bob 2.0, carol 2.0.
+        self.assertEqual(store.zrangebyscore("b", 1.0, 2.0),
+                         ["alice", "bob", "carol"])
+        self.assertEqual(store.zrangebyscore("b", "(1.0", 2.0),
+                         ["bob", "carol"])
+        self.assertEqual(store.zrangebyscore("b", 1.0, "(2.0"),
+                         ["alice"])
+        self.assertEqual(store.zrangebyscore("b", "(1.0", "(2.0"),
+                         [])
+        self.assertEqual(store.zrangebyscore("b", "-inf", "+inf"),
+                         ["dan", "alice", "bob", "carol"])
+        self.assertEqual(
+            store.zrangebyscore("b", 0, 10, withscores=True),
+            [["dan", 0.5], ["alice", 1.0], ["bob", 2.0],
+             ["carol", 2.0]])
+        # A range past the end, or with min past max, is []
+        # rather than an error.
+        self.assertEqual(store.zrangebyscore("b", 5.0, 1.0), [])
+        self.assertEqual(store.zrangebyscore("b", 5.0, 10.0), [])
+        self.assertEqual(store.zrangebyscore("nope", "-inf", "+inf"),
+                         [])
+
+    def test_zrangebyscore_limit(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        self.assertEqual(store.zrangebyscore("b", "-inf", "+inf",
+                                             offset=1, count=2),
+                         ["alice", "bob"])
+        self.assertEqual(store.zrangebyscore("b", "-inf", "+inf",
+                                             offset=3, count=10),
+                         ["carol"])
+        self.assertEqual(store.zrangebyscore("b", "-inf", "+inf",
+                                             offset=10), [])
+        self.assertEqual(store.zrangebyscore("b", "-inf", "+inf",
+                                             count=0), [])
+        # A negative offset counts as 0, a negative count as no
+        # cap, like Redis.
+        self.assertEqual(store.zrangebyscore("b", "-inf", "+inf",
+                                             offset=-1, count=-1),
+                         ["dan", "alice", "bob", "carol"])
+
+    def test_zrevrangebyscore_orders_highest_first(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Reverse score order: carol 2.0, bob 2.0, alice 1.0,
+        # dan 0.5 — the bounds ride max first, and the LIMIT
+        # counts into the reversed order.
+        self.assertEqual(store.zrevrangebyscore("b", 2.0, 1.0),
+                         ["carol", "bob", "alice"])
+        self.assertEqual(store.zrevrangebyscore("b", "+inf", "-inf"),
+                         ["carol", "bob", "alice", "dan"])
+        self.assertEqual(store.zrevrangebyscore("b", "(2.0", 1.0),
+                         ["alice"])
+        self.assertEqual(store.zrevrangebyscore("b", 2.0, "(1.0"),
+                         ["carol", "bob"])
+        self.assertEqual(
+            store.zrevrangebyscore("b", "+inf", "-inf",
+                                   withscores=True),
+            [["carol", 2.0], ["bob", 2.0], ["alice", 1.0],
+             ["dan", 0.5]])
+        self.assertEqual(store.zrevrangebyscore("b", "+inf", "-inf",
+                                                offset=1, count=2),
+                         ["bob", "alice"])
+        self.assertEqual(store.zrevrangebyscore("b", 1.0, 5.0), [])
+        self.assertEqual(store.zrevrangebyscore("nope", "+inf",
+                                                "-inf"), [])
+
+    def test_zcount_counts_members_in_range(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        self.assertEqual(store.zcount("b", 1.0, 2.0), 3)
+        self.assertEqual(store.zcount("b", "(1.0", 2.0), 2)
+        self.assertEqual(store.zcount("b", 1.0, "(2.0"), 1)
+        self.assertEqual(store.zcount("b", "-inf", "+inf"), 4)
+        self.assertEqual(store.zcount("b", 5.0, 10.0), 0)
+        self.assertEqual(store.zcount("b", 2.0, 1.0), 0)
+        self.assertEqual(store.zcount("nope", "-inf", "+inf"), 0)
+
+    def test_zrangebyscore_zcount_on_plain_string_raise(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        with self.assertRaises(TypeError):
+            store.zrangebyscore("b", "-inf", "+inf")
+        with self.assertRaises(TypeError):
+            store.zrevrangebyscore("b", "+inf", "-inf")
+        with self.assertRaises(TypeError):
+            store.zcount("b", "-inf", "+inf")
+
+    def test_zrangebyscore_rejects_bad_bounds_and_limit(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        for low, high in (("high", "+inf"), ("-inf", "nan"),
+                          (True, "+inf"), ("-inf", None)):
+            with self.assertRaises(ValueError):
+                store.zrangebyscore("b", low, high)
+        with self.assertRaises(ValueError):
+            store.zrevrangebyscore("b", "+inf", "(abc")
+        with self.assertRaises(ValueError):
+            store.zcount("b", "-inf", "1.5.2")
+        with self.assertRaises(ValueError):
+            store.zrangebyscore("b", "-inf", "+inf", offset=0.5)
+        with self.assertRaises(ValueError):
+            store.zrangebyscore("b", "-inf", "+inf", count=True)
+        with self.assertRaises(ValueError):
+            store.zrangebyscore("b", "-inf", "+inf", withscores=1)
+        # A bad bound is an error even on a missing key.
+        with self.assertRaises(ValueError):
+            store.zcount("nope", "nope", "+inf")
 
     def test_zrem_zrank_zrevrange_survive_snapshot_load(self):
         # The blob is a plain string in _data, so a snapshot
@@ -858,6 +1017,168 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 zrevrange(addr).get("members"), ["bob", "alice"])
             self.assertEqual(zrank(addr, member="bob").get("rank"), 1)
+        finally:
+            cluster.stop_all()
+
+    def test_zrangebyscore_zrevrangebyscore_zcount_reads(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            self.assertEqual(
+                zrangebyscore(addr, min_score="1",
+                              max_score="2").get("members"),
+                ["alice", "bob", "carol"])
+            self.assertEqual(
+                zrangebyscore(addr, min_score="(1",
+                              max_score="2").get("members"),
+                ["bob", "carol"])
+            self.assertEqual(
+                zrangebyscore(addr, withscores=True).get("members"),
+                [["dan", 0.5], ["alice", 1.0], ["bob", 2.0],
+                 ["carol", 2.0]])
+            self.assertEqual(
+                zrangebyscore(addr, offset=1, count=2).get("members"),
+                ["alice", "bob"])
+            self.assertEqual(
+                zrevrangebyscore(addr, max_score="2",
+                                 min_score="1").get("members"),
+                ["carol", "bob", "alice"])
+            self.assertEqual(
+                zrevrangebyscore(addr, withscores=True).get("members"),
+                [["carol", 2.0], ["bob", 2.0], ["alice", 1.0],
+                 ["dan", 0.5]])
+            self.assertEqual(
+                zrevrangebyscore(addr, offset=0, count=2)
+                .get("members"),
+                ["carol", "bob"])
+            self.assertEqual(
+                zcount(addr, min_score="1",
+                       max_score="2").get("zcount"), 3)
+            self.assertEqual(
+                zcount(addr, min_score="(1",
+                       max_score="2").get("zcount"), 2)
+            self.assertEqual(zcount(addr).get("zcount"), 4)
+            self.assertEqual(
+                zrangebyscore(addr, min_score="5",
+                              max_score="1").get("members"), [])
+            self.assertEqual(
+                zcount(addr, min_score="5",
+                       max_score="1").get("zcount"), 0)
+            self.assertEqual(
+                zrangebyscore(addr, key="nope").get("members"), [])
+            self.assertEqual(
+                zrevrangebyscore(addr, key="nope").get("members"), [])
+            self.assertEqual(zcount(addr, key="nope").get("zcount"),
+                             0)
+        finally:
+            cluster.stop_all()
+
+    def test_zrangebyscore_zcount_on_plain_string_is_client_error(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            for resp in (zrangebyscore(addr),
+                         zrevrangebyscore(addr), zcount(addr)):
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrangebyscore_rejects_bad_bounds_and_limit(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            resp = zrangebyscore(addr, min_score="high")
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zrevrangebyscore(addr, min_score=True)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zcount(addr, min_score="nan")
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zrangebyscore(addr, offset=0.5)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zrangebyscore(addr, count="two")
+            self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zrangebyscore_zcount_read_your_writes(self):
+        # A Session read after its own write sees the members
+        # that write added — and a zrem through the same session
+        # is visible to the score-range reads that follow it,
+        # through the same watermark a get uses.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0})
+                self.assertEqual(resp.get("zadd"), 3, resp)
+                self.assertEqual(
+                    session.zrangebyscore("board", 1.0, 2.0)
+                    .get("members"),
+                    ["alice", "bob", "carol"])
+                self.assertEqual(
+                    session.zrevrangebyscore("board", 2.0, 1.0)
+                    .get("members"),
+                    ["carol", "bob", "alice"])
+                self.assertEqual(
+                    session.zcount("board", 1.0, 2.0).get("zcount"),
+                    3)
+                resp = session.zrem("board", "bob")
+                self.assertEqual(resp.get("zrem"), 1, resp)
+                self.assertEqual(
+                    session.zrangebyscore("board", "-inf", "+inf")
+                    .get("members"),
+                    ["alice", "carol"])
+                self.assertEqual(
+                    session.zcount("board").get("zcount"), 2)
+        finally:
+            cluster.stop_all()
+
+    def test_zrangebyscore_zcount_survive_restart(self):
+        # The blob is a plain string in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value — and the score-range reads come back
+        # after it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 3.0]]).get("zadd"), 3)
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zrangebyscore(addr, min_score="1",
+                              max_score="2").get("members"),
+                ["alice", "bob"])
+            self.assertEqual(
+                zrevrangebyscore(addr, max_score="3",
+                                 min_score="1").get("members"),
+                ["carol", "bob", "alice"])
+            self.assertEqual(
+                zcount(addr, min_score="1",
+                       max_score="2").get("zcount"), 2)
         finally:
             cluster.stop_all()
 
