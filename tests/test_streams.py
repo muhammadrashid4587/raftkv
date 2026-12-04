@@ -24,6 +24,8 @@ empty stream it leaves behind with its top ID remembered, and the
 pending entries it drops from every group. XREVRANGE (v0.81.0)
 reads a stream's entries back newest-first — the same range as
 XRANGE, in reverse ID order, with COUNT taken from the newest end.
+XADD NOMKSTREAM (v0.84.0) refuses to create a stream that does
+not exist yet — ok with no ID, and nothing created.
 There is no XREADGROUP yet, so the only way to read entries back
 is XRANGE / XLEN / XREAD. These spin up
 real nodes (real TCP, real threads, real disk) on localhost, like
@@ -53,9 +55,11 @@ ID_RE = re.compile(r"^\d+-\d+$")
 
 
 def xadd(addr, key="events", pairs=(("type", "login"),), id="*",
-         client_id=None, request_id=None):
+         client_id=None, request_id=None, nomkstream=False):
     msg = {"type": "client", "op": "xadd", "key": key,
            "pairs": [[f, v] for f, v in pairs], "id": id}
+    if nomkstream:
+        msg["nomkstream"] = True
     if client_id is not None:
         msg["client_id"] = client_id
     if request_id is not None:
@@ -262,6 +266,52 @@ class TestStreamsStore(unittest.TestCase):
         store.apply({"op": "xadd", "key": "c",
                      "pairs": [["f", "1"]], "id": "1-0"})
         self.assertEqual(store.keys(), (["a", "b", "c"], False))
+
+    def test_xadd_nomkstream_missing_key_answers_nil_and_creates_nothing(self):
+        """NOMKSTREAM on a missing key answers ok with xadd None —
+        Redis's nil reply — and creates nothing: no key, no
+        sorted-index entry. On an existing stream it appends
+        exactly like a plain xadd, and on a plain string value it
+        still fails with wrongtype."""
+        store = KVStore()
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["type", "login"]], "id": "*",
+                              "auto_ms": 1700000000000,
+                              "nomkstream": True})
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNone(result["xadd"])
+        self.assertIsNone(store.get("events"))
+        self.assertEqual(store.keys(), ([], False))
+        # A plain xadd afterwards creates the stream as before.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["type", "login"]], "id": "*",
+                              "auto_ms": 1700000000000})
+        self.assertEqual(result["xadd"], "1700000000000-0")
+        # NOMKSTREAM on the existing stream appends normally.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["type", "logout"]], "id": "*",
+                              "auto_ms": 1700000000000,
+                              "nomkstream": True})
+        self.assertEqual(result["xadd"], "1700000000000-1")
+        self.assertEqual(entries_of(store.get("events")),
+                         [("1700000000000-0", {"type": "login"}),
+                          ("1700000000000-1", {"type": "logout"})])
+        # Wrongtype still wins over NOMKSTREAM.
+        store.apply({"op": "set", "key": "k", "value": "x"})
+        result = store.apply({"op": "xadd", "key": "k",
+                              "pairs": [["a", "1"]], "id": "*",
+                              "auto_ms": 1700000000000,
+                              "nomkstream": True})
+        self.assertEqual(result["status"], "xadd_failed")
+        self.assertEqual(result["reason"], "wrongtype")
+        self.assertEqual(store.get("k"), "x")
+        # A non-bool NOMKSTREAM is a hand-built entry, not a real
+        # one: it raises too.
+        with self.assertRaises(ValueError):
+            store.apply({"op": "xadd", "key": "events",
+                         "pairs": [["a", "1"]], "id": "*",
+                         "auto_ms": 1700000000000,
+                         "nomkstream": "yes"})
 
     def test_xadd_wrongtype_leaves_value_untouched(self):
         """A plain string value fails an xadd with xadd_failed /
@@ -916,6 +966,106 @@ class TestStreamsCluster(unittest.TestCase):
                     client_main(["--node", node, "xadd", "events",
                                  "*", "type"])
             self.assertEqual(cm.exception.code, 2)
+        finally:
+            cluster.stop_all()
+
+    def test_xadd_nomkstream(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            follower = next(n for n in cluster.live
+                            if n != leader.id)
+            # NOMKSTREAM on a missing key: ok with no ID, and no
+            # key on any node — the entry committed, so a retry
+            # with the same session id returns None again instead
+            # of creating the stream.
+            resp = xadd(addr, nomkstream=True, client_id="c1",
+                        request_id="r1")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIsNone(resp.get("xadd"), resp)
+            for node_id in cluster.live:
+                self.assertIsNone(
+                    cluster.nodes[node_id].sm.get("events"))
+            resp = xadd(addr, nomkstream=True, client_id="c1",
+                        request_id="r1")
+            self.assertIsNone(resp.get("xadd"), resp)
+            self.assertEqual(count_entries(leader, "r1"), 1)
+            # No watch event fires for the no-op: nothing changed
+            # (notify is synchronous on the apply path, so the
+            # list is final as soon as the reply is back).
+            events = []
+            leader.watch.watch("events", events.append)
+            resp = xadd(addr, nomkstream=True)
+            self.assertIsNone(resp.get("xadd"), resp)
+            time.sleep(0.2)
+            self.assertEqual(events, [])
+            # A plain xadd creates the stream; NOMKSTREAM on it
+            # appends like a plain xadd.
+            resp = xadd(addr)
+            self.assertRegex(resp.get("xadd", ""), ID_RE, resp)
+            first_id = resp["xadd"]
+            with Session(addr) as session:
+                resp = session.xadd("events", {"type": "logout"},
+                                    nomkstream=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertGreater(id_tuple(resp["xadd"]),
+                               id_tuple(first_id))
+            # The module function from a follower, with NOMKSTREAM
+            # on a missing key, answers None too.
+            resp = client_xadd(cluster.addrs[follower], "other",
+                               {"type": "login"}, nomkstream=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIsNone(resp.get("xadd"), resp)
+            self.assertIsNone(leader.sm.get("other"))
+            # A non-bool NOMKSTREAM is a client error, not a log
+            # entry.
+            before = len(leader.log)
+            resp = client_request(
+                addr, {"type": "client", "op": "xadd", "key": "k",
+                       "pairs": [["a", "1"]], "id": "*",
+                       "nomkstream": "yes"})
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertIn("nomkstream", resp.get("error", ""), resp)
+            self.assertEqual(len(leader.log), before)
+            # Pipelined: a NOMKSTREAM no-op answers None in
+            # position, a bad NOMKSTREAM is an error in position.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "xadd", "key": "missing",
+                     "pairs": [["a", "b"]], "nomkstream": True},
+                    {"op": "xadd", "key": "events",
+                     "pairs": [["type", "pipe"]],
+                     "nomkstream": True},
+                    {"op": "xadd", "key": "events",
+                     "pairs": [["a", "b"]], "nomkstream": "yes"},
+                ])
+            self.assertEqual(len(replies), 3, replies)
+            self.assertEqual(replies[0].get("status"), "ok", replies)
+            self.assertIsNone(replies[0].get("xadd"), replies)
+            self.assertEqual(replies[1].get("status"), "ok", replies)
+            self.assertRegex(replies[1].get("xadd", ""), ID_RE,
+                             replies)
+            self.assertEqual(replies[2].get("status"), "error",
+                             replies)
+            self.assertIsNone(leader.sm.get("missing"))
+            # CLI: --nomkstream on a missing key prints (nil),
+            # on an existing stream the ID it got.
+            host, port = cluster.addrs[leader.id]
+            node = f"{host}:{port}"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xadd", "nope",
+                                  "*", "a", "b", "--nomkstream"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "(nil)")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xadd", "events",
+                                  "*", "a", "b", "--nomkstream"])
+            self.assertEqual(rc, 0)
+            self.assertRegex(out.getvalue().strip(), ID_RE)
         finally:
             cluster.stop_all()
 

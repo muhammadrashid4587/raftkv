@@ -741,8 +741,11 @@ logic and the failure handling, not the key-value API on top.
   the CLI) appends one entry to the stream at the key and answers
   with the ID the entry got — Redis XADD. The ID is `*`
   (auto-generate), an explicit `ms-seq`, or `ms-*` (auto
-  sequence); a missing key is created as an empty stream. An
-  auto ID's millisecond is fixed by the leader at log time, so
+  sequence); a missing key is created as an empty stream — unless
+  the call carries NOMKSTREAM (since v0.84.0), in which case a
+  missing key answers ok with no ID, Redis's nil reply, and
+  creates nothing at all, while an existing stream still appends
+  exactly like a plain xadd. An auto ID's millisecond is fixed by
   every replica resolves the same ID — a millisecond past the
   stream's top takes sequence 0, one equal to it or behind it
   takes the top millisecond with the next sequence — so an auto
@@ -764,7 +767,9 @@ logic and the failure handling, not the key-value API on top.
   most 1000 fields per xadd, like an hset batch, so one entry
   never carries an unbounded list. A successful xadd keeps the
   key's TTL deadline, like an hset, and fires a `set` watch event
-  with the new value; a failed one fires nothing.
+  with the new value; a failed one fires nothing, and neither
+  does a NOMKSTREAM no-op on a missing key, since nothing
+  changed.
   `{"op": "xadd", "key": k, "pairs": [[f, v], ...], "id": id}`
   is a pipeline op too. The honest limit is the growth itself:
   every entry stays in the one blob, and the blob rides every
@@ -4910,3 +4915,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   form, listing the pending entries themselves with their idle
   times and delivery counts, the remaining gap between this
   store's pending summary and Redis's.
+- ~~Streams (XADD NOMKSTREAM)~~ — done in v0.84.0,
+  Dec 3, 2026: `xadd key [id] field value ... [--nomkstream]`
+  refuses to create the stream when the key does not exist —
+  Redis 6.2's XADD NOMKSTREAM — answering ok with ``xadd``
+  None, Redis's nil reply, and creating nothing at all: no key,
+  no sorted-index entry, no watch event, since nothing changed.
+  On an existing stream NOMKSTREAM appends exactly like a plain
+  xadd, and on a plain string value it still fails with
+  ``xadd_failed`` / ``wrongtype``. The decision is made at apply
+  time, at the entry's exact position in the log, like a CAS, so
+  a retry with the same session id returns the first attempt's
+  result — None again for a no-op — instead of creating the
+  stream on the retry, and a bad NOMKSTREAM (anything but a
+  bool) is a client error at every layer — the leader's
+  validation, the Session method, the module function, the
+  pipeline op, and the CLI — never a log entry. `Session`
+  methods, `client` module functions, and the `xadd` command on
+  the CLI (`--nomkstream`, printing `(nil)` for the no-op); it
+  is a pipeline op too.
+  `tests/test_streams.py` proves it: store-level the no-op on a
+  missing key with no key and no sorted-index entry, a plain
+  xadd creating the stream afterwards, NOMKSTREAM appending on
+  the existing stream, wrongtype still winning, and a non-bool
+  NOMKSTREAM raising at apply time; and cluster-level the no-op
+  replicated with no key on any node, a dedup retry returning
+  None once, no watch event for the no-op, the Session method,
+  the module function from a follower, a bad NOMKSTREAM as a
+  client error with no log entry, a pipelined no-op in position
+  — and a pipelined bad NOMKSTREAM as an error in position —
+  and the CLI end to end.
+  (The roadmap note above this one still named XPENDING in
+  per-entry form as the next candidate — that was stale: it
+  shipped in v0.71.0 as `xpending_entries`, and the note was
+  never corrected. This run checked the code before writing
+  anything and shipped NOMKSTREAM instead.)
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XADD with an inline MAXLEN /
+  MINID trim, capping the stream as entries are appended the
+  way Redis's `XADD ... MAXLEN ~ n` does, the remaining gap
+  between this store's append and Redis's.

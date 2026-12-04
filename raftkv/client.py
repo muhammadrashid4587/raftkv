@@ -838,29 +838,37 @@ class Session:
                                         in members]})
 
     def xadd(self, key: str, fields: dict[str, str],
-             id: str = "*") -> dict:
+             id: str = "*", nomkstream: bool = False) -> dict:
         """Append one entry to the stream at ``key``, Redis XADD:
         ``fields`` is a dict of field to value, and ``id`` is "*"
         (auto-generate, the default), an explicit "ms-seq", or
         "ms-*" (auto sequence) — the reply carries ``xadd``, the
         ID the entry got. A missing key is created as an empty
         stream; at most 1000 fields per call, like an hset batch.
-        The outcome is decided at apply time, at the entry's
-        position in the log, so a retry with the same session id
-        returns the first attempt's ID instead of appending twice,
-        and a successful xadd keeps the key's TTL deadline, like
-        an hset. A plain string value fails with ``xadd_failed``
-        and reason ``wrongtype`` instead of writing, and an
-        explicit ID equal to or smaller than the stream's top
-        fails with reason ``id_not_greater``. A successful xadd
-        advances the write watermark from the reply's index, like
-        any other write — and so does a failed one, since it still
-        committed its entry."""
-        return self._write({"type": "client", "op": "xadd",
-                            "key": key,
-                            "pairs": [[f, v]
-                                      for f, v in fields.items()],
-                            "id": id})
+        With ``nomkstream`` True (since v0.84.0) a missing key is
+        not created: the reply is ok with ``xadd`` None, Redis's
+        nil reply, and nothing is written — on an existing stream
+        it appends exactly like a plain xadd. The outcome is
+        decided at apply time, at the entry's position in the log,
+        so a retry with the same session id returns the first
+        attempt's result instead of appending twice — including a
+        NOMKSTREAM no-op returning None again — and a successful
+        xadd keeps the key's TTL deadline, like an hset. A plain
+        string value fails with ``xadd_failed`` and reason
+        ``wrongtype`` instead of writing, and an explicit ID equal
+        to or smaller than the stream's top fails with reason
+        ``id_not_greater``. A successful xadd advances the write
+        watermark from the reply's index, like any other write —
+        and so does a failed one, since it still committed its
+        entry."""
+        msg: dict = {"type": "client", "op": "xadd",
+                     "key": key,
+                     "pairs": [[f, v]
+                               for f, v in fields.items()],
+                     "id": id}
+        if nomkstream:
+            msg["nomkstream"] = True
+        return self._write(msg)
 
     def xlen(self, key: str) -> dict:
         """Ask for the number of entries in the stream at ``key``,
@@ -3070,11 +3078,12 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
         msg["members"] = [[float(m[0]), float(m[1]), m[2]]
                           for m in members]
     if name == "xadd":
-        # ``pairs`` and ``id`` ride along with a pipelined xadd,
-        # validated here so a malformed one never goes on the
-        # wire: a non-empty list of at most 1000 [field, value]
-        # string pairs, and an ID of "*", "ms-seq", or "ms-*" with
-        # 64-bit halves and never 0-0 — the same shapes the server
+        # ``pairs``, ``id``, and ``nomkstream`` ride along with a
+        # pipelined xadd, validated here so a malformed one never
+        # goes on the wire: a non-empty list of at most 1000
+        # [field, value] string pairs, and an ID of "*", "ms-seq",
+        # or "ms-*" with 64-bit halves and never 0-0, and
+        # NOMKSTREAM True or absent — the same shapes the server
         # enforces (the server also caps it, so a huge list is
         # still a client error there, not a log entry).
         pairs = op.get("pairs")
@@ -3117,6 +3126,13 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                               "error": "pipeline xadd id must be "
                                        "greater than 0-0"}
         msg["id"] = id_str
+        if op.get("nomkstream") is not None:
+            if op.get("nomkstream") is not True:
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline xadd nomkstream "
+                                       "takes True or nothing"}
+            msg["nomkstream"] = True
     if name == "xtrim":
         # ``strategy``, ``threshold``, ``approximate``, and ``mode``
         # ride along with a pipelined xtrim, validated here so a
@@ -4227,6 +4243,7 @@ def geoadd(node_addr: tuple[str, int], key: str,
 
 def xadd(node_addr: tuple[str, int], key: str,
          fields: dict[str, str], id: str = "*",
+         nomkstream: bool = False,
          timeout: float = 12.0) -> dict:
     """Append one entry to the stream at ``key``, following leader
     redirects like ``request`` — Redis XADD.
@@ -4239,13 +4256,17 @@ def xadd(node_addr: tuple[str, int], key: str,
     when an explicit ID is equal to or smaller than the stream's
     top item). A missing key is created as an empty stream; at
     most 1000 fields per call. A successful xadd keeps the key's
-    TTL deadline, like an hset."""
-    return request(node_addr, {"type": "client", "op": "xadd",
-                               "key": key,
-                               "pairs": [[f, v]
-                                         for f, v in fields.items()],
-                               "id": id},
-                   timeout=timeout)
+    TTL deadline, like an hset. With ``nomkstream`` True (since
+    v0.84.0) a missing key is not created: the reply is ok with
+    ``xadd`` None, Redis's nil reply, and nothing is written."""
+    msg: dict = {"type": "client", "op": "xadd",
+                 "key": key,
+                 "pairs": [[f, v]
+                           for f, v in fields.items()],
+                 "id": id}
+    if nomkstream:
+        msg["nomkstream"] = True
+    return request(node_addr, msg, timeout=timeout)
 
 
 def xlen(node_addr: tuple[str, int], key: str,
@@ -6142,7 +6163,9 @@ def main(argv: list[str] | None = None) -> int:
         "xadd",
         help="append an entry to the stream at key and print the "
              "ID the entry got; a missing key is created as an "
-             "empty stream")
+             "empty stream unless --nomkstream is given, in which "
+             "case a missing key answers (nil) and creates "
+             "nothing")
     p_xadd.add_argument("key")
     p_xadd.add_argument("id",
                         help="the entry ID: \"*\" to auto-generate, "
@@ -6151,6 +6174,10 @@ def main(argv: list[str] | None = None) -> int:
     p_xadd.add_argument("pairs", nargs="+",
                         help="field value pairs: f1 v1 f2 v2 ... "
                              "(at most 1000 pairs)")
+    p_xadd.add_argument("--nomkstream", action="store_true",
+                        help="refuse to create the stream: a "
+                             "missing key answers (nil) and writes "
+                             "nothing")
     p_xadd.add_argument("--client-id", default=None,
                         help="session id for at-most-once writes: a retry "
                              "with the same client id + request id returns "
@@ -6922,6 +6949,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["id"] = args.id
         msg["pairs"] = [[args.pairs[i], args.pairs[i + 1]]
                         for i in range(0, len(args.pairs), 2)]
+        if args.nomkstream:
+            msg["nomkstream"] = True
     if op == "xrange":
         msg["start"] = args.start
         msg["end"] = args.end
@@ -7167,7 +7196,8 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "geoadd":
             print(resp.get("geoadd"))
         elif op == "xadd":
-            print(resp.get("xadd"))
+            print(resp.get("xadd")
+                  if resp.get("xadd") is not None else "(nil)")
         elif op == "xlen":
             print(resp.get("xlen"))
         elif op == "xrange":

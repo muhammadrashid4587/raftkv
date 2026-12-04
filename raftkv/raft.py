@@ -1728,11 +1728,14 @@ class RaftNode:
                                       "set",
                                       index=self.last_applied)
                 elif (op == "xadd" and result is not None
-                        and result.get("status") == "ok"):
+                        and result.get("status") == "ok"
+                        and result.get("xadd") is not None):
                     # A successful xadd fires like a set, with the
                     # new (stream blob) value: a failed xadd wrote
                     # nothing, so it fires nothing, like a failed
-                    # geoadd.
+                    # geoadd — and a NOMKSTREAM xadd on a missing
+                    # key wrote nothing either, answering ok with
+                    # no ID, so it fires nothing too.
                     self.watch.notify(entry["command"]["key"],
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
@@ -3781,6 +3784,15 @@ class RaftNode:
             # time, when followers would each read their own
             # clock) is what keeps the ID identical across nodes,
             # the same fix-at-log-time as a ``setex`` deadline.
+            # NOMKSTREAM rides along when present — it must be a
+            # bool, True meaning refuse to create the stream — so
+            # a malformed one is a client error, not a log entry.
+            nomkstream = msg.get("nomkstream", False)
+            if not isinstance(nomkstream, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "xadd nomkstream must be a bool"}
+            if nomkstream:
+                command["nomkstream"] = True
             pairs = msg.get("pairs")
             if (not isinstance(pairs, list) or not pairs
                     or len(pairs) > XADD_MAX_FIELDS

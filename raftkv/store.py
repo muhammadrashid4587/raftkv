@@ -2011,7 +2011,13 @@ class KVStore:
             # empty stream; a key holding a plain string fails
             # with WRONGTYPE, like an hset — an xadd must not
             # parse bytes as entries — and writes nothing at all.
-            # A field repeated in one call counts once, at its
+            # With NOMKSTREAM (since v0.84.0) a missing key
+            # answers ok with ``xadd`` None — Redis's nil reply —
+            # and creates nothing at all, so a producer that must
+            # never create a stream on its own can append only to
+            # one that already exists; on an existing stream
+            # NOMKSTREAM appends exactly like a plain xadd. A
+            # field repeated in one call counts once, at its
             # last value, like an hset. A successful xadd keeps
             # the key's deadline, like an hset: it is an append
             # to the value, not a fresh set, so it must not
@@ -2025,10 +2031,11 @@ class KVStore:
             # were validated on the leader before the entry was
             # logged (a non-empty list of at most XADD_MAX_FIELDS
             # [field, value] string pairs, an ID of "*", "ms-seq",
-            # or "ms-*" with 64-bit halves and never 0-0), so by
-            # apply time they are well-formed — a hand-built log
-            # entry with bad pairs or a bad ID still raises rather
-            # than silently writing nonsense.
+            # or "ms-*" with 64-bit halves and never 0-0, and
+            # NOMKSTREAM a bool when present), so by apply time
+            # they are well-formed — a hand-built log entry with
+            # bad pairs, a bad ID, or a non-bool NOMKSTREAM
+            # still raises rather than silently writing nonsense.
             key = command["key"]
             pairs = command.get("pairs")
             if (not isinstance(pairs, list) or not pairs
@@ -2043,6 +2050,10 @@ class KVStore:
                     f"most {XADD_MAX_FIELDS} [field, value] string "
                     "pairs")
             ms, seq = parse_stream_id(command.get("id", "*"))
+            nomkstream = command.get("nomkstream", False)
+            if not isinstance(nomkstream, bool):
+                raise ValueError(
+                    "xadd nomkstream must be a bool when present")
             current = self._data.get(key)
             if current is not None and not is_stream(current):
                 return {"type": "client_response",
@@ -2051,6 +2062,13 @@ class KVStore:
                         "current": current,
                         "error": "xadd failed: value of "
                                  f"{key!r} is not a stream"}
+            if current is None and nomkstream:
+                # NOMKSTREAM on a missing key: Redis's nil reply,
+                # ok with no ID, and nothing created — no key, no
+                # sorted-index entry, no watch event (the caller
+                # fires one only when an ID came back).
+                return {"type": "client_response", "status": "ok",
+                        "xadd": None}
             stream = (_stream_data(current)
                       if current is not None
                       else {"last": None, "entries": []})
