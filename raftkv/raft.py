@@ -4953,29 +4953,6 @@ class RaftNode:
         for field in ("client_id", "request_id"):
             if msg.get(field):
                 command[field] = msg[field]
-        if op in ("xreadgroup", "xreadgroup_multi", "xclaim",
-                  "xautoclaim", "xgroup_createconsumer"):
-            # The wall-clock millisecond this delivery — or this
-            # claim, or this consumer creation — is stamped with,
-            # fixed here on the leader
-            # just before the entry is appended — after any BLOCK
-            # wait, so the stamp is the delivery's time, not the
-            # time the wait started — and stored in the command
-            # itself, so every replica records the same last-seen
-            # time and a replay or a snapshot restores it exactly:
-            # fixing it at log time (rather than at apply time,
-            # when followers would each read their own clock) is
-            # what keeps the stamp identical across nodes, the
-            # same fix-at-log-time as an xadd auto ID. A retry
-            # whose first attempt already applied never logs again,
-            # so the stamp is harmless there. For an xclaim — or
-            # an xautoclaim — the same stamp is the now the idle
-            # check measures against, so every replica agrees on
-            # which entries were idle enough to take over. For an
-            # xgroup_createconsumer it is the consumer's creation
-            # time, so every replica agrees on how long the new
-            # consumer has been idle.
-            command["seen_ms"] = int(time.time() * 1000)
         timed_out: bool | None = None
         if (op == "xreadgroup" and xreadgroup_block_ms is not None
                 and xreadgroup_id == ">"):
@@ -5031,6 +5008,33 @@ class RaftNode:
                     command.get("claim_min_idle_ms"))
                 if timed_out is None:
                     return self._redirect()
+        if op in ("xreadgroup", "xreadgroup_multi", "xclaim",
+                  "xautoclaim", "xgroup_createconsumer"):
+            # The wall-clock millisecond this delivery — or this
+            # claim, or this consumer creation — is stamped with,
+            # fixed here on the leader just before the entry is
+            # appended — after any BLOCK wait, so the stamp is the
+            # delivery's time, not the time the wait started — and
+            # stored in the command itself, so every replica
+            # records the same last-seen time and a replay or a
+            # snapshot restores it exactly: fixing it at log time
+            # (rather than at apply time, when followers would
+            # each read their own clock) is what keeps the stamp
+            # identical across nodes, the same fix-at-log-time as
+            # an xadd auto ID. A retry whose first attempt already
+            # applied never logs again, so the stamp is harmless
+            # there. For an xclaim — or an xautoclaim — the same
+            # stamp is the now the idle check measures against, so
+            # every replica agrees on which entries were idle
+            # enough to take over. For an xgroup_createconsumer
+            # it is the consumer's creation time, so every replica
+            # agrees on how long the new consumer has been idle.
+            # The stamp must be fixed after the wait, not before
+            # it: a blocked CLAIM read that woke on a threshold
+            # crossing measures the idle against the moment it
+            # woke, or the entry it woke for would not be
+            # claimable at apply time.
+            command["seen_ms"] = int(time.time() * 1000)
         result = self._submit_write(command)
         if timed_out is not None and result.get("status") == "ok":
             # A copy, not a mutation: the result may be the cached
@@ -5047,13 +5051,13 @@ class RaftNode:
         out — the entries appended after the group's last delivery,
         or, with a claim, the pending entries idle long enough to
         claim — so a blocked CLAIM read answers at once when idle
-        entries are already there. An entry that crosses the idle
-        threshold mid-wait does not wake the wait — there is no
-        wakeup timer for the threshold, only the watch on stream
-        changes — so a blocked CLAIM read in a quiet stream waits
-        out its block and then claims whatever is idle at apply
-        time, instead of waking the moment an entry becomes
-        claimable, like Redis 8.4's wakeup does.
+        entries are already there. Since v0.91.0 the wait also
+        wakes the moment a pending entry crosses the idle
+        threshold mid-BLOCK: the sleep is capped at the next
+        threshold crossing, Redis 8.4's wakeup, so a blocked CLAIM
+        read in a quiet stream claims the entry as soon as it
+        becomes claimable instead of waiting out its block and
+        then claiming whatever is idle at apply time.
 
         Returns True when the wait expired with no change to the
         stream (the caller still submits the write, which answers
@@ -5101,23 +5105,50 @@ class RaftNode:
             # Re-check under the lock before waiting: an entry may
             # have committed between the peek above and the watch
             # registration, and the watch only fires on changes
-            # after it.
-            with self.lock:
-                if self.role != "leader" or self.current_term != term:
-                    return None
-                peeked = self.sm.xreadgroup_peek(
-                    key, group, count, claim_min_idle_ms,
-                    int(time.time() * 1000))
-                if peeked is None or peeked:
-                    return False
+            # after it. The wait then sleeps in slices, re-peeking
+            # at the top of each one: a slice ends on a watch event,
+            # on the block deadline, or on the next claim threshold
+            # — the sleep is capped at the earliest pending entry's
+            # crossing, so a blocked CLAIM read wakes the moment an
+            # entry becomes claimable. The peek and the threshold
+            # read happen outside the condition wait, so the watch
+            # callback — which takes only the condition — can never
+            # deadlock against the node's lock.
             deadline = time.monotonic() + wait_s
-            with cond:
-                while not arrived:
+            timed_out = True
+            while True:
+                with self.lock:
+                    if self.role != "leader" or self.current_term != term:
+                        return None
+                    peeked = self.sm.xreadgroup_peek(
+                        key, group, count, claim_min_idle_ms,
+                        int(time.time() * 1000))
+                    if peeked is None or peeked:
+                        return False
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    cond.wait(remaining)
-            timed_out = not arrived
+                    wait_for = remaining
+                    if claim_min_idle_ms is not None:
+                        now_ms = int(time.time() * 1000)
+                        next_claim = self.sm.xreadgroup_next_claim_ms(
+                            key, group, claim_min_idle_ms, now_ms)
+                        if next_claim is not None:
+                            until_claim = (next_claim - now_ms) / 1000.0
+                            # A threshold crossed in the microseconds
+                            # since the peek still wakes on the next
+                            # slice: sleep a tick, never zero, so the
+                            # loop can never spin without waiting.
+                            wait_for = min(remaining,
+                                           max(until_claim, 0.05))
+                with cond:
+                    if arrived:
+                        timed_out = False
+                        break
+                    cond.wait(wait_for)
+                    if arrived:
+                        timed_out = False
+                        break
             with self.lock:
                 if self.role != "leader" or self.current_term != term:
                     return None
@@ -5145,13 +5176,13 @@ class RaftNode:
         never creates — so a change there is not something to
         wake for. (A pending entry claimed over to this consumer
         mid-BLOCK on an explicit-ID stream does not wake the wait
-        either; the next call sees it.) An entry that crosses
-        the idle threshold mid-wait does not wake the wait —
-        there is no wakeup timer for the threshold, only the watch
-        on stream changes — so a blocked CLAIM read in a quiet
-        stream waits out its block and then claims whatever is
-        idle at apply time, instead of waking the moment an entry
-        becomes claimable, like Redis 8.4's wakeup does.
+        either; the next call sees it.) Since v0.91.0 the wait
+        also wakes the moment a pending entry on any ">" stream
+        crosses the idle threshold mid-BLOCK: the sleep is capped
+        at the next threshold crossing, Redis 8.4's wakeup, so a
+        blocked CLAIM read in a quiet stream claims the entry as
+        soon as it becomes claimable instead of waiting out its
+        block.
 
         Returns True when the wait expired with no change to any
         ">" stream (the caller still submits the write, which
@@ -5203,23 +5234,51 @@ class RaftNode:
             # Re-check under the lock before waiting: an entry may
             # have committed between the peek above and the watch
             # registration, and the watches only fire on changes
-            # after they were registered.
-            with self.lock:
-                if self.role != "leader" or self.current_term != term:
-                    return None
-                peeked = self.sm.xreadgroup_multi_peek(
-                    streams, group, consumer, count, noack,
-                    claim_min_idle_ms, int(time.time() * 1000))
-                if peeked is None or peeked:
-                    return False
+            # after they were registered. The wait then sleeps in
+            # slices, re-peeking at the top of each one: a slice
+            # ends on a watch event, on the block deadline, or on
+            # the next claim threshold on any ">" stream — the
+            # sleep is capped at the earliest pending entry's
+            # crossing, so a blocked CLAIM read wakes the moment
+            # an entry becomes claimable. The peek and the
+            # threshold read happen outside the condition wait, so
+            # the watch callback — which takes only the condition
+            # — can never deadlock against the node's lock.
             deadline = time.monotonic() + wait_s
-            with cond:
-                while not arrived:
+            timed_out = True
+            while True:
+                with self.lock:
+                    if self.role != "leader" or self.current_term != term:
+                        return None
+                    peeked = self.sm.xreadgroup_multi_peek(
+                        streams, group, consumer, count, noack,
+                        claim_min_idle_ms, int(time.time() * 1000))
+                    if peeked is None or peeked:
+                        return False
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    cond.wait(remaining)
-            timed_out = not arrived
+                    wait_for = remaining
+                    if claim_min_idle_ms is not None:
+                        now_ms = int(time.time() * 1000)
+                        next_claim = self.sm.xreadgroup_multi_next_claim_ms(
+                            streams, group, claim_min_idle_ms, now_ms)
+                        if next_claim is not None:
+                            until_claim = (next_claim - now_ms) / 1000.0
+                            # A threshold crossed in the microseconds
+                            # since the peek still wakes on the next
+                            # slice: sleep a tick, never zero, so the
+                            # loop can never spin without waiting.
+                            wait_for = min(remaining,
+                                           max(until_claim, 0.05))
+                with cond:
+                    if arrived:
+                        timed_out = False
+                        break
+                    cond.wait(wait_for)
+                    if arrived:
+                        timed_out = False
+                        break
             with self.lock:
                 if self.role != "leader" or self.current_term != term:
                     return None

@@ -34,7 +34,7 @@ T0 = 1700000000000
 
 def _multi(addr, streams=(("s1", ">"), ("s2", ">")),
            group="g", consumer="c1", count=None, noack=None,
-           block=None, client_id=None, request_id=None):
+           block=None, claim=None, client_id=None, request_id=None):
     msg = {"type": "client", "op": "xreadgroup_multi",
            "streams": [[k, i] for k, i in streams],
            "group": group, "consumer": consumer}
@@ -44,6 +44,8 @@ def _multi(addr, streams=(("s1", ">"), ("s2", ">")),
         msg["noack"] = noack
     if block is not None:
         msg["block"] = block
+    if claim is not None:
+        msg["claim_min_idle_ms"] = claim
     if client_id is not None:
         msg["client_id"] = client_id
     if request_id is not None:
@@ -253,6 +255,63 @@ class TestXReadGroupMultiBlockCluster(unittest.TestCase):
             self.assertEqual(
                 groups_of(leader.sm.get("s2"))["g"]["pending"]
                 ["200-1"]["consumer"], "c1")
+        finally:
+            cluster.stop_all()
+
+    def test_block_wakes_when_entry_crosses_idle_threshold(self):
+        """A blocked multi-stream CLAIM read wakes the moment a
+        pending entry on any ">" stream crosses the idle threshold
+        mid-BLOCK: the entry on the second stream, delivered to c1
+        and claimed by c2's 5s block with a 1000ms minimum 0.3s
+        later, becomes claimable ~0.7s into the wait, so the call
+        returns in well under 5s, with the entry claimed and
+        ``timed_out`` False."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            _xadd(addr, "s1", "100-5")
+            _xadd(addr, "s2", "200-1")
+            for key in ("s1", "s2"):
+                self.assertEqual(
+                    _xgroup_create(addr, key,
+                                   start_id="0").get("status"), "ok")
+            # Hand both entries to c1, so they are pending; then
+            # c2's blocked CLAIM read waits for either to age.
+            results: list[dict] = []
+            thread = threading.Thread(
+                target=lambda: results.append(
+                    _multi(addr, [["s1", ">"], ["s2", ">"]], "g", "c1")))
+            thread.start()
+            thread.join(timeout=10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(results), 1, results)
+            self.assertEqual(results[0].get("status"), "ok", results[0])
+            time.sleep(0.3)
+            results.clear()
+            thread = threading.Thread(
+                target=lambda: results.append(
+                    _multi(addr, [["s1", ">"], ["s2", ">"]], "g", "c2",
+                           block=5000, claim=1000)))
+            started = time.monotonic()
+            thread.start()
+            thread.join(timeout=10.0)
+            self.assertFalse(thread.is_alive())
+            elapsed = time.monotonic() - started
+            self.assertEqual(len(results), 1, results)
+            resp = results[0]
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIs(resp.get("timed_out"), False, resp)
+            self.assertEqual(
+                [key for key, _entries in resp.get("claimed", [])],
+                ["s1", "s2"])
+            self.assertEqual(
+                [c["id"] for _key, claimed in resp.get("claimed", [])
+                 for c in claimed],
+                ["100-5", "200-1"])
+            self.assertGreaterEqual(elapsed, 0.5, elapsed)
+            self.assertLess(elapsed, 4.0, elapsed)
         finally:
             cluster.stop_all()
 

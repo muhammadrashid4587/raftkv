@@ -132,6 +132,49 @@ class TestXReadGroupClaimStore(unittest.TestCase):
                           for c in resp.get("claimed")],
                          [("100-5", 10000), ("100-6", 2000)])
 
+    def test_next_claim_ms_names_the_earliest_crossing(self):
+        """The next-claim time is the earliest ``delivered_ms +
+        claim`` over the pending entries that can prove their idle:
+        with both entries delivered at T0 and a 5000ms minimum the
+        crossing is T0 + 5000 — and once that moment has passed it
+        is None, since the entries are already claimable and the
+        peek's job is to notice them. The multi-stream form takes
+        the earliest crossing across the ">" streams and ignores an
+        explicit-ID stream, like the claim itself does."""
+        store = _seed_store()
+        self.assertEqual(store.xreadgroup_next_claim_ms(
+            "s", "g", 5000, T0 + 1000), T0 + 5000)
+        self.assertIsNone(store.xreadgroup_next_claim_ms(
+            "s", "g", 5000, T0 + 6000))
+        self.assertIsNone(store.xreadgroup_next_claim_ms(
+            "s", "g", None, T0 + 1000))
+        self.assertIsNone(store.xreadgroup_next_claim_ms(
+            "s", "g", 5000, None))
+        self.assertIsNone(store.xreadgroup_next_claim_ms(
+            "missing", "g", 5000, T0 + 1000))
+        self.assertIsNone(store.xreadgroup_next_claim_ms(
+            "s", "nope", 5000, T0 + 1000))
+        with self.assertRaises(ValueError):
+            store.xreadgroup_next_claim_ms("s", "g", -1, T0)
+        # Two streams, delivered at different times: the earliest
+        # crossing wins, and the explicit-ID stream contributes
+        # nothing even though its entry crosses sooner.
+        store.apply({"op": "xadd", "key": "t",
+                     "pairs": [["a", "200-1"]], "id": "200-1"})
+        store.apply({"op": "xgroup_create", "key": "t",
+                     "group": "g", "start_id": "0"})
+        store.apply({"op": "xreadgroup", "key": "t", "group": "g",
+                     "consumer": "c1", "id": ">",
+                     "seen_ms": T0 + 3000})
+        self.assertEqual(store.xreadgroup_multi_next_claim_ms(
+            [["s", ">"], ["t", ">"]], "g", 5000, T0 + 1000),
+            T0 + 5000)
+        self.assertEqual(store.xreadgroup_multi_next_claim_ms(
+            [["s", "0"], ["t", ">"]], "g", 5000, T0 + 1000),
+            T0 + 8000)
+        self.assertIsNone(store.xreadgroup_multi_next_claim_ms(
+            [["s", ">"], ["t", ">"]], "g", None, T0 + 1000))
+
     def test_claim_and_new_entries_share_count_budget(self):
         """COUNT is one shared budget across the claim and the new
         entries: a claim that fills it leaves no room for new
@@ -485,6 +528,74 @@ class TestXReadGroupClaimCluster(unittest.TestCase):
                 self.assertEqual([c["id"] for c in resp.get("claimed")],
                                  ["100-5"])
                 self.assertLess(elapsed, 4.0, elapsed)
+        finally:
+            cluster.stop_all()
+
+    def test_block_wakes_when_entry_crosses_idle_threshold(self):
+        """A blocked CLAIM read wakes the moment a pending entry
+        crosses the idle threshold mid-BLOCK instead of waiting
+        out the block: delivered to c1, then c2 blocks 5s with a
+        1000ms minimum 0.3s later — the entry becomes claimable
+        ~0.7s into the wait, so the call returns in well under
+        5s, with the entry claimed and ``timed_out`` False."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.xadd("events", {"a": "1"}, id="100-5")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                resp = session.xgroup_create("events", "workers",
+                                             start_id="0")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                resp = session.xreadgroup("events", "workers", "c1")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                time.sleep(0.3)
+                started = time.monotonic()
+                resp = session.xreadgroup("events", "workers", "c2",
+                                          block=5000,
+                                          claim_min_idle_ms=1000)
+                elapsed = time.monotonic() - started
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("timed_out"), False, resp)
+                self.assertEqual([e[0] for e in resp.get("entries")],
+                                 ["100-5"])
+                self.assertEqual([c["id"] for c in resp.get("claimed")],
+                                 ["100-5"])
+                # The wait really waited for the threshold — it did
+                # not answer at once — and it did not wait out the
+                # 5s block either.
+                self.assertGreaterEqual(elapsed, 0.5, elapsed)
+                self.assertLess(elapsed, 4.0, elapsed)
+        finally:
+            cluster.stop_all()
+
+    def test_block_with_claim_but_nothing_claimable_times_out(self):
+        """A blocked CLAIM read with no pending entries at all still
+        waits out its block: the threshold timer has nothing to
+        wake for, so the call times out like a plain blocked read."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.xadd("events", {"a": "1"}, id="100-5")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                resp = session.xgroup_create("events", "workers",
+                                             start_id="$")
+                self.assertEqual(resp.get("status"), "ok", resp)
+                started = time.monotonic()
+                resp = session.xreadgroup("events", "workers", "c2",
+                                          block=1000,
+                                          claim_min_idle_ms=100)
+                elapsed = time.monotonic() - started
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("entries"), [], resp)
+                self.assertIs(resp.get("timed_out"), True, resp)
+                self.assertGreaterEqual(elapsed, 0.9, elapsed)
+                self.assertLess(elapsed, 8.0, elapsed)
         finally:
             cluster.stop_all()
 

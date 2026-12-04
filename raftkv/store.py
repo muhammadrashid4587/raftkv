@@ -4979,6 +4979,90 @@ class KVStore:
                                   for eid, fields in handed]])
         return out
 
+    def xreadgroup_next_claim_ms(
+            self, key: str, group: str,
+            claim_min_idle_ms: int | None = None,
+            seen_ms: int | None = None) -> int | None:
+        """The wall-clock millisecond at which the next pending
+        entry on this stream becomes claimable — the earliest
+        ``delivered_ms + claim_min_idle_ms`` over the pending
+        entries that can ever prove their idle — or None when no
+        pending entry can become claimable later. Only entries
+        with a delivery stamp and data still in the stream count,
+        the same skip rules ``_claimable_pending`` uses: one whose
+        deliveries all came from replays of pre-v0.71.0 log entries
+        carries no stamp and never becomes claimable, and one
+        trimmed away under KEEPREF has nothing left to claim. An
+        entry already past its threshold is not returned: it is
+        already claimable, so the peek's job — not the timer's —
+        is to notice it, and returning it would make a wait loop
+        re-peek forever without ever waiting. None when the key
+        does not exist, holds a plain string, or has no such group,
+        and when the claim or the now is absent. Raises ValueError
+        for a bad claim. Pure read: no log entry, no state change
+        — the leader's blocking CLAIM wait uses it to cap its
+        sleep at the threshold crossing, so a blocked read wakes
+        the moment an entry becomes claimable instead of waiting
+        out its block."""
+        if claim_min_idle_ms is not None and (
+                not isinstance(claim_min_idle_ms, int)
+                or isinstance(claim_min_idle_ms, bool)
+                or claim_min_idle_ms < 0):
+            raise ValueError(
+                "xreadgroup claim_min_idle_ms must be a "
+                "non-negative integer number of milliseconds")
+        if claim_min_idle_ms is None or seen_ms is None:
+            return None
+        value = self._data.get(key)
+        if value is None or not is_stream(value):
+            return None
+        stream = _stream_data(value)
+        groups = stream.get("groups", {})
+        if group not in groups:
+            return None
+        state = groups[group]
+        by_id = {eid: fields for eid, fields in stream["entries"]}
+        next_ms: int | None = None
+        for eid, info in state["pending"].items():
+            if eid not in by_id:
+                continue
+            delivered_ms = info.get("delivered_ms")
+            if delivered_ms is None:
+                continue
+            claim_at = delivered_ms + claim_min_idle_ms
+            if claim_at <= seen_ms:
+                continue
+            if next_ms is None or claim_at < next_ms:
+                next_ms = claim_at
+        return next_ms
+
+    def xreadgroup_multi_next_claim_ms(
+            self, streams, group: str,
+            claim_min_idle_ms: int | None = None,
+            seen_ms: int | None = None) -> int | None:
+        """The wall-clock millisecond at which the next pending
+        entry on any ``">"`` stream of a multi-stream read
+        becomes claimable — the earliest of the single-stream
+        next-claim times — or None when no pending entry on any
+        of them can become claimable later. An explicit-ID stream
+        ignores the claim, like Redis, so it contributes no
+        threshold. Pure read: no log entry, no state change — the
+        leader's blocking multi-stream CLAIM wait uses it to cap
+        its sleep at the threshold crossing, like the
+        single-stream wait."""
+        if claim_min_idle_ms is None or seen_ms is None:
+            return None
+        next_ms: int | None = None
+        for key, id_str in streams:
+            if id_str != ">":
+                continue
+            claim_at = self.xreadgroup_next_claim_ms(
+                key, group, claim_min_idle_ms, seen_ms)
+            if claim_at is not None and (
+                    next_ms is None or claim_at < next_ms):
+                next_ms = claim_at
+        return next_ms
+
     def hexists(self, key: str, field: str) -> int:
         """1 when ``field`` is set in the hash at ``key``, 0
         otherwise — 0 when the key does not exist or the field

@@ -1054,12 +1054,12 @@ logic and the failure handling, not the key-value API on top.
   delivered before — alongside `entries`, claimed first, then new.
   With an explicit ID the claim is ignored, like Redis, and NOACK
   does not apply to claimed entries. A blocked CLAIM read answers
-  at once when idle entries are already there to claim, but an
-  entry that crosses the idle threshold mid-BLOCK does not wake
-  the wait — there is no wakeup timer for the threshold, only the
-  watch on stream changes — so it waits out its block and then
-  claims whatever is idle at apply time, instead of waking the
-  moment an entry becomes claimable, like Redis 8.4's wakeup does.
+  at once when idle entries are already there to claim, and since
+  v0.91.0 it wakes the moment a pending entry crosses the idle
+  threshold mid-BLOCK — the wait is capped at the next threshold
+  crossing, Redis 8.4's wakeup — so a blocked CLAIM read in a
+  quiet stream claims the entry as soon as it becomes claimable
+  instead of waiting out its block.
 - **Streams (multi-stream XREADGROUP)** — since v0.77.0
   `xreadgroup_multi [[key, id], ...] group consumer [--count n]
   [--noack]` (`Session.xreadgroup_multi(streams, group, consumer,
@@ -1160,13 +1160,12 @@ logic and the failure handling, not the key-value API on top.
   idle — its deliveries all came from replays of pre-v0.71.0 log
   entries and so carries no stamp — is skipped, like an xclaim
   without FORCE, and one whose data was trimmed away under KEEPREF
-  is skipped too, like an xclaim on it. The honest limit is the
-  wait itself: an entry that crosses the idle threshold mid-BLOCK
-  does not wake the wait — there is no wakeup timer for the
-  threshold, only the watch on stream changes — so a blocked CLAIM
-  read in a quiet stream waits out its block and then claims
-  whatever is idle at apply time, instead of waking the moment an
-  entry becomes claimable, like Redis 8.4's wakeup does.
+  is skipped too, like an xclaim on it. Since v0.91.0 the wait
+  also wakes the moment a pending entry on any ">" stream crosses
+  the idle threshold mid-BLOCK — the wait is capped at the next
+  threshold crossing, Redis 8.4's wakeup — so a blocked CLAIM read
+  in a quiet stream claims the entry as soon as it becomes
+  claimable instead of waiting out its block.
 - **Streams (XAUTOCLAIM)** — since v0.73.0
   `xautoclaim key group consumer min-idle-ms [start] [--count n]
   [--justid]` is XAUTOCLAIM — claiming pending entries in bulk
@@ -5275,3 +5274,70 @@ entries left in `log.jsonl` are dropped by their index on reload.
   moment an entry becomes claimable; closing that gap needs a
   wakeup timer on the threshold, not just the watch on stream
   changes.
+- **Streams (XREADGROUP CLAIM wakeup on idle-threshold crossing)** — done in v0.91.0,
+  Dec 4, 2026: a blocked XREADGROUP CLAIM read now wakes the
+  moment a pending entry crosses the idle threshold mid-BLOCK —
+  Redis 8.4's wakeup — instead of waiting out its block and then
+  claiming whatever is idle at apply time. The store answers the
+  question the wait needs: `KVStore.xreadgroup_next_claim_ms`
+  names the wall-clock millisecond at which the next pending
+  entry on a stream becomes claimable — the earliest
+  `delivered_ms + claim_min_idle_ms` over the pending entries
+  that can prove their idle, skipping an entry with no delivery
+  stamp or whose data was trimmed away under KEEPREF, exactly as
+  the claim itself skips them, and never naming an entry already
+  past its threshold, since that one is already claimable and the
+  peek's job is to notice it — and
+  `xreadgroup_multi_next_claim_ms` takes the earliest crossing
+  across the ">" streams, an explicit-ID stream contributing
+  nothing, like the claim. Both blocking waits sleep in slices
+  now, re-peeking at the top of each one: a slice ends on a watch
+  event, on the block deadline, or on the next threshold crossing
+  — the sleep is capped at the earliest crossing — so the wait
+  returns as soon as the peek finds something claimable, and the
+  delivery itself is still decided at apply time, at the entry's
+  exact position in the log, like any other xreadgroup. The peek
+  and the threshold read happen outside the condition wait, so
+  the watch callback — which takes only the condition — can never
+  deadlock against the node's lock, and a threshold crossed in
+  the microseconds since the peek still wakes on the next slice,
+  which sleeps a tick and never zero, so the loop can never spin
+  without waiting. No wire shape changed: the Session methods,
+  the module functions, and the CLI already carried BLOCK and
+  CLAIM together, so the wakeup rides them as they are. The fix
+  also moved the leader's ``seen_ms`` stamp to after the BLOCK
+  wait — the code's comment already claimed it was fixed there,
+  but it was actually fixed before the wait, so a wakeup's claim
+  would have measured the idle against the request's arrival and
+  found the entry it woke for too fresh to claim; now the stamp
+  is the moment the wait ended, so the entry is claimable at
+  apply time. A blocked
+  CLAIM read with no pending entries at all still waits out its
+  block — the timer has nothing to wake for — and a claim that
+  takes nothing still writes nothing.
+  `tests/test_xreadgroup_claim.py` proves it: store-level the
+  next-claim time naming the earliest crossing, None once it has
+  passed, None with no claim or no now, None for a missing key or
+  group, a bad claim raising, and the multi-stream form taking
+  the earliest crossing across the ">" streams while ignoring an
+  explicit-ID stream; and cluster-level a blocked CLAIM read
+  returning ~0.7s into a 5s block with the entry claimed — it
+  waited for the threshold, it did not answer at once, and it did
+  not wait out the block — a blocked CLAIM read with nothing
+  pending still timing out, and `tests/test_xreadgroup_multi_block.py`
+  proves the same wakeup across two streams, both entries
+  claimed. The honest limit is the clock itself: the threshold is
+  a wall-clock millisecond, so a leader whose clock runs fast
+  wakes early and one whose clock runs slow wakes late — the
+  claim at apply time is still decided from the leader-fixed
+  stamp, so every node agrees on what was claimed, only the
+  moment the wait ends can drift with the leader's clock — and a
+  delivery that re-stamps an entry mid-BLOCK moves its crossing
+  later, so the wait re-reads the threshold every slice instead
+  of trusting the first one it computed.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XINFO STREAM FULL, Redis's full
+  introspection form reporting the stream's entries and its groups
+  with their pending lists — the one XINFO form this store cannot
+  report yet, since XINFO STREAM reports the summary fields only.
