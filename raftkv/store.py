@@ -1362,7 +1362,8 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
-        "geoadd", "zadd", "zrem", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
+        "geoadd", "zadd", "zrem", "zremrangebyscore",
+        "zremrangebyrank", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", and "xgroup_createconsumer" —
@@ -2535,6 +2536,158 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     "zrem": removed}
+        elif op == "zremrangebyscore":
+            # Delete the members of a sorted set whose scores fall
+            # in [min, max], Redis ZREMRANGEBYSCORE: the bounds
+            # parse the same way as zrangebyscore's — numbers or
+            # Redis bound strings, "-inf" / "+inf" for the ends,
+            # "(N" for an exclusive bound just past N — and the
+            # reply carries ``zremrangebyscore`` — the number of
+            # members actually removed. The outcome is decided
+            # here, at this exact point in the log, so a retry
+            # with the same session id returns the first
+            # attempt's count from the dedup table instead of
+            # deleting twice. A missing key is a no-op, not an
+            # error: Redis answers 0 there, and the entry still
+            # committed (the outcome is the entry's result, not
+            # a client error). Removing the last member deletes
+            # the key outright, like a zrem — the key leaves the
+            # sorted index and takes its deadline with it, so
+            # there is nothing left to expire — and the reply
+            # carries ``deleted`` so the apply path fires a
+            # ``del`` watch event for it instead of a ``set``
+            # one. Removing members while some remain keeps the
+            # key's deadline, like a zrem: it is an update of
+            # the value, not a fresh set, so it must not
+            # resurrect a key that is about to expire. A key
+            # holding a plain string fails with WRONGTYPE, like
+            # a zrem — a zremrangebyscore must not parse bytes
+            # as scores — and writes nothing at all, like a
+            # failed zrem. The bounds were validated on the
+            # leader before the entry was logged, so by apply
+            # time they are well-formed — a hand-built log entry
+            # with bad bounds still raises rather than silently
+            # writing nonsense.
+            key = command["key"]
+            low, low_exclusive = _parse_zscore_bound(
+                command.get("min", "-inf"))
+            high, high_exclusive = _parse_zscore_bound(
+                command.get("max", "+inf"))
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "zremrangebyscore": 0}
+            if not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zremrangebyscore_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zremrangebyscore failed: value "
+                                 f"of {key!r} is not a sorted set"}
+            members = _zset_members(current)
+            in_range = _zset_in_score_range(
+                _zset_ordered(members),
+                low, low_exclusive, high, high_exclusive)
+            removed = 0
+            for member, _ in in_range:
+                del members[member]
+                removed += 1
+            if not members:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "zremrangebyscore": removed,
+                        "deleted": True}
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    "zremrangebyscore": removed}
+        elif op == "zremrangebyrank":
+            # Delete the members of a sorted set from ``start``
+            # to ``stop`` inclusive, in score order — score
+            # first, member name second, so ties break
+            # lexicographically — Redis ZREMRANGEBYRANK: the
+            # reply carries ``zremrangebyrank`` — the number of
+            # members actually removed. A negative index counts
+            # back from the end of the set (-1 is the
+            # highest-scored member), and an index past either
+            # end is clamped to the set — so a range past the
+            # end, or with start past stop, removes nothing
+            # rather than erroring, like a zrange with start
+            # past stop. The outcome is decided here, at this
+            # exact point in the log, so a retry with the same
+            # session id returns the first attempt's count from
+            # the dedup table instead of deleting twice. A
+            # missing key is a no-op, not an error: Redis
+            # answers 0 there, and the entry still committed.
+            # Removing the last member deletes the key outright,
+            # like a zrem — the key leaves the sorted index and
+            # takes its deadline with it — and the reply carries
+            # ``deleted`` so the apply path fires a ``del``
+            # watch event for it instead of a ``set`` one.
+            # Removing members while some remain keeps the key's
+            # deadline, like a zrem. A key holding a plain
+            # string fails with WRONGTYPE, like a zrem, and
+            # writes nothing at all. The ranks were validated on
+            # the leader before the entry was logged (both
+            # integers, a bool is not one), so by apply time
+            # they are well-formed — a hand-built log entry with
+            # bad ranks still raises rather than silently
+            # writing nonsense.
+            key = command["key"]
+            start = command.get("start", 0)
+            stop = command.get("stop", -1)
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                raise ValueError(
+                    "zremrangebyrank start and stop must be "
+                    "integers")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "zremrangebyrank": 0}
+            if not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zremrangebyrank_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zremrangebyrank failed: value "
+                                 f"of {key!r} is not a sorted set"}
+            ordered = _zset_ordered(_zset_members(current))
+            n = len(ordered)
+            if start < 0:
+                start += n
+            if stop < 0:
+                stop += n
+            if start < 0:
+                start = 0
+            if stop < 0:
+                stop = 0
+            if stop >= n:
+                stop = n - 1
+            members = _zset_members(current)
+            removed = 0
+            if start <= stop and n:
+                for member, _ in ordered[start:stop + 1]:
+                    del members[member]
+                    removed += 1
+            if not members:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "zremrangebyrank": removed,
+                        "deleted": True}
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    "zremrangebyrank": removed}
         elif op == "xadd":
             # Append one entry to a stream, Redis XADD: the entry
             # is a list of [field, value] pairs, and the reply

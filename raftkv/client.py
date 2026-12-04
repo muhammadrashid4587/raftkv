@@ -25,6 +25,7 @@ import math
 import sys
 import uuid
 
+from .store import _parse_zscore_bound
 from .transport import ConnectionPool, PipelinedConnection, send_rpc
 
 MAX_REDIRECTS = 10
@@ -188,6 +189,8 @@ class Session:
                     "bitop_failed",
                     "pfadd_failed", "hset_failed", "hdel_failed",
                     "geoadd_failed", "zadd_failed", "zrem_failed",
+                    "zremrangebyscore_failed",
+                    "zremrangebyrank_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -474,7 +477,9 @@ class Session:
                             "append_failed", "setrange_failed",
                             "setbit_failed", "bitop_failed",
                             "pfadd_failed", "hset_failed", "hdel_failed",
-                            "geoadd_failed", "zadd_failed", "zrem_failed")
+                            "geoadd_failed", "zadd_failed", "zrem_failed",
+                            "zremrangebyscore_failed",
+                            "zremrangebyrank_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -2593,6 +2598,58 @@ class Session:
         return self._write({"type": "client", "op": "zrem",
                             "key": key, "members": list(members)})
 
+    def zremrangebyscore(self, key: str, min_score="-inf",
+                         max_score="+inf") -> dict:
+        """Delete the members of the sorted set at ``key`` whose
+        scores fall in [``min_score``, ``max_score``], Redis
+        ZREMRANGEBYSCORE: the reply carries
+        ``zremrangebyscore`` — the number of members actually
+        removed (a missing key or a range matching nothing
+        counts 0, and removing the last member deletes the key
+        outright). The bounds are numbers or Redis bound
+        strings: "-inf" / "+inf" for the ends, "(N" for an
+        exclusive bound just past N. The outcome is decided at
+        apply time, at the entry's position in the log, so a
+        retry with the same session id returns the first
+        attempt's count instead of deleting twice, and a
+        zremrangebyscore that leaves members behind keeps the
+        key's TTL deadline, like a zrem. A plain string value
+        fails with ``zremrangebyscore_failed`` and reason
+        ``wrongtype`` instead of writing. A successful
+        zremrangebyscore advances the write watermark from the
+        reply's index, like any other write — and so does a
+        failed one, since it still committed its entry."""
+        return self._write({"type": "client",
+                            "op": "zremrangebyscore",
+                            "key": key, "min": min_score,
+                            "max": max_score})
+
+    def zremrangebyrank(self, key: str, start: int = 0,
+                        stop: int = -1) -> dict:
+        """Delete the members of the sorted set at ``key`` from
+        ``start`` to ``stop`` inclusive, in score order — score
+        first, member name second — Redis ZREMRANGEBYRANK: the
+        reply carries ``zremrangebyrank`` — the number of
+        members actually removed (a missing key or a range past
+        the end counts 0, and removing the last member deletes
+        the key outright). A negative index counts back from
+        the end of the set, and an index past either end is
+        clamped to the set, like zrange. The outcome is decided
+        at apply time, at the entry's position in the log, so a
+        retry with the same session id returns the first
+        attempt's count instead of deleting twice, and a
+        zremrangebyrank that leaves members behind keeps the
+        key's TTL deadline, like a zrem. A plain string value
+        fails with ``zremrangebyrank_failed`` and reason
+        ``wrongtype`` instead of writing. A successful
+        zremrangebyrank advances the write watermark from the
+        reply's index, like any other write — and so does a
+        failed one, since it still committed its entry."""
+        return self._write({"type": "client",
+                            "op": "zremrangebyrank",
+                            "key": key, "start": start,
+                            "stop": stop})
+
     def zrange(self, key: str, start: int = 0, stop: int = -1,
                withscores: bool = False) -> dict:
         """Ask for the members of the sorted set at ``key`` from
@@ -3232,7 +3289,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel",
-                    "zadd", "zrem",
+                    "zadd", "zrem", "zremrangebyscore",
+                    "zremrangebyrank",
                     "setex",
                     "expireat",
                     "pexpireat"):
@@ -3246,7 +3304,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, zadd, zrem, setex, expireat, or "
+                               "hdel, zadd, zrem, zremrangebyscore, "
+                               "zremrangebyrank, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
     if not isinstance(key, str):
@@ -4117,6 +4176,52 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline zrem members must be a "
                                    "list of 1 to 1000 strings"}
         msg["members"] = list(members)
+    if name == "zremrangebyscore":
+        # ``min`` / ``max`` ride along with a pipelined
+        # zremrangebyscore, validated here so a malformed one
+        # never goes on the wire: numbers or Redis bound strings
+        # ("-inf" / "+inf" for the ends, "(N" for an exclusive
+        # bound) — the same shape the server enforces, parsed
+        # with the store's own parser, so a bound that does not
+        # parse is a client error here, not a log entry.
+        low = op.get("min", "-inf")
+        high = op.get("max", "+inf")
+        for field, bound in (("min", low), ("max", high)):
+            if (isinstance(bound, bool)
+                    or not isinstance(bound, (str, int, float))):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline zremrangebyscore "
+                                       f"{field} must be a number or "
+                                       "a bound string"}
+            try:
+                _parse_zscore_bound(bound)
+            except ValueError:
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline zremrangebyscore "
+                                       f"{field} is not a number or "
+                                       "a bound string"}
+        msg["min"] = low
+        msg["max"] = high
+    if name == "zremrangebyrank":
+        # ``start`` / ``stop`` ride along with a pipelined
+        # zremrangebyrank, validated here so a malformed one
+        # never goes on the wire: both integers (a bool is not
+        # one) — the same shape the server enforces (the server
+        # also caps it, so a bad rank is still a client error
+        # there, not a log entry).
+        start = op.get("start", 0)
+        stop = op.get("stop", -1)
+        if (not isinstance(start, int) or isinstance(start, bool)
+                or not isinstance(stop, int)
+                or isinstance(stop, bool)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zremrangebyrank start "
+                                   "and stop must be integers"}
+        msg["start"] = start
+        msg["stop"] = stop
     if name == "setex":
         # ``seconds`` rides along with a pipelined setex,
         # validated here so a malformed one never goes on the
@@ -5974,6 +6079,58 @@ def zrem(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def zremrangebyscore(node_addr: tuple[str, int], key: str,
+                     min_score="-inf", max_score="+inf",
+                     timeout: float = 12.0) -> dict:
+    """Delete the members of the sorted set at ``key`` whose
+    scores fall in [``min_score``, ``max_score``], following
+    leader redirects like ``request`` — Redis ZREMRANGEBYSCORE.
+
+    One request appends the zremrangebyscore entry, so the count
+    it returns is decided at the entry's position in the log: the
+    reply is the plain zremrangebyscore response (``status``
+    ``ok`` with ``zremrangebyscore`` — the number of members
+    actually removed — plus ``deleted`` when the last member took
+    the key with it — or ``zremrangebyscore_failed`` with reason
+    ``wrongtype`` when the current value is a plain string). A
+    missing key or a range matching nothing is a no-op answering
+    0. The bounds are numbers or Redis bound strings: "-inf" /
+    "+inf" for the ends, "(N" for an exclusive bound just past N.
+    A zremrangebyscore that leaves members behind keeps the key's
+    TTL deadline, like a zrem."""
+    return request(node_addr, {"type": "client",
+                               "op": "zremrangebyscore",
+                               "key": key, "min": min_score,
+                               "max": max_score},
+                   timeout=timeout)
+
+
+def zremrangebyrank(node_addr: tuple[str, int], key: str,
+                    start: int = 0, stop: int = -1,
+                    timeout: float = 12.0) -> dict:
+    """Delete the members of the sorted set at ``key`` from
+    ``start`` to ``stop`` inclusive, in score order, following
+    leader redirects like ``request`` — Redis ZREMRANGEBYRANK.
+
+    One request appends the zremrangebyrank entry, so the count
+    it returns is decided at the entry's position in the log: the
+    reply is the plain zremrangebyrank response (``status`` ``ok``
+    with ``zremrangebyrank`` — the number of members actually
+    removed — plus ``deleted`` when the last member took the key
+    with it — or ``zremrangebyrank_failed`` with reason
+    ``wrongtype`` when the current value is a plain string). A
+    missing key or a range past the end is a no-op answering 0. A
+    negative index counts back from the end of the set, and an
+    index past either end is clamped to the set, like zrange. A
+    zremrangebyrank that leaves members behind keeps the key's
+    TTL deadline, like a zrem."""
+    return request(node_addr, {"type": "client",
+                               "op": "zremrangebyrank",
+                               "key": key, "start": start,
+                               "stop": stop},
+                   timeout=timeout)
+
+
 def zrange(node_addr: tuple[str, int], key: str, start: int = 0,
            stop: int = -1, withscores: bool = False,
            timeout: float = 12.0) -> dict:
@@ -7661,6 +7818,50 @@ def main(argv: list[str] | None = None) -> int:
     p_zcount.add_argument("max",
                           help="highest score, a number or \"+inf\"; "
                                "\"(N\" excludes N")
+    p_zremrangebyscore = sub.add_parser(
+        "zremrangebyscore",
+        help="delete the members of the sorted set at key whose "
+             "scores fall in [min, max] and print the number of "
+             "members actually removed; removing the last member "
+             "deletes the key")
+    p_zremrangebyscore.add_argument("key")
+    p_zremrangebyscore.add_argument("min",
+                                    help="lowest score, a number or "
+                                         "\"-inf\"; \"(N\" excludes N")
+    p_zremrangebyscore.add_argument("max",
+                                    help="highest score, a number or "
+                                         "\"+inf\"; \"(N\" excludes N")
+    p_zremrangebyscore.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zremrangebyscore.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_zremrangebyrank = sub.add_parser(
+        "zremrangebyrank",
+        help="delete the members of the sorted set at key from "
+             "start to stop inclusive, in score order, and print "
+             "the number of members actually removed; removing "
+             "the last member deletes the key")
+    p_zremrangebyrank.add_argument("key")
+    p_zremrangebyrank.add_argument("start", type=int, nargs="?",
+                                   default=0,
+                                   help="first rank, 0-based, negative "
+                                        "counts back from the end "
+                                        "(default 0)")
+    p_zremrangebyrank.add_argument("stop", type=int, nargs="?",
+                                   default=-1,
+                                   help="last rank inclusive, 0-based, "
+                                        "negative counts back from the "
+                                        "end (default -1)")
+    p_zremrangebyrank.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zremrangebyrank.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_add = sub.add_parser("add-server",
                            help="add a server to the cluster (Raft §6)")
     p_add.add_argument("server_id")
@@ -7777,8 +7978,10 @@ def main(argv: list[str] | None = None) -> int:
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
-              "zadd", "zrem", "zrange", "zrevrange", "zscore",
-              "zrank", "zcard",
+              "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
+              "zrange", "zrevrange", "zscore",
+              "zrank", "zcard", "zrangebyscore",
+              "zrevrangebyscore", "zcount",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -8150,11 +8353,18 @@ def main(argv: list[str] | None = None) -> int:
         msg["max"] = args.max
     if op == "zrem":
         msg["members"] = args.members
+    if op == "zremrangebyscore":
+        msg["min"] = args.min
+        msg["max"] = args.max
+    if op == "zremrangebyrank":
+        msg["start"] = args.start
+        msg["stop"] = args.stop
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
-              "zadd", "zrem", "setex",
+              "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
+              "setex",
               "expireat",
               "pexpireat", "xadd", "xtrim", "xdel", "xgroup_create",
               "xreadgroup", "xreadgroup_multi", "xack", "xclaim",
@@ -8352,6 +8562,10 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zadd"))
         elif op == "zrem":
             print(resp.get("zrem"))
+        elif op == "zremrangebyscore":
+            print(resp.get("zremrangebyscore"))
+        elif op == "zremrangebyrank":
+            print(resp.get("zremrangebyrank"))
         elif op == "zrange":
             print(json.dumps(resp.get("members")))
         elif op == "zrevrange":

@@ -48,6 +48,7 @@ import threading
 import time
 from pathlib import Path
 
+from .store import _parse_zscore_bound
 from .transport import send_rpc, serve_in_background
 from .watch import WatchManager
 
@@ -1667,6 +1668,7 @@ class RaftNode:
                 # expireat, pexpireat, incr, incrbyfloat, setnx,
                 # getset, append, getdel, setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
+                # zremrangebyscore, zremrangebyrank,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -1881,6 +1883,50 @@ class RaftNode:
                     # nothing, so it fires nothing, like a failed
                     # hset — and a failed zrem wrote nothing
                     # either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
+                elif (op == "zremrangebyscore" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("zremrangebyscore", 0) > 0):
+                    # A zremrangebyscore that removed members
+                    # fires like the change it made: a ``del``
+                    # when the last member took the key with it,
+                    # a ``set`` with the new (sorted-set blob)
+                    # value while members remain. One that
+                    # removed nothing — a missing key or a range
+                    # matching nothing — changed nothing, so it
+                    # fires nothing, like a zrem — and a failed
+                    # one wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
+                elif (op == "zremrangebyrank" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("zremrangebyrank", 0) > 0):
+                    # A zremrangebyrank that removed members
+                    # fires like the change it made: a ``del``
+                    # when the last member took the key with it,
+                    # a ``set`` with the new (sorted-set blob)
+                    # value while members remain. One that
+                    # removed nothing — a missing key or a range
+                    # past the end — changed nothing, so it fires
+                    # nothing, like a zrem — and a failed one
+                    # wrote nothing either.
                     if result.get("deleted"):
                         self.watch.notify(entry["command"]["key"],
                                           None, "del",
@@ -2141,7 +2187,9 @@ class RaftNode:
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "geoadd", "zadd", "zrem", "xadd", "xtrim", "xdel",
+                           "geoadd", "zadd", "zrem",
+                           "zremrangebyscore", "zremrangebyrank",
+                           "xadd", "xtrim", "xdel",
                            "xgroup_create",
                            "xreadgroup", "xreadgroup_multi", "xack",
                            "xgroup_setid",
@@ -2224,7 +2272,10 @@ class RaftNode:
         of removed fields, or wrongtype for an hdel; the count of
         newly added members, or wrongtype for a geoadd; the count of
         newly added members, or wrongtype for a zadd; the count of
-        removed members, or wrongtype for a zrem; the entry
+        removed members, or wrongtype for a zrem; the count of
+        removed members in a score range, or wrongtype for a
+        zremrangebyscore; the count of removed members in a rank
+        range, or wrongtype for a zremrangebyrank; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3219,7 +3270,9 @@ class RaftNode:
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
-                      "zadd", "zrem", "zrange", "zrevrange", "zscore",
+                      "zadd", "zrem", "zremrangebyscore",
+                      "zremrangebyrank", "zrange", "zrevrange",
+                      "zscore",
                       "zrank", "zcard", "zrangebyscore",
                       "zrevrangebyscore", "zcount",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
@@ -3244,7 +3297,9 @@ class RaftNode:
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
-                             "zadd/zrem/zrange/zrevrange/zscore/zrank/"
+                             "zadd/zrem/zremrangebyscore/"
+                             "zremrangebyrank/zrange/zrevrange/zscore/"
+                             "zrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
@@ -4374,6 +4429,57 @@ class RaftNode:
                         "error": "zrem members must be a list of 1 to "
                                  f"{ZREM_MAX_MEMBERS} strings"}
             command["members"] = list(members)
+        if op == "zremrangebyscore":
+            # Delete the members of a sorted set whose scores fall
+            # in [min, max]: the bounds must be numbers or Redis
+            # bound strings ("-inf" / "+inf" for the ends, "(N"
+            # for an exclusive bound just past N) — the store
+            # parses them itself at apply time, so they are parsed
+            # here too, on the leader, before the entry is logged:
+            # a bound that does not parse is a client error, not
+            # a log entry that would raise at apply time. Whether
+            # the key holds a sorted set (and how many members
+            # are actually removed, and whether the last one
+            # deletes the key) is decided at apply time, like a
+            # CAS, not here.
+            low = msg.get("min", "-inf")
+            high = msg.get("max", "+inf")
+            for field, bound in (("min", low), ("max", high)):
+                if (isinstance(bound, bool)
+                        or not isinstance(bound, (str, int, float))):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"zremrangebyscore {field} must "
+                                     "be a number or a bound string"}
+                try:
+                    _parse_zscore_bound(bound)
+                except ValueError:
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"zremrangebyscore {field} is "
+                                     "not a number or a bound string"}
+            command["min"] = low
+            command["max"] = high
+        if op == "zremrangebyrank":
+            # Delete the members of a sorted set from ``start``
+            # to ``stop`` inclusive, in score order: both must be
+            # integers (a bool is not one) — a negative index
+            # counts back from the end, like zrange — and the
+            # clamping is decided at apply time, like a CAS, not
+            # here. Whether the key holds a sorted set (and how
+            # many members are actually removed, and whether the
+            # last one deletes the key) is decided at apply time,
+            # like a CAS, not here.
+            start = msg.get("start", 0)
+            stop = msg.get("stop", -1)
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zremrangebyrank start and stop "
+                                 "must be integers"}
+            command["start"] = start
+            command["stop"] = stop
         if op == "xadd":
             # Append one entry to a stream, Redis XADD: the pairs
             # must be a non-empty list of at most XADD_MAX_FIELDS

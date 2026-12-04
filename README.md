@@ -5554,5 +5554,39 @@ entries left in `log.jsonl` are dropped by their index on reload.
   a string key at the wire and in the store, bad bounds and bad
   limits rejected, read-your-writes through a Session, and a
   restart keeping the set.
-  The next real thing on this surface is ZREMRANGEBYSCORE /
-  ZREMRANGEBYRANK, to delete members by score and by position.
+  Since v0.98.0 the surface has it: `zremrangebyscore key min max`
+  (`zremrangebyscore` on the CLI, or the `zremrangebyscore` client
+  op on the wire) deletes the members whose scores fall in [min,
+  max] and answers the number actually removed — a missing key or
+  a range matching nothing counts 0 — and `zremrangebyrank key
+  [start] [stop]` (`zremrangebyrank` on the CLI, or the
+  `zremrangebyrank` client op on the wire) deletes the members
+  from start to stop inclusive, in score order, with the same
+  negative-index and clamping rules as zrange. The bounds parse
+  the same way as zrangebyscore's: numbers or Redis bound strings,
+  "-inf" / "+inf" for the ends, "(N" for an exclusive bound just
+  past N, and the leader parses them before the entry is logged,
+  so a bad bound is a client error, not a log entry that would
+  raise at apply time. Removing the last member deletes the key
+  outright, like a zrem, with `deleted` in the reply so the apply
+  path fires a `del` watch event instead of a `set` one; a removal
+  that leaves members behind keeps the key's TTL deadline, like a
+  zrem, and a plain string value fails with WRONGTYPE instead of
+  writing. Both are pipeline ops too, `{"op": "zremrangebyscore",
+  "key": k, "min": ..., "max": ...}` and `{"op":
+  "zremrangebyrank", "key": k, "start": ..., "stop": ...}`. This
+  release also fixes the CLI for `zrangebyscore`,
+  `zrevrangebyscore`, and `zcount`, which shipped in v0.97.0 with
+  parsers but never attached the key to the request, so they
+  always failed server-side. `tests/test_sorted_set.py` proves
+  it: the removal counts with inclusive and exclusive bounds and
+  -inf / +inf, the rank removal with negative indexes and
+  clamping, the last-member-deletes-the-key rule with its watch
+  event, WRONGTYPE on a string key at the wire and in the store,
+  bad bounds and bad ranks rejected, the dedup retry returning
+  the first attempt's count, read-your-writes through a Session,
+  the TTL deadline surviving a removal, a pipelined removal, and
+  a restart keeping the set.
+  The next real thing on this surface is ZINCRBY, to add to a
+  member's score, and ZPOPMIN / ZPOPMAX, to remove and return the
+  lowest- and highest-scored members.

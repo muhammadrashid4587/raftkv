@@ -28,7 +28,12 @@ zrangebyscore reads the members whose scores fall in [min, max]
 — "-inf" / "+inf" for the ends, "(N" for an exclusive bound —
 with a LIMIT riding as offset / count; a zrevrangebyscore reads
 the same members highest-scored first, with the bounds riding
-max first; a zcount counts them.
+max first; a zcount counts them. A zremrangebyscore deletes the
+members whose scores fall in [min, max] and answers how many it
+removed; a zremrangebyrank deletes the members from start to
+stop inclusive, in score order, with the same negative-index and
+clamping rules as a zrange — and removing the last member deletes
+the key outright, like a zrem.
 """
 
 import threading
@@ -123,6 +128,29 @@ def zcount(addr, key="board", min_score="-inf", max_score="+inf"):
     return client_request(addr, {"type": "client", "op": "zcount",
                                  "key": key, "min": min_score,
                                  "max": max_score})
+
+
+def zremrangebyscore(addr, key="board", min_score="-inf",
+                     max_score="+inf", client_id=None,
+                     request_id=None):
+    msg = {"type": "client", "op": "zremrangebyscore", "key": key,
+           "min": min_score, "max": max_score}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zremrangebyrank(addr, key="board", start=0, stop=-1,
+                    client_id=None, request_id=None):
+    msg = {"type": "client", "op": "zremrangebyrank", "key": key,
+           "start": start, "stop": stop}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
 
 
 def watch_in_thread(addr, key, timeout=5.0):
@@ -567,6 +595,225 @@ class TestSortedSetStore(unittest.TestCase):
         # A bad bound is an error even on a missing key.
         with self.assertRaises(ValueError):
             store.zcount("nope", "nope", "+inf")
+
+    def test_zremrangebyscore_removes_members_in_score_range(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Score order is dan 0.5, alice 1.0, bob 2.0, carol 2.0.
+        resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                            "min": 1.0, "max": 2.0})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zremrangebyscore"), 3, resp)
+        self.assertNotIn("deleted", resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan"])
+        self.assertEqual(store.zcard("b"), 1)
+
+    def test_zremrangebyscore_exclusive_bounds_and_inf(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                            "min": "(1.0", "max": 2.0})
+        self.assertEqual(resp.get("zremrangebyscore"), 2, resp)
+        self.assertEqual(store.zrange("b", 0, -1),
+                         ["dan", "alice"])
+        resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                            "min": 1.0, "max": "(2.0"})
+        self.assertEqual(resp.get("zremrangebyscore"), 1, resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan"])
+        # -inf / +inf takes everything that is left.
+        resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                            "min": "-inf", "max": "+inf"})
+        self.assertEqual(resp.get("zremrangebyscore"), 1, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("b"), 0)
+
+    def test_zremrangebyscore_empty_range_and_missing_key_is_noop(
+            self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        # A range past the end, or with min past max, removes
+        # nothing rather than erroring.
+        for low, high in ((5.0, 10.0), (2.0, 1.0)):
+            resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                                "min": low, "max": high})
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zremrangebyscore"), 0, resp)
+            self.assertNotIn("deleted", resp)
+        self.assertEqual(store.zrange("b", 0, -1),
+                         ["alice", "bob"])
+        resp = store.apply({"op": "zremrangebyscore", "key": "nope",
+                            "min": "-inf", "max": "+inf"})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zremrangebyscore"), 0, resp)
+        self.assertNotIn("deleted", resp)
+        keys, _ = store.keys("")
+        self.assertNotIn("nope", keys)
+
+    def test_zremrangebyscore_last_member_deletes_key(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]}, index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                            "min": "-inf", "max": "+inf"}, index=6)
+        self.assertEqual(resp.get("zremrangebyscore"), 1, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertIsNone(store.get("b"))
+        keys, _ = store.keys("")
+        self.assertNotIn("b", keys)
+        # The deadline went with the key: nothing left to expire.
+        self.assertNotIn("b", store._expiry)
+        self.assertEqual(store.expire_up_to(15), [])
+
+    def test_zremrangebyscore_on_plain_string_fails_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        resp = store.apply({"op": "zremrangebyscore", "key": "b",
+                            "min": "-inf", "max": "+inf"})
+        self.assertEqual(resp.get("status"),
+                         "zremrangebyscore_failed", resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("b"), "plain")
+
+    def test_zremrangebyscore_rejects_bad_bounds(self):
+        store = KVStore()
+        for low, high in (("high", "+inf"), ("-inf", "nan"),
+                          (True, "+inf"), ("-inf", None)):
+            with self.assertRaises(ValueError, msg=repr((low, high))):
+                store.apply({"op": "zremrangebyscore", "key": "b",
+                             "min": low, "max": high})
+        # A bad bound is an error even on a missing key.
+        with self.assertRaises(ValueError):
+            store.apply({"op": "zremrangebyscore", "key": "nope",
+                         "min": "nope", "max": "+inf"})
+
+    def test_zremrangebyscore_keeps_ttl_deadline(self):
+        # A removal that leaves members behind is an update, not
+        # a fresh set: the deadline survives it, like a zrem.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]},
+                    index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        store.apply({"op": "zremrangebyscore", "key": "b",
+                     "min": 2.0, "max": 2.0}, index=6)
+        self.assertEqual(store.zscore("b", "alice"), 1.0)
+        self.assertEqual(store._expiry["b"], 15)
+        self.assertEqual(store.expire_up_to(15), ["b"])
+        self.assertIsNone(store.zscore("b", "alice"))
+
+    def test_zremrangebyrank_removes_members_by_rank(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Score order is dan 0.5, alice 1.0, bob 2.0, carol 2.0:
+        # ranks 1..2 are alice and bob.
+        resp = store.apply({"op": "zremrangebyrank", "key": "b",
+                            "start": 1, "stop": 2})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zremrangebyrank"), 2, resp)
+        self.assertNotIn("deleted", resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan", "carol"])
+        # Negative indexes count back from the end, like zrange.
+        resp = store.apply({"op": "zremrangebyrank", "key": "b",
+                            "start": -1, "stop": -1})
+        self.assertEqual(resp.get("zremrangebyrank"), 1, resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan"])
+        # An index past the end is clamped to the set.
+        resp = store.apply({"op": "zremrangebyrank", "key": "b",
+                            "start": 0, "stop": 99})
+        self.assertEqual(resp.get("zremrangebyrank"), 1, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("b"), 0)
+
+    def test_zremrangebyrank_empty_range_and_missing_key_is_noop(
+            self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        # Start past stop, or a range past the end, removes
+        # nothing rather than erroring.
+        for start, stop in ((2, 1), (5, 9)):
+            resp = store.apply({"op": "zremrangebyrank", "key": "b",
+                                "start": start, "stop": stop})
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zremrangebyrank"), 0, resp)
+            self.assertNotIn("deleted", resp)
+        self.assertEqual(store.zrange("b", 0, -1),
+                         ["alice", "bob"])
+        resp = store.apply({"op": "zremrangebyrank", "key": "nope",
+                            "start": 0, "stop": -1})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zremrangebyrank"), 0, resp)
+        self.assertNotIn("deleted", resp)
+        keys, _ = store.keys("")
+        self.assertNotIn("nope", keys)
+
+    def test_zremrangebyrank_last_member_deletes_key(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]}, index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        resp = store.apply({"op": "zremrangebyrank", "key": "b",
+                            "start": 0, "stop": 0}, index=6)
+        self.assertEqual(resp.get("zremrangebyrank"), 1, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertIsNone(store.get("b"))
+        keys, _ = store.keys("")
+        self.assertNotIn("b", keys)
+        # The deadline went with the key: nothing left to expire.
+        self.assertNotIn("b", store._expiry)
+        self.assertEqual(store.expire_up_to(15), [])
+
+    def test_zremrangebyrank_on_plain_string_fails_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        resp = store.apply({"op": "zremrangebyrank", "key": "b",
+                            "start": 0, "stop": -1})
+        self.assertEqual(resp.get("status"),
+                         "zremrangebyrank_failed", resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("b"), "plain")
+
+    def test_zremrangebyrank_rejects_bad_bounds(self):
+        store = KVStore()
+        for start, stop in ((0.5, -1), (0, "x"), (True, -1)):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "zremrangebyrank", "key": "b",
+                             "start": start, "stop": stop})
+        # A bad bound is an error even on a missing key.
+        with self.assertRaises(ValueError):
+            store.apply({"op": "zremrangebyrank", "key": "nope",
+                         "start": "x", "stop": -1})
+
+    def test_zremrangebyrank_keeps_ttl_deadline(self):
+        # A removal that leaves members behind is an update, not
+        # a fresh set: the deadline survives it, like a zrem.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]},
+                    index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        store.apply({"op": "zremrangebyrank", "key": "b",
+                     "start": 1, "stop": 1}, index=6)
+        self.assertEqual(store.zscore("b", "alice"), 1.0)
+        self.assertEqual(store._expiry["b"], 15)
+        self.assertEqual(store.expire_up_to(15), ["b"])
+        self.assertIsNone(store.zscore("b", "alice"))
 
     def test_zrem_zrank_zrevrange_survive_snapshot_load(self):
         # The blob is a plain string in _data, so a snapshot
@@ -1179,6 +1426,288 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 zcount(addr, min_score="1",
                        max_score="2").get("zcount"), 2)
+        finally:
+            cluster.stop_all()
+
+
+    def test_zremrangebyscore_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            # A removal that leaves members fires a ``set`` watch
+            # event with the new blob value.
+            t, slot = watch_in_thread(addr, "board", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zremrangebyscore(addr, min_score="1",
+                                    max_score="2")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zremrangebyscore"), 3, resp)
+            self.assertNotIn("deleted", resp)
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "set")
+            self.assertTrue(
+                events[0]["value"].startswith(ZSET_PREFIX))
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "board", ["dan"]))
+            self.assertEqual(zcard(addr).get("zcard"), 1)
+            # A removal that takes the last member fires a ``del``
+            # watch event and deletes the key outright.
+            t, slot = watch_in_thread(addr, "board", timeout=5.0)
+            time.sleep(0.3)
+            resp = zremrangebyscore(addr, min_score="(0",
+                                    max_score="1")
+            self.assertEqual(resp.get("zremrangebyscore"), 1, resp)
+            self.assertTrue(resp.get("deleted"))
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "del")
+            self.assertIsNone(events[0]["value"])
+            self.assertEqual(zcard(addr).get("zcard"), 0)
+            self.assertEqual(zrange(addr).get("members"), [])
+        finally:
+            cluster.stop_all()
+
+    def test_zremrangebyrank_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            # Ranks 1..2 in score order are alice and bob.
+            resp = zremrangebyrank(addr, start=1, stop=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zremrangebyrank"), 2, resp)
+            self.assertNotIn("deleted", resp)
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "board", ["dan", "carol"]))
+            # A negative rank counts back from the end.
+            resp = zremrangebyrank(addr, start=-1, stop=-1)
+            self.assertEqual(resp.get("zremrangebyrank"), 1, resp)
+            self.assertEqual(zrange(addr).get("members"), ["dan"])
+            # A range past the end removes nothing.
+            resp = zremrangebyrank(addr, start=5, stop=9)
+            self.assertEqual(resp.get("zremrangebyrank"), 0, resp)
+            self.assertEqual(zcard(addr).get("zcard"), 1)
+            # Removing the last member deletes the key outright.
+            resp = zremrangebyrank(addr, start=0, stop=-1)
+            self.assertEqual(resp.get("zremrangebyrank"), 1, resp)
+            self.assertTrue(resp.get("deleted"))
+            self.assertEqual(zcard(addr).get("zcard"), 0)
+        finally:
+            cluster.stop_all()
+
+    def test_zremrangebyscore_zremrangebyrank_on_plain_string_fails(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            resp = zremrangebyscore(addr)
+            self.assertEqual(resp.get("status"),
+                             "zremrangebyscore_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            resp = zremrangebyrank(addr)
+            self.assertEqual(resp.get("status"),
+                             "zremrangebyrank_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "board",
+                                 "plain"))
+        finally:
+            cluster.stop_all()
+
+    def test_zremrangebyscore_zremrangebyrank_reject_bad_bounds(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            resp = zremrangebyscore(addr, min_score="high")
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zremrangebyscore(addr, max_score="nan")
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zremrangebyscore(addr, min_score=True)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zremrangebyrank(addr, start=0.5)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zremrangebyrank(addr, stop="x")
+            self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zremrangebyscore_zremrangebyrank_retry_returns_first(
+            self):
+        # A retry with the same session id + request id returns
+        # the first attempt's count instead of deleting twice.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(zadd(addr).get("zadd"), 2)
+            first = zremrangebyscore(addr, min_score="1",
+                                     max_score="(2", client_id="s1",
+                                     request_id="r1")
+            self.assertEqual(first.get("zremrangebyscore"), 1, first)
+            retry = zremrangebyscore(addr, min_score="1",
+                                     max_score="(2", client_id="s1",
+                                     request_id="r1")
+            self.assertEqual(retry.get("zremrangebyscore"), 1, retry)
+            self.assertEqual(zcard(addr).get("zcard"), 1)
+            first = zremrangebyrank(addr, start=0, stop=0,
+                                    client_id="s2", request_id="r1")
+            self.assertEqual(first.get("zremrangebyrank"), 1, first)
+            self.assertTrue(first.get("deleted"))
+            retry = zremrangebyrank(addr, start=0, stop=0,
+                                    client_id="s2", request_id="r1")
+            self.assertEqual(retry.get("zremrangebyrank"), 1, retry)
+            self.assertEqual(zcard(addr).get("zcard"), 0)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zremrangebyscore_zremrangebyrank(self):
+        # A Session write through the same session is visible to
+        # the reads that follow it, through the same watermark a
+        # get uses — and a failed removal advances the write
+        # watermark too, since it still committed its entry.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0,
+                                              "dan": 0.5})
+                self.assertEqual(resp.get("zadd"), 4, resp)
+                resp = session.zremrangebyscore("board", 1.0, 2.0)
+                self.assertEqual(resp.get("zremrangebyscore"), 3,
+                                 resp)
+                self.assertEqual(
+                    session.zrange("board").get("members"), ["dan"])
+                resp = session.zremrangebyrank("board", 0, -1)
+                self.assertEqual(resp.get("zremrangebyrank"), 1,
+                                 resp)
+                self.assertTrue(resp.get("deleted"))
+                self.assertEqual(
+                    session.zrange("board").get("members"), [])
+            self.assertEqual(write(addr).get("status"), "ok")
+            with Session(addr) as session:
+                before = session.last_write_index
+                resp = session.zremrangebyscore("board")
+                self.assertEqual(resp.get("status"),
+                                 "zremrangebyscore_failed", resp)
+                self.assertGreater(session.last_write_index, before)
+                before = session.last_write_index
+                resp = session.zremrangebyrank("board")
+                self.assertEqual(resp.get("status"),
+                                 "zremrangebyrank_failed", resp)
+                self.assertGreater(session.last_write_index, before)
+        finally:
+            cluster.stop_all()
+
+    def test_zremrangebyscore_zremrangebyrank_pipelined(self):
+        # A pipelined removal appends its own entry and returns
+        # its own count, aligned with the ops around it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zadd", "key": "board",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0], ["dan", 0.5]]},
+                    {"op": "zremrangebyscore", "key": "board",
+                     "min": 1.0, "max": 2.0},
+                    {"op": "zremrangebyrank", "key": "board",
+                     "start": 0, "stop": 0},
+                ])
+            self.assertEqual(len(replies), 3)
+            self.assertEqual(replies[0].get("zadd"), 4, replies[0])
+            self.assertEqual(replies[1].get("zremrangebyscore"), 2,
+                             replies[1])
+            self.assertEqual(replies[2].get("zremrangebyrank"), 1,
+                             replies[2])
+            self.assertEqual(
+                zrange(addr).get("members"), ["carol"])
+            # A malformed pipelined removal never goes on the
+            # wire: its position comes back an error and the ops
+            # around it still run.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zremrangebyscore", "key": "board",
+                     "min": "high", "max": "+inf"},
+                    {"op": "zremrangebyrank", "key": "board",
+                     "start": 0.5, "stop": -1},
+                    {"op": "zremrangebyrank", "key": "board",
+                     "start": 0, "stop": 0},
+                ])
+            self.assertEqual(replies[0].get("status"), "error",
+                             replies[0])
+            self.assertEqual(replies[1].get("status"), "error",
+                             replies[1])
+            self.assertEqual(replies[2].get("zremrangebyrank"), 1,
+                             replies[2])
+        finally:
+            cluster.stop_all()
+
+    def test_zremrangebyscore_zremrangebyrank_survive_restart(self):
+        # The blob is a plain string in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value — and the removals read back after it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 3.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            self.assertEqual(
+                zremrangebyscore(addr, min_score="1",
+                                 max_score="2")
+                .get("zremrangebyscore"), 2)
+            self.assertEqual(
+                zremrangebyrank(addr, start=0, stop=0)
+                .get("zremrangebyrank"), 1)
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zrange(addr).get("members"), ["carol"])
+            self.assertEqual(
+                zrevrange(addr).get("members"), ["carol"])
+            self.assertEqual(zcard(addr).get("zcard"), 1)
         finally:
             cluster.stop_all()
 
