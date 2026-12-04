@@ -234,6 +234,12 @@ ZSET_PREFIX = "\x00raftkv-zset\x00"
 # cap, for the same reason.
 ZADD_MAX_MEMBERS = 1000
 
+# Largest number of members one ``zrem`` may carry. The members
+# ride in one log entry and one frame, so an unbounded list would
+# let one entry grow without limit — the same scale as the zadd
+# cap, for the same reason.
+ZREM_MAX_MEMBERS = 1000
+
 
 def is_zset(value) -> bool:
     """Whether ``value`` is a sorted-set blob: a string carrying
@@ -1296,7 +1302,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
-        "geoadd", "zadd", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
+        "geoadd", "zadd", "zrem", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", and "xgroup_createconsumer" —
@@ -2400,6 +2406,75 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     "zadd": added}
+        elif op == "zrem":
+            # Delete members from a sorted set, Redis ZREM: each
+            # member named is removed when present, and the reply
+            # carries ``zrem`` — the number of members actually
+            # removed (a member repeated in one call counts once,
+            # a member that was never there counts not at all).
+            # The outcome is decided here, at this exact point
+            # in the log, so a retry with the same session id
+            # returns the first attempt's count from the dedup
+            # table instead of deleting twice. A missing key is
+            # a no-op, not an error: Redis answers 0 there, and
+            # the entry still committed (the outcome is the
+            # entry's result, not a client error). Removing the
+            # last member deletes the key outright, like Redis —
+            # the key leaves the sorted index and takes its
+            # deadline with it, so there is nothing left to
+            # expire — and the reply carries ``deleted`` so the
+            # apply path fires a ``del`` watch event for it
+            # instead of a ``set`` one. Removing members while
+            # some remain keeps the key's deadline, like a
+            # zadd: it is an update of the value, not a fresh
+            # set, so it must not resurrect a key that is about
+            # to expire. A key holding a plain string fails
+            # with WRONGTYPE, like a zadd — a zrem must not
+            # parse bytes as members — and writes nothing at
+            # all, like a failed zadd. The members were validated
+            # on the leader before the entry was logged (a
+            # non-empty list of at most ZREM_MAX_MEMBERS
+            # strings), so by apply time they are well-formed —
+            # a hand-built log entry with bad members still raises
+            # rather than silently writing nonsense.
+            key = command["key"]
+            members_list = command.get("members")
+            if (not isinstance(members_list, list) or not members_list
+                    or len(members_list) > ZREM_MAX_MEMBERS
+                    or any(not isinstance(m, str)
+                           for m in members_list)):
+                raise ValueError(
+                    "zrem members must be a non-empty list of "
+                    f"at most {ZREM_MAX_MEMBERS} strings")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "zrem": 0}
+            if not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zrem_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zrem failed: value of "
+                                 f"{key!r} is not a sorted set"}
+            members = _zset_members(current)
+            removed = 0
+            for member in members_list:
+                if member in members:
+                    del members[member]
+                    removed += 1
+            if not members:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "zrem": removed, "deleted": True}
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    "zrem": removed}
         elif op == "xadd":
             # Append one entry to a stream, Redis XADD: the entry
             # is a list of [field, value] pairs, and the reply
@@ -5651,6 +5726,78 @@ class KVStore:
                 f"zrange failed: value of {key!r} is not a "
                 "sorted set")
         ordered = _zset_ordered(_zset_members(value))
+        n = len(ordered)
+        if start < 0:
+            start += n
+        if stop < 0:
+            stop += n
+        if start < 0:
+            start = 0
+        if stop < 0:
+            stop = 0
+        if stop >= n:
+            stop = n - 1
+        if start > stop or n == 0:
+            return []
+        page = ordered[start:stop + 1]
+        if withscores:
+            return [[member, score] for member, score in page]
+        return [member for member, _ in page]
+
+    def zrank(self, key: str, member: str) -> int | None:
+        """The 0-based rank of ``member`` in the sorted set at
+        ``key``, in score order — score first, member name
+        second, so ties break lexicographically — Redis ZRANK:
+        None when the key does not exist or the member is not in
+        the set, like Redis answering nil. Raises TypeError when
+        the value is not a sorted set, like zscore on a plain
+        string. Pure read: no log entry, no state change."""
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not is_zset(value):
+            raise TypeError(
+                f"zrank failed: value of {key!r} is not a "
+                "sorted set")
+        for rank, (name, _) in enumerate(
+                _zset_ordered(_zset_members(value))):
+            if name == member:
+                return rank
+        return None
+
+    def zrevrange(self, key: str, start: int, stop: int,
+                  withscores: bool = False) -> list:
+        """The members of the sorted set at ``key`` from ``start``
+        to ``stop`` inclusive, in reverse score order — highest
+        score first, ties broken by member name in reverse
+        lexicographic order — Redis ZREVRANGE. A negative index
+        counts back from the end of the reversed set (-1 is the
+        lowest-scored member), and an index past either end is
+        clamped to the set — so a range past the end, or with
+        start past stop, is [] rather than an error, like a
+        zrange with start past stop. A missing key holds no
+        members, so any range of it is []. With ``withscores``
+        each member rides along with its score as a [member,
+        score] pair, like zrange's WITHSCORES. Raises TypeError
+        when the value is not a sorted set, like zrange on a
+        plain string, and ValueError for a bad bound: both must
+        be integers (a bool is not one) — the bounds are checked
+        before the key is looked up, so a bad bound is an error
+        even on a missing key, like zrange. Pure read: no log
+        entry, no state change."""
+        if (not isinstance(start, int) or isinstance(start, bool)
+                or not isinstance(stop, int)
+                or isinstance(stop, bool)):
+            raise ValueError(
+                "zrevrange start and stop must be integers")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrevrange failed: value of {key!r} is not a "
+                "sorted set")
+        ordered = list(reversed(_zset_ordered(_zset_members(value))))
         n = len(ordered)
         if start < 0:
             start += n

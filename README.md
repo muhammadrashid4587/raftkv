@@ -5497,7 +5497,35 @@ entries left in `log.jsonl` are dropped by their index on reload.
   retry returning the first attempt's count, read-your-writes
   through a Session, the TTL deadline surviving a zadd, snapshot
   load, and a restart keeping the set.
-  The next real thing on this surface is removal and rank:
-  ZREM to delete members (deleting the last one deleting the key,
-  like an hdel), ZRANK to answer a member's position, and
-  ZREVRANGE for the members highest-scored first.
+  Since v0.96.0 the surface continues with removal and rank:
+  `zrem key member [member ...]` (`zrem` on the CLI, or the
+  `zrem` client op on the wire) deletes members from the sorted
+  set at a key and answers the number actually removed — a
+  missing key or a missing member counts 0, a member repeated
+  in one call counts once — and removing the last member deletes
+  the key outright, like an hdel, with `deleted` in the reply so
+  the apply path fires a `del` watch event instead of a `set`
+  one; a zrem that leaves members behind keeps the key's TTL
+  deadline, like a zadd, and a plain string value fails with
+  WRONGTYPE instead of writing. `zrank key member` answers the
+  member's 0-based position in score order — None when the key
+  or the member is missing — and `zrevrange key [start] [stop]
+  [--withscores]` reads the members highest-scored first, with
+  the same negative-index and clamping rules as zrange, ties
+  broken by member name in reverse lexicographic order. Both
+  reads ride the same ReadIndex path as a get, so they are
+  exactly as linearizable, and a plain string value is a client
+  error, not a rank or a member list. `zrem` is a pipeline op
+  too, `{"op": "zrem", "key": k, "members": [m, ...]}`.
+  `tests/test_sorted_set.py` proves it: the removal count and
+  the last-member-deletes-the-key rule with its watch event, the
+  rank with lexicographic ties and the missing answers,
+  ZREVRANGE order with WITHSCORES and the same clamping as
+  ZRANGE, WRONGTYPE on a string key at the wire and in the
+  store, bad member lists and bad bounds rejected, the dedup
+  retry returning the first attempt's count, read-your-writes
+  through a Session, the TTL deadline surviving a zrem, a
+  pipelined zrem, and a restart keeping the set.
+  The next real thing on this surface is range by score:
+  ZRANGEBYSCORE / ZREVRANGEBYSCORE to read members whose scores
+  fall in a range, and ZCOUNT to count them.

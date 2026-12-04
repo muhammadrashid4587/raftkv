@@ -190,6 +190,15 @@ GEOADD_MAX_MEMBERS = 1000
 # never a real use — the same scale as the geoadd cap above, for
 # the same reason.
 ZADD_MAX_MEMBERS = 1000
+# Largest number of members one ``zrem`` may carry. The members
+# ride in one log entry and one frame, so an unbounded list would
+# let one entry grow without limit (and replicate that growth to
+# every node). 1,000 members is far past a real use of one ZREM
+# call — a client removing more splits the batch, like an mget
+# client splits a batch past 1000 keys — so it only rejects
+# nonsense, never a real use — the same scale as the zadd cap
+# above, for the same reason.
+ZREM_MAX_MEMBERS = 1000
 # Redis's coordinate ranges for a ``geoadd``: longitude -180..180,
 # latitude -85.05112878..85.05112878 (the latitude of the Mercator
 # projection's edge — beyond it the geohash math breaks down, and
@@ -1657,7 +1666,8 @@ class RaftNode:
                 # The apply result matters for set, CAS, expire,
                 # expireat, pexpireat, incr, incrbyfloat, setnx,
                 # getset, append, getdel, setrange, getex, setbit,
-                # bitop, pfadd, hset, hdel, geoadd, xadd, xtrim,
+                # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
+                # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
                 # xautoclaim, xgroup_setid,
@@ -1859,6 +1869,28 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
+                elif (op == "zrem" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("zrem", 0) > 0):
+                    # A zrem that removed members fires like the
+                    # change it made: a ``del`` when the last
+                    # member took the key with it, a ``set`` with
+                    # the new (sorted-set blob) value while
+                    # members remain. A zrem that removed nothing
+                    # — a missing key or missing members — changed
+                    # nothing, so it fires nothing, like a failed
+                    # hset — and a failed zrem wrote nothing
+                    # either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op == "hdel" and result is not None
                         and result.get("status") == "ok"
                         and result.get("hdel", 0) > 0):
@@ -2109,7 +2141,7 @@ class RaftNode:
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "geoadd", "zadd", "xadd", "xtrim", "xdel",
+                           "geoadd", "zadd", "zrem", "xadd", "xtrim", "xdel",
                            "xgroup_create",
                            "xreadgroup", "xreadgroup_multi", "xack",
                            "xgroup_setid",
@@ -2190,7 +2222,9 @@ class RaftNode:
         the estimate, or wrongtype for a pfadd; the count of
         newly added fields, or wrongtype for an hset; the count
         of removed fields, or wrongtype for an hdel; the count of
-        newly added members, or wrongtype for a geoadd; the entry
+        newly added members, or wrongtype for a geoadd; the count of
+        newly added members, or wrongtype for a zadd; the count of
+        removed members, or wrongtype for a zrem; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3185,7 +3219,8 @@ class RaftNode:
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
-                      "zadd", "zrange", "zscore", "zcard",
+                      "zadd", "zrem", "zrange", "zrevrange", "zscore",
+                      "zrank", "zcard",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3208,7 +3243,8 @@ class RaftNode:
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
-                             "zadd/zrange/zscore/zcard/"
+                             "zadd/zrem/zrange/zrevrange/zscore/zrank/"
+                             "zcard/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -3670,6 +3706,48 @@ class RaftNode:
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
+        if op == "zrevrange":
+            # The members of a sorted set in a reverse score-order
+            # range: the members from ``start`` to ``stop``
+            # inclusive, highest score first — Redis ZREVRANGE.
+            # It rides the same ReadIndex/lease path as a ``get``
+            # — one leadership confirmation, one apply wait — so
+            # the members reflect the committed state as of the
+            # read index it names, exactly as linearizable, and a
+            # session read carries the same watermark a get
+            # would. A string key is a client error, not a list:
+            # the payload carries its own "status": "error" (see
+            # _serve_read), like zrange's wrongtype. The bounds
+            # must be integers (a bool is not one) — negative
+            # counts back from the end of the reversed order,
+            # out-of-range bounds are clamped at serve time —
+            # and ``withscores`` must be a bool when one is
+            # given, so a malformed range is a client error, not
+            # a list of nonsense; the store validates the bounds
+            # itself too, so a hand-built request is an error
+            # there as well.
+            start = msg.get("start", 0)
+            stop = msg.get("stop", -1)
+            withscores = msg.get("withscores", False)
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrevrange start and stop must be "
+                                 "integers"}
+            if not isinstance(withscores, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrevrange withscores must be a bool"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zrevrange_key=key,
+                                    zrevrange_start=start,
+                                    zrevrange_stop=stop,
+                                    zrevrange_withscores=withscores,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
         if op == "zscore":
             # One member's score: the score of ``member`` in the
             # sorted set at this key — None when the key does not
@@ -3693,6 +3771,33 @@ class RaftNode:
                 return error
             return self._serve_read(zscore_key=key,
                                     zscore_member=member,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zrank":
+            # One member's rank: the 0-based position of ``member``
+            # in the sorted set at this key, in score order —
+            # score first, member name second — Redis ZRANK, None
+            # when the key does not exist or the member is not in
+            # the set. It rides the same ReadIndex/lease path as a
+            # ``get`` — one leadership confirmation, one apply
+            # wait — so the rank reflects the committed state as
+            # of the read index it names, exactly as linearizable,
+            # and a session read carries the same watermark a get
+            # would. A string key is a client error, not a rank:
+            # the payload carries its own "status": "error" (see
+            # _serve_read), like zscore's wrongtype. The member
+            # must be a string — an empty one names a real member,
+            # like Redis — so only a non-string is rejected here.
+            member = msg.get("member")
+            if not isinstance(member, str):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrank member must be a string"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zrank_key=key,
+                                    zrank_member=member,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -4097,6 +4202,23 @@ class RaftNode:
                                  f"{ZADD_MAX_MEMBERS} [member, score] "
                                  "pairs with a finite score"}
             command["pairs"] = [[m, float(s)] for m, s in pairs]
+        if op == "zrem":
+            # Delete members from a sorted set: the members must
+            # be a non-empty list of at most ZREM_MAX_MEMBERS
+            # strings — an empty list names nothing to delete,
+            # and a longer one would ride in one frame and one
+            # log entry without bound. Whether the key holds a
+            # sorted set (and how many members are actually
+            # removed, and whether the last one deletes the key)
+            # is decided at apply time, like a CAS, not here.
+            members = msg.get("members")
+            if (not isinstance(members, list) or not members
+                    or len(members) > ZREM_MAX_MEMBERS
+                    or any(not isinstance(m, str) for m in members)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrem members must be a list of 1 to "
+                                 f"{ZREM_MAX_MEMBERS} strings"}
+            command["members"] = list(members)
         if op == "xadd":
             # Append one entry to a stream, Redis XADD: the pairs
             # must be a non-empty list of at most XADD_MAX_FIELDS
@@ -6387,6 +6509,12 @@ class RaftNode:
                     zscore_key: str | None = None,
                     zscore_member: str | None = None,
                     zcard_key: str | None = None,
+                    zrevrange_key: str | None = None,
+                    zrevrange_start: int = 0,
+                    zrevrange_stop: int = -1,
+                    zrevrange_withscores: bool = False,
+                    zrank_key: str | None = None,
+                    zrank_member: str | None = None,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -6543,6 +6671,26 @@ class RaftNode:
         Redis ZCARD — read off the applied state machine the same
         way, so it is exactly as linearizable as a ``get``; a
         plain string value is a client error, not a count.
+        ``zrevrange_key`` serves the members of a sorted set in a
+        reverse range instead — the members from
+        ``zrevrange_start`` to ``zrevrange_stop`` inclusive,
+        highest score first, ties broken by member name in
+        reverse lexicographic order — Redis ZREVRANGE — read off
+        the applied state machine the same way, so it is exactly
+        as linearizable as a ``get``; a plain string value is a
+        client error, not a list, and a bad bound is one too.
+        Negative bounds count back from the end of the reversed
+        order and out-of-range bounds are clamped, like a zrange.
+        The reply carries ``members`` — the member names, or the
+        [member, score] pairs when ``zrevrange_withscores`` is
+        set.
+        ``zrank_key`` serves one member's rank instead — the
+        0-based position of ``zrank_member`` in the sorted set at
+        that key, in score order, None for a missing key or a
+        missing member, Redis ZRANK — read off the applied state
+        machine the same way, so it is exactly as linearizable
+        as a ``get``; a plain string value is a client error,
+        not a rank.
         ``xlen_key`` serves the size of a stream instead — the
         number of entries at that key, 0 for a missing key,
         Redis XLEN — read off the applied state machine the same
@@ -6980,6 +7128,35 @@ class RaftNode:
                 # "ok" in the response literal.
                 try:
                     return {"zcard": self.sm.zcard(zcard_key)}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if zrevrange_key is not None:
+                # The members of a sorted set in a reverse range:
+                # the members from start to stop inclusive,
+                # highest score first, or the [member, score]
+                # pairs with withscores, Redis ZREVRANGE — with
+                # the same wrongtype rule as zrange: a plain
+                # string value is a client error, not a list,
+                # carried the same way, overriding the "ok" in
+                # the response literal. A bad bound is the same
+                # kind of error, from the store's own validation.
+                try:
+                    return {"members": self.sm.zrevrange(
+                        zrevrange_key, zrevrange_start,
+                        zrevrange_stop, zrevrange_withscores)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zrank_key is not None:
+                # One member's rank: the 0-based position of the
+                # member in the sorted set at this key, in score
+                # order — None for a missing key or a missing
+                # member, Redis ZRANK — with the same wrongtype
+                # rule as zscore: a plain string value is a
+                # client error, not a rank, carried the same way,
+                # overriding the "ok" in the response literal.
+                try:
+                    return {"rank": self.sm.zrank(
+                        zrank_key, zrank_member)}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if xlen_key is not None:
