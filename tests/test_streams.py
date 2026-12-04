@@ -25,7 +25,12 @@ pending entries it drops from every group. XREVRANGE (v0.81.0)
 reads a stream's entries back newest-first — the same range as
 XRANGE, in reverse ID order, with COUNT taken from the newest end.
 XADD NOMKSTREAM (v0.84.0) refuses to create a stream that does
-not exist yet — ok with no ID, and nothing created.
+not exist yet — ok with no ID, and nothing created. XADD with an
+inline MAXLEN / MINID trim (v0.85.0) caps the stream as entries
+are appended — the way Redis's ``XADD ... MAXLEN ~ n`` does — the
+new entry counts toward the length, and a trim that empties the
+stream deletes the key outright, like an XTRIM that took the last
+entry.
 There is no XREADGROUP yet, so the only way to read entries back
 is XRANGE / XLEN / XREAD. These spin up
 real nodes (real TCP, real threads, real disk) on localhost, like
@@ -55,11 +60,21 @@ ID_RE = re.compile(r"^\d+-\d+$")
 
 
 def xadd(addr, key="events", pairs=(("type", "login"),), id="*",
-         client_id=None, request_id=None, nomkstream=False):
+         client_id=None, request_id=None, nomkstream=False,
+         trim_strategy=None, trim_threshold=None,
+         trim_approximate=None, trim_mode=None):
     msg = {"type": "client", "op": "xadd", "key": key,
            "pairs": [[f, v] for f, v in pairs], "id": id}
     if nomkstream:
         msg["nomkstream"] = True
+    if trim_strategy is not None:
+        msg["trim_strategy"] = trim_strategy
+    if trim_threshold is not None:
+        msg["trim_threshold"] = trim_threshold
+    if trim_approximate is not None:
+        msg["trim_approximate"] = trim_approximate
+    if trim_mode is not None:
+        msg["trim_mode"] = trim_mode
     if client_id is not None:
         msg["client_id"] = client_id
     if request_id is not None:
@@ -312,6 +327,142 @@ class TestStreamsStore(unittest.TestCase):
                          "pairs": [["a", "1"]], "id": "*",
                          "auto_ms": 1700000000000,
                          "nomkstream": "yes"})
+
+    def test_xadd_inline_trim_maxlen_and_minid(self):
+        """An inline MAXLEN / MINID trim caps the stream as the
+        entry is appended — Redis's XADD ... MAXLEN / MINID: the
+        new entry counts toward the length, the reply carries the
+        new ID and ``trimmed``, how many entries went, and the
+        top ID never moves, so an xadd after the trim still
+        refuses an ID at or below the old top. A trim that
+        empties the stream deletes the key outright, like an
+        xtrim that took the last entry, and the reply says so
+        with ``deleted`` — while the ID of the entry trimmed
+        straight back out is still answered."""
+        store = KVStore()
+        for entry_id in ("100-0", "101-0", "102-0"):
+            result = store.apply({"op": "xadd", "key": "events",
+                                  "pairs": [["a", entry_id]],
+                                  "id": entry_id})
+            self.assertEqual(result["xadd"], entry_id)
+        # MAXLEN 2 keeps the two newest, trims the oldest.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "103-0"]], "id": "103-0",
+                              "trim_strategy": "MAXLEN",
+                              "trim_threshold": 2})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["xadd"], "103-0")
+        self.assertEqual(result["trimmed"], 2)
+        self.assertNotIn("deleted", result)
+        self.assertEqual(entries_of(store.get("events")),
+                         [("102-0", {"a": "102-0"}),
+                          ("103-0", {"a": "103-0"})])
+        # The top ID never moves: an ID at or below it still
+        # fails, even though the entry it named is gone.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "100-0"]],
+                              "id": "100-0"})
+        self.assertEqual(result["status"], "xadd_failed")
+        self.assertEqual(result["reason"], "id_not_greater")
+        # MINID drops every entry below the bound.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "104-0"]], "id": "104-0",
+                              "trim_strategy": "MINID",
+                              "trim_threshold": "103-0"})
+        self.assertEqual(result["trimmed"], 1)
+        self.assertEqual(entries_of(store.get("events")),
+                         [("103-0", {"a": "103-0"}),
+                          ("104-0", {"a": "104-0"})])
+        # MAXLEN 0 trims the new entry straight back out and
+        # deletes the key — but the ID is still answered.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "105-0"]], "id": "105-0",
+                              "trim_strategy": "MAXLEN",
+                              "trim_threshold": 0})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["xadd"], "105-0")
+        self.assertEqual(result["trimmed"], 3)
+        self.assertTrue(result["deleted"])
+        self.assertIsNone(store.get("events"))
+        self.assertEqual(store.keys(), ([], False))
+        # A later xadd starts a fresh stream: the old top went
+        # with the key, so the old IDs are usable again.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "100-0"]],
+                              "id": "100-0"})
+        self.assertEqual(result["xadd"], "100-0")
+        # An inline trim keeps the key's deadline when entries
+        # remain, like an xtrim — it is an update, not a fresh
+        # set.
+        store.apply({"op": "expire", "key": "events",
+                     "ttl_entries": 10}, index=20)
+        self.assertEqual(store.expiries(), {"events": 30})
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "101-0"]], "id": "101-0",
+                              "trim_strategy": "MAXLEN",
+                              "trim_threshold": 5}, index=21)
+        self.assertEqual(result["trimmed"], 0)
+        self.assertEqual(store.expiries(), {"events": 30})
+        # A trim with no strategy, a bad strategy, a bad
+        # threshold, or a bad mode is a hand-built entry, not a
+        # real one: it raises too.
+        for bad in ({"trim_threshold": 2},
+                    {"trim_strategy": "MAX",
+                     "trim_threshold": 2},
+                    {"trim_strategy": "MAXLEN",
+                     "trim_threshold": -1},
+                    {"trim_strategy": "MAXLEN",
+                     "trim_threshold": "2"},
+                    {"trim_strategy": "MINID",
+                     "trim_threshold": "nope"},
+                    {"trim_strategy": "MAXLEN",
+                     "trim_threshold": 2,
+                     "trim_approximate": "yes"},
+                    {"trim_strategy": "MAXLEN",
+                     "trim_threshold": 2,
+                     "trim_mode": "KEEP"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                store.apply({"op": "xadd", "key": "events",
+                             "pairs": [["a", "1"]], "id": "*",
+                             "auto_ms": 1700000000000, **bad})
+
+    def test_xadd_inline_trim_pending_mode(self):
+        """An inline trim drops pending references like an xtrim
+        — DELREF, and no mode at all, drops them, KEEPREF keeps
+        them, so XPENDING agrees with the stream only under
+        DELREF."""
+        store = KVStore()
+        for entry_id in ("100-1", "100-2", "100-3"):
+            store.apply({"op": "xadd", "key": "events",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        store.apply({"op": "xgroup_create", "key": "events",
+                     "group": "g", "start_id": "0"})
+        result = store.apply({"op": "xreadgroup", "key": "events",
+                              "group": "g", "consumer": "c1",
+                              "id": ">"})
+        self.assertEqual([e[0] for e in result["entries"]],
+                         ["100-1", "100-2", "100-3"])
+        self.assertEqual(store.xpending("events", "g")["pending"], 3)
+        # No mode: DELREF — the trimmed entry stops pending.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "100-4"]], "id": "100-4",
+                              "trim_strategy": "MAXLEN",
+                              "trim_threshold": 3})
+        self.assertEqual(result["trimmed"], 1)
+        pending = store.xpending("events", "g")
+        self.assertEqual(pending["pending"], 2, pending)
+        self.assertEqual(pending["min_id"], "100-2", pending)
+        # KEEPREF: the trimmed entry stays pending even though
+        # its data is gone.
+        result = store.apply({"op": "xadd", "key": "events",
+                              "pairs": [["a", "100-5"]], "id": "100-5",
+                              "trim_strategy": "MAXLEN",
+                              "trim_threshold": 3,
+                              "trim_mode": "KEEPREF"})
+        self.assertEqual(result["trimmed"], 1)
+        pending = store.xpending("events", "g")
+        self.assertEqual(pending["pending"], 2, pending)
+        self.assertEqual(pending["min_id"], "100-2", pending)
 
     def test_xadd_wrongtype_leaves_value_untouched(self):
         """A plain string value fails an xadd with xadd_failed /
@@ -986,6 +1137,9 @@ class TestStreamsCluster(unittest.TestCase):
             self.assertEqual(resp.get("status"), "ok", resp)
             self.assertIsNone(resp.get("xadd"), resp)
             for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 None))
                 self.assertIsNone(
                     cluster.nodes[node_id].sm.get("events"))
             resp = xadd(addr, nomkstream=True, client_id="c1",
@@ -1066,6 +1220,180 @@ class TestStreamsCluster(unittest.TestCase):
                                   "*", "a", "b", "--nomkstream"])
             self.assertEqual(rc, 0)
             self.assertRegex(out.getvalue().strip(), ID_RE)
+        finally:
+            cluster.stop_all()
+
+    def test_xadd_inline_trim(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            follower = next(n for n in cluster.live
+                            if n != leader.id)
+            for entry_id in ("100-0", "101-0", "102-0"):
+                resp = xadd(addr, pairs=(("a", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            # An inline MAXLEN trim: the new entry counts toward
+            # the length, the reply carries its ID and the trimmed
+            # count, and the trim replicates to every node — and a
+            # retry with the same session id returns the first
+            # attempt's result instead of trimming twice.
+            resp = xadd(addr, pairs=(("a", "103-0"),), id="103-0",
+                        client_id="c1", request_id="r1",
+                        trim_strategy="MAXLEN", trim_threshold=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("xadd"), "103-0", resp)
+            self.assertEqual(resp.get("trimmed"), 2, resp)
+            resp = xadd(addr, pairs=(("a", "103-0"),), id="103-0",
+                        client_id="c1", request_id="r1",
+                        trim_strategy="MAXLEN", trim_threshold=2)
+            self.assertEqual(resp.get("xadd"), "103-0", resp)
+            self.assertEqual(resp.get("trimmed"), 2, resp)
+            self.assertEqual(count_entries(leader, "r1"), 1)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                self.assertEqual(
+                    entries_of(
+                        cluster.nodes[node_id].sm.get("events")),
+                    [("102-0", {"a": "102-0"}),
+                     ("103-0", {"a": "103-0"})])
+            # The Session method with a MINID trim, and the module
+            # function from a follower with an approximate MAXLEN
+            # trim.
+            with Session(addr) as session:
+                resp = session.xadd("events", {"a": "104-0"},
+                                    id="104-0",
+                                    trim_strategy="MINID",
+                                    trim_threshold="103-0")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("trimmed"), 1, resp)
+            resp = client_xadd(cluster.addrs[follower], "events",
+                               {"a": "105-0"}, id="105-0",
+                               trim_strategy="MAXLEN",
+                               trim_threshold=2,
+                               trim_approximate=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("trimmed"), 1, resp)
+            self.assertEqual(
+                entries_of(leader.sm.get("events")),
+                [("104-0", {"a": "104-0"}),
+                 ("105-0", {"a": "105-0"})])
+            # A bad trim is a client error, not a log entry — a
+            # bad strategy, a threshold without a strategy, and a
+            # bad mode through the Session method.
+            before = len(leader.log)
+            resp = client_request(
+                addr, {"type": "client", "op": "xadd", "key": "events",
+                       "pairs": [["a", "1"]], "id": "*",
+                       "trim_strategy": "MAX",
+                       "trim_threshold": 2})
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertIn("trim_strategy", resp.get("error", ""), resp)
+            resp = client_request(
+                addr, {"type": "client", "op": "xadd", "key": "events",
+                       "pairs": [["a", "1"]], "id": "*",
+                       "trim_threshold": 2})
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertIn("trim", resp.get("error", ""), resp)
+            with Session(addr) as session:
+                resp = session.xadd("events", {"a": "1"},
+                                    trim_strategy="MAXLEN",
+                                    trim_threshold=-1)
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertEqual(len(leader.log), before)
+            # Pipelined: a trim answers its count in position, a
+            # bad trim is an error in position.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "xadd", "key": "events",
+                     "pairs": [["a", "106-0"]], "id": "106-0",
+                     "trim_strategy": "MAXLEN",
+                     "trim_threshold": 2},
+                    {"op": "xadd", "key": "events",
+                     "pairs": [["a", "1"]],
+                     "trim_mode": "KEEPREF"},
+                ])
+            self.assertEqual(len(replies), 2, replies)
+            self.assertEqual(replies[0].get("status"), "ok", replies)
+            self.assertEqual(replies[0].get("xadd"), "106-0", replies)
+            self.assertEqual(replies[0].get("trimmed"), 1, replies)
+            self.assertEqual(replies[1].get("status"), "error",
+                             replies)
+            # CLI: --maxlen and --minid (with a "~" prefix) end
+            # to end.
+            host, port = cluster.addrs[leader.id]
+            node = f"{host}:{port}"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xadd", "events",
+                                  "107-0", "a", "107-0",
+                                  "--maxlen", "2"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "107-0")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xadd", "events",
+                                  "108-0", "a", "108-0",
+                                  "--minid", "~107-0"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "108-0")
+            self.assertEqual(
+                entries_of(leader.sm.get("events")),
+                [("107-0", {"a": "107-0"}),
+                 ("108-0", {"a": "108-0"})])
+            # Watch events: a trim that leaves entries fires a
+            # ``set`` with the new value on every node, and a
+            # MAXLEN 0 trim that empties the stream fires a
+            # ``del`` — and the key is gone on every node.
+            events = []
+            leader.watch.watch("events", events.append)
+            follower_node = cluster.nodes[follower]
+            follower_node.watch.watch("events", events.append)
+            # Let the follower catch up on the entries above
+            # before the trim: its apply of them fires into this
+            # list too, and those events are not the trim's.
+            time.sleep(0.5)
+            del events[:]
+            resp = xadd(addr, pairs=(("a", "300-0"),), id="300-0",
+                        trim_strategy="MAXLEN", trim_threshold=2)
+            self.assertEqual(resp.get("trimmed"), 1, resp)
+            deadline = time.monotonic() + 5.0
+            while len(events) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(events), 2, events)
+            for event in events:
+                self.assertEqual(event["key"], "events", event)
+                self.assertEqual(event["op"], "set", event)
+                self.assertEqual(event["value"],
+                                 leader.sm.get("events"), event)
+            resp = xadd(addr, pairs=(("a", "301-0"),), id="301-0",
+                        trim_strategy="MAXLEN", trim_threshold=0)
+            self.assertEqual(resp.get("xadd"), "301-0", resp)
+            self.assertEqual(resp.get("trimmed"), 3, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            deadline = time.monotonic() + 5.0
+            while len(events) < 4 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(events), 4, events)
+            for event in events[2:]:
+                self.assertEqual(event["key"], "events", event)
+                self.assertEqual(event["op"], "del", event)
+                self.assertIsNone(event["value"], event)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 None))
+                self.assertIsNone(
+                    cluster.nodes[node_id].sm.get("events"))
+            # The old top went with the key: a fresh stream
+            # accepts the old IDs again.
+            resp = xadd(addr, pairs=(("a", "100-0"),), id="100-0")
+            self.assertEqual(resp.get("xadd"), "100-0", resp)
         finally:
             cluster.stop_all()
 

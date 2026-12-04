@@ -678,6 +678,43 @@ def _stream_value(stream: dict) -> str:
                                       separators=(",", ":"))
 
 
+def _trim_stream(stream: dict, strategy: str, threshold,
+                 mode: str | None) -> int:
+    """Trim ``stream``'s entries from the front, in place, the
+    way XTRIM does — MAXLEN keeps at most ``threshold`` entries
+    (the newest ones), MINID drops every entry with an ID below
+    ``threshold`` — and answer how many entries went. The top ID
+    ("last") never moves: trimming removes entries, it does not
+    rewind the stream. A trimmed entry stops being pending in
+    every group under DELREF, and no mode at all — the default —
+    while KEEPREF (and ACKED, which behaves like it here) keeps
+    the pending reference even though the entry's data is gone.
+    The caller decides what an empty stream means — XTRIM deletes
+    the key, and an inline XADD trim deletes it too, since the
+    stream is gone either way."""
+    entries = stream["entries"]
+    if strategy == "MAXLEN":
+        removed = max(0, len(entries) - threshold)
+    else:
+        min_id = parse_stream_range_bound(threshold)
+        removed = 0
+        for entry_id, _fields in entries:
+            if parse_stream_id(entry_id) < min_id:
+                removed += 1
+            else:
+                break
+    if removed:
+        if mode not in ("KEEPREF", "ACKED"):
+            gone = {entry_id for entry_id, _f in entries[:removed]}
+            for group in stream.get("groups", {}).values():
+                pending = group["pending"]
+                for entry_id in list(pending):
+                    if entry_id in gone:
+                        del pending[entry_id]
+        stream["entries"] = entries[removed:]
+    return removed
+
+
 def _next_seq_at(ms: int, seq: int) -> tuple[int, int]:
     """(ms, seq + 1), rolling into the next millisecond when the
     sequence would pass 2**64 - 1 — like Redis, which never lets
@@ -2016,7 +2053,15 @@ class KVStore:
             # and creates nothing at all, so a producer that must
             # never create a stream on its own can append only to
             # one that already exists; on an existing stream
-            # NOMKSTREAM appends exactly like a plain xadd. A
+            # NOMKSTREAM appends exactly like a plain xadd. With
+            # an inline trim (since v0.85.0) — MAXLEN or MINID,
+            # the same trim XTRIM does — the entry is appended
+            # first and the stream is trimmed with it in place, so
+            # the reply carries the new ID and ``trimmed``, how
+            # many entries went; a trim that empties the stream
+            # deletes the key outright, like an xtrim that took
+            # the last entry, and the reply says so with
+            # ``deleted``. A
             # field repeated in one call counts once, at its
             # last value, like an hset. A successful xadd keeps
             # the key's deadline, like an hset: it is an append
@@ -2031,11 +2076,16 @@ class KVStore:
             # were validated on the leader before the entry was
             # logged (a non-empty list of at most XADD_MAX_FIELDS
             # [field, value] string pairs, an ID of "*", "ms-seq",
-            # or "ms-*" with 64-bit halves and never 0-0, and
-            # NOMKSTREAM a bool when present), so by apply time
+            # or "ms-*" with 64-bit halves and never 0-0,
+            # NOMKSTREAM a bool when present, and a trim — when
+            # one rides along — a MAXLEN or MINID strategy with a
+            # threshold of the matching shape, an approximate flag
+            # that is True or absent, and a KEEPREF / DELREF /
+            # ACKED mode when one is given), so by apply time
             # they are well-formed — a hand-built log entry with
-            # bad pairs, a bad ID, or a non-bool NOMKSTREAM
-            # still raises rather than silently writing nonsense.
+            # bad pairs, a bad ID, a non-bool NOMKSTREAM, or a
+            # malformed trim still raises rather than silently
+            # writing nonsense.
             key = command["key"]
             pairs = command.get("pairs")
             if (not isinstance(pairs, list) or not pairs
@@ -2054,6 +2104,45 @@ class KVStore:
             if not isinstance(nomkstream, bool):
                 raise ValueError(
                     "xadd nomkstream must be a bool when present")
+            trim_strategy = command.get("trim_strategy")
+            trim_threshold = command.get("trim_threshold")
+            trim_approximate = command.get("trim_approximate",
+                                           False)
+            trim_mode = command.get("trim_mode")
+            if not isinstance(trim_approximate, bool):
+                raise ValueError(
+                    "xadd trim_approximate must be a bool when "
+                    "present")
+            if trim_strategy is not None:
+                if trim_strategy not in ("MAXLEN", "MINID"):
+                    raise ValueError(
+                        "xadd trim_strategy must be \"MAXLEN\" or "
+                        "\"MINID\"")
+                if trim_strategy == "MAXLEN":
+                    if (not isinstance(trim_threshold, int)
+                            or isinstance(trim_threshold, bool)
+                            or trim_threshold < 0):
+                        raise ValueError(
+                            "xadd MAXLEN trim threshold must be a "
+                            "non-negative integer")
+                else:
+                    if not isinstance(trim_threshold, str):
+                        raise ValueError(
+                            "xadd MINID trim threshold must be a "
+                            "string")
+                    parse_stream_range_bound(trim_threshold)
+            elif (trim_threshold is not None
+                    or trim_approximate is not False
+                    or trim_mode is not None):
+                raise ValueError(
+                    "xadd trim threshold, approximate, or mode "
+                    "needs a trim strategy")
+            if (trim_mode is not None
+                    and trim_mode not in ("KEEPREF", "DELREF",
+                                          "ACKED")):
+                raise ValueError(
+                    "xadd trim_mode must be \"KEEPREF\", \"DELREF\", "
+                    "or \"ACKED\"")
             current = self._data.get(key)
             if current is not None and not is_stream(current):
                 return {"type": "client_response",
@@ -2127,11 +2216,47 @@ class KVStore:
             new_id = f"{new_ms}-{new_seq}"
             stream["entries"].append([new_id, fields])
             stream["last"] = new_id
+            trimmed = 0
+            if trim_strategy is not None:
+                # Inline trim (since v0.85.0), Redis's XADD ...
+                # MAXLEN / MINID: the entry is appended first and
+                # the trim runs on the stream with it in place, so
+                # the new entry counts toward the length and can
+                # itself be trimmed — MAXLEN 0 trims it straight
+                # back out — and the reply still carries its ID.
+                # The trim is the same one XTRIM does, so the top
+                # ID never moves and the pending references go by
+                # the same mode rules.
+                trimmed = _trim_stream(stream, trim_strategy,
+                                       trim_threshold, trim_mode)
+            if not stream["entries"]:
+                # The trim emptied the stream: the key goes, like
+                # an xtrim that took the last entry — deadline and
+                # all — so a later xadd starts a fresh stream and
+                # the old top is forgotten with the key. A trim
+                # can only empty the stream when one was asked
+                # for, since a plain xadd always appends an entry
+                # first; a new key was never stored yet, so there
+                # is nothing to delete from _data for it.
+                if key in self._data:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if (idx < len(self._keys)
+                            and self._keys[idx] == key):
+                        del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "xadd": new_id, "trimmed": trimmed,
+                        "deleted": True}
             if key not in self._data:
                 bisect.insort(self._keys, key)
             self._data[key] = _stream_value(stream)
-            return {"type": "client_response", "status": "ok",
-                    "xadd": new_id}
+            result: dict = {"type": "client_response",
+                            "status": "ok", "xadd": new_id}
+            if trim_strategy is not None:
+                result["trimmed"] = trimmed
+            return result
         elif op == "xtrim":
             # Trim a stream from the front, Redis XTRIM: MAXLEN
             # keeps at most ``threshold`` entries (the newest

@@ -34,6 +34,52 @@ MAX_REDIRECTS = 10
 DEFAULT_POOL_SIZE = 8
 
 
+def _validate_trim_args(strategy, threshold, approximate, mode):
+    """Validate an inline XADD trim — the MAXLEN / MINID strategy,
+    threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
+    — the way the leader does: return (error, strategy, mode),
+    where error is a message when the trim is malformed and None
+    when it is fine, and strategy / mode are the normalized upper
+    case spellings. A threshold, approximate flag, or mode without
+    a strategy is malformed too, since there is nothing for it to
+    trim. The MINID bound itself is not parsed here — the leader
+    parses it, like it does for an xtrim bound — so a nonsense
+    bound is still a client error there, not a log entry."""
+    if strategy is None:
+        if (threshold is not None
+                or approximate not in (None, False)
+                or mode is not None):
+            return ("xadd trim threshold, approximate, or mode "
+                    "needs a trim strategy", None, None)
+        return None, None, None
+    if (not isinstance(strategy, str)
+            or strategy.upper() not in ("MAXLEN", "MINID")):
+        return ("xadd trim_strategy must be \"MAXLEN\" or "
+                "\"MINID\"", None, None)
+    strategy = strategy.upper()
+    if threshold is None:
+        return "xadd trim needs a threshold", None, None
+    if strategy == "MAXLEN":
+        if (not isinstance(threshold, int)
+                or isinstance(threshold, bool) or threshold < 0):
+            return ("xadd MAXLEN trim threshold must be a "
+                    "non-negative integer", None, None)
+    else:
+        if not isinstance(threshold, str):
+            return ("xadd MINID trim threshold must be a string",
+                    None, None)
+    if approximate not in (None, False, True):
+        return "xadd trim_approximate takes no argument", None, None
+    if mode is not None:
+        if (not isinstance(mode, str)
+                or mode.upper() not in ("KEEPREF", "DELREF",
+                                        "ACKED")):
+            return ("xadd trim_mode must be \"KEEPREF\", \"DELREF\", "
+                    "or \"ACKED\"", None, None)
+        mode = mode.upper()
+    return None, strategy, mode
+
+
 class Session:
     """A read-your-writes, monotonic-reads client session.
 
@@ -838,7 +884,11 @@ class Session:
                                         in members]})
 
     def xadd(self, key: str, fields: dict[str, str],
-             id: str = "*", nomkstream: bool = False) -> dict:
+             id: str = "*", nomkstream: bool = False,
+             trim_strategy: str | None = None,
+             trim_threshold=None,
+             trim_approximate: bool = False,
+             trim_mode: str | None = None) -> dict:
         """Append one entry to the stream at ``key``, Redis XADD:
         ``fields`` is a dict of field to value, and ``id`` is "*"
         (auto-generate, the default), an explicit "ms-seq", or
@@ -848,19 +898,37 @@ class Session:
         With ``nomkstream`` True (since v0.84.0) a missing key is
         not created: the reply is ok with ``xadd`` None, Redis's
         nil reply, and nothing is written — on an existing stream
-        it appends exactly like a plain xadd. The outcome is
-        decided at apply time, at the entry's position in the log,
-        so a retry with the same session id returns the first
-        attempt's result instead of appending twice — including a
-        NOMKSTREAM no-op returning None again — and a successful
-        xadd keeps the key's TTL deadline, like an hset. A plain
-        string value fails with ``xadd_failed`` and reason
-        ``wrongtype`` instead of writing, and an explicit ID equal
-        to or smaller than the stream's top fails with reason
-        ``id_not_greater``. A successful xadd advances the write
-        watermark from the reply's index, like any other write —
-        and so does a failed one, since it still committed its
-        entry."""
+        it appends exactly like a plain xadd. With an inline trim
+        (since v0.85.0) — ``trim_strategy`` "MAXLEN" (keep at most
+        ``trim_threshold`` entries, the newest ones) or "MINID"
+        (drop every entry with an ID below ``trim_threshold``),
+        the same trim XTRIM does, applied after the entry is
+        appended — the reply also carries ``trimmed``, how many
+        entries went, and a trim that empties the stream deletes
+        the key outright, like an xtrim that took the last entry,
+        with ``deleted`` set; ``trim_approximate`` ("~" in Redis)
+        is accepted and ignored, and ``trim_mode`` is KEEPREF,
+        DELREF, or ACKED when one is given, governing
+        consumer-group references like xtrim's mode. A bad trim
+        never goes on the wire and returns the server's error
+        shape instead. The outcome is decided at apply time, at
+        the entry's position in the log, so a retry with the same
+        session id returns the first attempt's result instead of
+        appending twice — including a NOMKSTREAM no-op returning
+        None again — and a successful xadd keeps the key's TTL
+        deadline, like an hset. A plain string value fails with
+        ``xadd_failed`` and reason ``wrongtype`` instead of
+        writing, and an explicit ID equal to or smaller than the
+        stream's top fails with reason ``id_not_greater``. A
+        successful xadd advances the write watermark from the
+        reply's index, like any other write — and so does a
+        failed one, since it still committed its entry."""
+        trim_err, trim_strategy, trim_mode = _validate_trim_args(
+            trim_strategy, trim_threshold, trim_approximate,
+            trim_mode)
+        if trim_err is not None:
+            return {"type": "client_response", "status": "error",
+                    "error": trim_err}
         msg: dict = {"type": "client", "op": "xadd",
                      "key": key,
                      "pairs": [[f, v]
@@ -868,6 +936,13 @@ class Session:
                      "id": id}
         if nomkstream:
             msg["nomkstream"] = True
+        if trim_strategy is not None:
+            msg["trim_strategy"] = trim_strategy
+            msg["trim_threshold"] = trim_threshold
+            if trim_approximate:
+                msg["trim_approximate"] = True
+            if trim_mode is not None:
+                msg["trim_mode"] = trim_mode
         return self._write(msg)
 
     def xlen(self, key: str) -> dict:
@@ -3078,12 +3153,16 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
         msg["members"] = [[float(m[0]), float(m[1]), m[2]]
                           for m in members]
     if name == "xadd":
-        # ``pairs``, ``id``, and ``nomkstream`` ride along with a
-        # pipelined xadd, validated here so a malformed one never
-        # goes on the wire: a non-empty list of at most 1000
-        # [field, value] string pairs, and an ID of "*", "ms-seq",
-        # or "ms-*" with 64-bit halves and never 0-0, and
-        # NOMKSTREAM True or absent — the same shapes the server
+        # ``pairs``, ``id``, ``nomkstream``, and the inline trim
+        # ride along with a pipelined xadd, validated here so a
+        # malformed one never goes on the wire: a non-empty list
+        # of at most 1000 [field, value] string pairs, and an ID
+        # of "*", "ms-seq", or "ms-*" with 64-bit halves and never
+        # 0-0, and NOMKSTREAM True or absent, and a trim — when
+        # one rides along — a MAXLEN or MINID strategy with a
+        # threshold of the matching shape, an approximate flag
+        # that is True or absent, and a KEEPREF / DELREF / ACKED
+        # mode when one is given — the same shapes the server
         # enforces (the server also caps it, so a huge list is
         # still a client error there, not a log entry).
         pairs = op.get("pairs")
@@ -3133,6 +3212,20 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                               "error": "pipeline xadd nomkstream "
                                        "takes True or nothing"}
             msg["nomkstream"] = True
+        trim_err, trim_strategy, trim_mode = _validate_trim_args(
+            op.get("trim_strategy"), op.get("trim_threshold"),
+            op.get("trim_approximate"), op.get("trim_mode"))
+        if trim_err is not None:
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline " + trim_err}
+        if trim_strategy is not None:
+            msg["trim_strategy"] = trim_strategy
+            msg["trim_threshold"] = op.get("trim_threshold")
+            if op.get("trim_approximate"):
+                msg["trim_approximate"] = True
+            if trim_mode is not None:
+                msg["trim_mode"] = trim_mode
     if name == "xtrim":
         # ``strategy``, ``threshold``, ``approximate``, and ``mode``
         # ride along with a pipelined xtrim, validated here so a
@@ -4244,6 +4337,10 @@ def geoadd(node_addr: tuple[str, int], key: str,
 def xadd(node_addr: tuple[str, int], key: str,
          fields: dict[str, str], id: str = "*",
          nomkstream: bool = False,
+         trim_strategy: str | None = None,
+         trim_threshold=None,
+         trim_approximate: bool = False,
+         trim_mode: str | None = None,
          timeout: float = 12.0) -> dict:
     """Append one entry to the stream at ``key``, following leader
     redirects like ``request`` — Redis XADD.
@@ -4258,7 +4355,19 @@ def xadd(node_addr: tuple[str, int], key: str,
     most 1000 fields per call. A successful xadd keeps the key's
     TTL deadline, like an hset. With ``nomkstream`` True (since
     v0.84.0) a missing key is not created: the reply is ok with
-    ``xadd`` None, Redis's nil reply, and nothing is written."""
+    ``xadd`` None, Redis's nil reply, and nothing is written.
+    With an inline trim (since v0.85.0) — ``trim_strategy``
+    "MAXLEN" or "MINID", the same trim XTRIM does, applied after
+    the entry is appended — the reply also carries ``trimmed``,
+    how many entries went, and a trim that empties the stream
+    deletes the key outright, with ``deleted`` set; a bad trim
+    never goes on the wire and returns the server's error shape
+    instead."""
+    trim_err, trim_strategy, trim_mode = _validate_trim_args(
+        trim_strategy, trim_threshold, trim_approximate, trim_mode)
+    if trim_err is not None:
+        return {"type": "client_response", "status": "error",
+                "error": trim_err}
     msg: dict = {"type": "client", "op": "xadd",
                  "key": key,
                  "pairs": [[f, v]
@@ -4266,6 +4375,13 @@ def xadd(node_addr: tuple[str, int], key: str,
                  "id": id}
     if nomkstream:
         msg["nomkstream"] = True
+    if trim_strategy is not None:
+        msg["trim_strategy"] = trim_strategy
+        msg["trim_threshold"] = trim_threshold
+        if trim_approximate:
+            msg["trim_approximate"] = True
+        if trim_mode is not None:
+            msg["trim_mode"] = trim_mode
     return request(node_addr, msg, timeout=timeout)
 
 
@@ -6178,6 +6294,26 @@ def main(argv: list[str] | None = None) -> int:
                         help="refuse to create the stream: a "
                              "missing key answers (nil) and writes "
                              "nothing")
+    p_xadd.add_argument("--maxlen", default=None,
+                        help="inline MAXLEN trim: keep at most this "
+                             "many entries, the newest ones (a "
+                             "leading \"~\" or \"=\" asks for "
+                             "approximate or exact trimming, like "
+                             "xtrim)")
+    p_xadd.add_argument("--minid", default=None,
+                        help="inline MINID trim: drop every entry "
+                             "with an ID below this bound (\"-\", "
+                             "\"+\", a bare millisecond, or "
+                             "\"ms-seq\"; a leading \"~\" or \"=\" "
+                             "asks for approximate or exact "
+                             "trimming, like xtrim)")
+    p_xadd.add_argument("--trim-mode", default=None,
+                        choices=("KEEPREF", "DELREF", "ACKED"),
+                        help="consumer-group reference mode for the "
+                             "inline trim: DELREF (the default) "
+                             "drops the pending reference of a "
+                             "trimmed entry, KEEPREF keeps it, "
+                             "ACKED behaves like KEEPREF")
     p_xadd.add_argument("--client-id", default=None,
                         help="session id for at-most-once writes: a retry "
                              "with the same client id + request id returns "
@@ -6951,6 +7087,34 @@ def main(argv: list[str] | None = None) -> int:
                         for i in range(0, len(args.pairs), 2)]
         if args.nomkstream:
             msg["nomkstream"] = True
+        if args.maxlen is not None and args.minid is not None:
+            parser.error("xadd takes at most one inline trim: "
+                         "--maxlen or --minid")
+        if args.maxlen is not None:
+            threshold = args.maxlen
+            if threshold.startswith(("~", "=")):
+                if threshold.startswith("~"):
+                    msg["trim_approximate"] = True
+                threshold = threshold[1:]
+            try:
+                msg["trim_threshold"] = int(threshold)
+            except ValueError:
+                parser.error("xadd --maxlen threshold must be a "
+                             "non-negative integer")
+            msg["trim_strategy"] = "MAXLEN"
+        if args.minid is not None:
+            threshold = args.minid
+            if threshold.startswith(("~", "=")):
+                if threshold.startswith("~"):
+                    msg["trim_approximate"] = True
+                threshold = threshold[1:]
+            msg["trim_threshold"] = threshold
+            msg["trim_strategy"] = "MINID"
+        if args.trim_mode is not None:
+            if (args.maxlen is None and args.minid is None):
+                parser.error("xadd --trim-mode needs an inline "
+                             "trim: --maxlen or --minid")
+            msg["trim_mode"] = args.trim_mode
     if op == "xrange":
         msg["start"] = args.start
         msg["end"] = args.end

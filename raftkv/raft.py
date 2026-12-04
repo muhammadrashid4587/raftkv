@@ -1735,11 +1735,19 @@ class RaftNode:
                     # nothing, so it fires nothing, like a failed
                     # geoadd — and a NOMKSTREAM xadd on a missing
                     # key wrote nothing either, answering ok with
-                    # no ID, so it fires nothing too.
-                    self.watch.notify(entry["command"]["key"],
-                                      self.sm.get(entry["command"]["key"]),
-                                      "set",
-                                      index=self.last_applied)
+                    # no ID, so it fires nothing too — while an
+                    # inline trim that emptied the stream fires a
+                    # ``del``, like an xtrim that took the key.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op == "xtrim" and result is not None
                         and result.get("status") == "ok"
                         and result.get("xtrim", 0) > 0):
@@ -3793,6 +3801,90 @@ class RaftNode:
                         "error": "xadd nomkstream must be a bool"}
             if nomkstream:
                 command["nomkstream"] = True
+            # An inline trim rides along when present — MAXLEN or
+            # MINID, the same trim XTRIM does, applied after the
+            # entry is appended: the strategy is normalized to
+            # upper case, the threshold is a non-negative integer
+            # for MAXLEN and a bound a range bound can parse for
+            # MINID, "approximate" ("~") is recorded and ignored
+            # like xtrim's, and the mode is KEEPREF, DELREF, or
+            # ACKED when one is given — a malformed trim is a
+            # client error, not a log entry, and a threshold,
+            # approximate flag, or mode without a strategy is one
+            # too, since there is nothing for it to trim.
+            trim_strategy = msg.get("trim_strategy")
+            trim_threshold = msg.get("trim_threshold")
+            trim_approximate = msg.get("trim_approximate")
+            trim_mode = msg.get("trim_mode")
+            if trim_strategy is not None:
+                if (not isinstance(trim_strategy, str)
+                        or trim_strategy.upper()
+                        not in ("MAXLEN", "MINID")):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "xadd trim_strategy must be "
+                                     "\"MAXLEN\" or \"MINID\""}
+                trim_strategy = trim_strategy.upper()
+                command["trim_strategy"] = trim_strategy
+                if trim_threshold is None:
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "xadd trim needs a threshold"}
+                if trim_strategy == "MAXLEN":
+                    if (not isinstance(trim_threshold, int)
+                            or isinstance(trim_threshold, bool)
+                            or trim_threshold < 0):
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": "xadd MAXLEN trim threshold "
+                                         "must be a non-negative "
+                                         "integer"}
+                else:
+                    if not isinstance(trim_threshold, str):
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": "xadd MINID trim threshold "
+                                         "must be a string"}
+                    parts = trim_threshold.split("-")
+                    if (trim_threshold in ("-", "+")
+                            or (len(parts) in (1, 2)
+                                and parts[0].isdigit()
+                                and int(parts[0]) <= STREAM_ID_MAX
+                                and (len(parts) == 1
+                                     or parts[1].isdigit()
+                                     and int(parts[1])
+                                     <= STREAM_ID_MAX))):
+                        pass
+                    else:
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": "xadd MINID trim threshold "
+                                         "must be \"-\", \"+\", "
+                                         "\"ms\", or \"ms-seq\""}
+                command["trim_threshold"] = trim_threshold
+            elif (trim_threshold is not None
+                    or trim_approximate is not None
+                    or trim_mode is not None):
+                return {"type": "client_response", "status": "error",
+                        "error": "xadd trim threshold, approximate, "
+                                 "or mode needs a trim strategy"}
+            if trim_approximate is not None:
+                if trim_approximate is not True:
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "xadd trim_approximate takes no "
+                                     "argument"}
+                command["trim_approximate"] = True
+            if trim_mode is not None:
+                if (not isinstance(trim_mode, str)
+                        or trim_mode.upper()
+                        not in ("KEEPREF", "DELREF", "ACKED")):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "xadd trim_mode must be "
+                                     "\"KEEPREF\", \"DELREF\", or "
+                                     "\"ACKED\""}
+                command["trim_mode"] = trim_mode.upper()
             pairs = msg.get("pairs")
             if (not isinstance(pairs, list) or not pairs
                     or len(pairs) > XADD_MAX_FIELDS

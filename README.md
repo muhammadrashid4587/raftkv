@@ -775,6 +775,44 @@ logic and the failure handling, not the key-value API on top.
   every entry stays in the one blob, and the blob rides every
   snapshot and replay whole — XTRIM (v0.66.0) is the way to keep
   it bounded.
+- **Streams (XADD with inline MAXLEN / MINID trim)** — since
+  v0.85.0 `xadd key [id] field value ... [MAXLEN [~|=] n |
+  MINID [~|=] id] [KEEPREF|DELREF|ACKED]`
+  (`Session.xadd(k, fields, id, nomkstream, trim_strategy,
+  trim_threshold, trim_approximate, trim_mode)`,
+  `client.xadd(addr, k, fields, id, nomkstream, trim_strategy,
+  trim_threshold, trim_approximate, trim_mode)`, `xadd key id f1
+  v1 ... [--maxlen [~|=]n | --minid [~|=]id] [--trim-mode
+  KEEPREF|DELREF|ACKED]` on the CLI) caps the stream as entries
+  are appended — Redis's `XADD ... MAXLEN ~ n` — the same trim
+  XTRIM does, applied after the entry is appended, so the new
+  entry counts toward the length and can itself be trimmed:
+  MAXLEN 0 trims it straight back out. The reply carries the new
+  ID and `trimmed`, how many entries went, and a trim that
+  empties the stream deletes the key outright, like an xtrim
+  that took the last entry, with `deleted` set — while the ID of
+  the entry trimmed straight back out is still answered. The top
+  ID never moves, so an xadd after the trim still refuses an ID
+  at or below the old top — unless the trim emptied the stream
+  and deleted the key, in which case the old top is forgotten
+  with it, exactly as Redis forgets it once the stream is gone.
+  The outcome is decided at apply time, at the entry's exact
+  position in the log, like a CAS, so a retry with the same
+  session id returns the first attempt's ID and trimmed count
+  instead of appending twice, and a successful xadd with a trim
+  keeps the key's TTL deadline when entries remain, like an
+  xadd. A trim that leaves entries fires a `set` watch event
+  with the new value, a trim that empties the stream fires a
+  `del`, and the mode governs consumer-group references exactly
+  like xtrim's: DELREF — and no mode at all, the default —
+  drops the pending reference of a trimmed entry, KEEPREF keeps
+  it, and ACKED behaves like KEEPREF in this version. It is a
+  pipeline op too. A bad trim — a bad strategy, a threshold of
+  the wrong shape, a threshold / approximate flag / mode without
+  a strategy — is a client error and appends nothing. The honest
+  limit is the same growth as xadd: the whole stream is one
+  blob, so a trim still rewrites the blob whole — there is no
+  index over entries.
 - **Streams (XLEN / XRANGE)** — since v0.64.0 `xlen key`
   (`Session.xlen(k)`, `client.xlen(addr, k)`, `xlen key` on the
   CLI) answers the number of entries in the stream at the key, 0
@@ -4956,3 +4994,50 @@ entries left in `log.jsonl` are dropped by their index on reload.
   MINID trim, capping the stream as entries are appended the
   way Redis's `XADD ... MAXLEN ~ n` does, the remaining gap
   between this store's append and Redis's.
+- ~~Streams (XADD with inline MAXLEN / MINID trim)~~ — done in
+  v0.85.0, Dec 3, 2026: `xadd key [id] field value ...
+  [MAXLEN [~|=] n | MINID [~|=] id] [KEEPREF|DELREF|ACKED]`
+  caps the stream as entries are appended — Redis's `XADD ...
+  MAXLEN ~ n` — the same trim XTRIM does, applied after the
+  entry is appended, so the new entry counts toward the length
+  and can itself be trimmed, MAXLEN 0 trimming it straight back
+  out. The reply carries the new ID and ``trimmed``, how many
+  entries went, and a trim that empties the stream deletes the
+  key outright, like an xtrim that took the last entry, with
+  ``deleted`` set. The top ID never moves — unless the trim
+  emptied the stream and deleted the key, in which case the old
+  top is forgotten with it. The decision is made at apply time,
+  at the entry's exact position in the log, like a CAS, so a
+  retry with the same session id returns the first attempt's ID
+  and trimmed count instead of appending twice, and a bad trim
+  (a bad strategy, a threshold of the wrong shape, a threshold /
+  approximate flag / mode without a strategy) is a client error
+  at every layer — the leader's validation, the Session method,
+  the module function, the pipeline op, and the CLI — never a
+  log entry. `Session` methods, `client` module functions, and
+  the `xadd` command on the CLI (`--maxlen [~|=]n`, `--minid
+  [~|=]id`, `--trim-mode`); it is a pipeline op too. A trim
+  that leaves entries fires a `set` watch event, a trim that
+  empties the stream fires a `del`, and the mode governs
+  consumer-group references exactly like xtrim's.
+  `tests/test_streams.py` proves it: store-level MAXLEN keeping
+  the newest entries with the top ID unmoved, MINID dropping
+  below the bound, MAXLEN 0 deleting the key while still
+  answering the ID, a fresh xadd reusing the old IDs, the TTL
+  deadline kept when entries remain, bad trims raising, and the
+  pending mode — DELREF dropping the trimmed entry's pending
+  reference, KEEPREF keeping it; and cluster-level the trim
+  replicated with the dedup retry returning the first ID and
+  count, the Session method with MINID, the module function
+  from a follower with an approximate MAXLEN, bad trims as
+  client errors with no log entry, a pipelined trim in position
+  — and a pipelined bad trim as an error in position — the CLI
+  end to end, and the watch events, `set` while entries remain
+  and `del` when the trim empties the stream.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XTRIM's ACKED mode actually
+  enforced, dropping only entries already acked by every group
+  instead of behaving like KEEPREF — the mode the store accepts
+  today but does not honour, which needs the per-entry read
+  tracking the store does not keep yet.
