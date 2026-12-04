@@ -1195,7 +1195,8 @@ class Session:
 
     def xgroup_create(self, key: str, group: str,
                       start_id: str = "$",
-                      mkstream: bool = False) -> dict:
+                      mkstream: bool = False,
+                      entries_read: int | None = None) -> dict:
         """Create a consumer group on the stream at ``key``, Redis
         XGROUP CREATE: the group starts reading from
         ``start_id`` — "$" (only entries appended after the group
@@ -1207,16 +1208,19 @@ class Session:
         ``xgroup_create_failed`` and reason ``no_group``. A group
         that already exists fails the same way, reason
         ``group_exists``, and a plain string value fails with
-        reason ``wrongtype``. A bad group name or start ID never
-        goes on the wire and returns the server's error shape
-        instead. The outcome is decided at apply time, at the
-        entry's position in the log, so a retry with the same
-        session id returns the first attempt's result instead of
-        creating the group twice, and a successful create keeps
-        the key's TTL deadline, like an xadd. A successful create
-        advances the write watermark from the reply's index, like
-        any other write — and so does a failed one, since it still
-        committed its entry."""
+        reason ``wrongtype``. An optional ``entries_read`` sets
+        the group's entries-read count, Redis's ENTRIESREAD
+        option, so XINFO GROUPS reports it at once instead of
+        only after a later SETID. A bad group name, start ID, or
+        entries-read never goes on the wire and returns the
+        server's error shape instead. The outcome is decided at
+        apply time, at the entry's position in the log, so a retry
+        with the same session id returns the first attempt's
+        result instead of creating the group twice, and a
+        successful create keeps the key's TTL deadline, like an
+        xadd. A successful create advances the write watermark
+        from the reply's index, like any other write — and so
+        does a failed one, since it still committed its entry."""
         if not isinstance(group, str) or not group:
             return {"type": "client_response", "status": "error",
                     "error": "xgroup_create group must be a "
@@ -1225,11 +1229,20 @@ class Session:
             return {"type": "client_response", "status": "error",
                     "error": "xgroup_create start_id must be a "
                              "string"}
+        if entries_read is not None and (
+                not isinstance(entries_read, int)
+                or isinstance(entries_read, bool)
+                or entries_read < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "xgroup_create entries_read must be "
+                             "a non-negative integer"}
         msg: dict = {"type": "client", "op": "xgroup_create",
                      "key": key, "group": group,
                      "start_id": start_id}
         if mkstream:
             msg["mkstream"] = True
+        if entries_read is not None:
+            msg["entries_read"] = entries_read
         return self._write(msg)
 
     def xreadgroup(self, key: str, group: str, consumer: str,
@@ -2730,7 +2743,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``xgroup_create`` a string key, a non-empty string group, and
     a start ID — "$" (only entries appended after the group is
     created), "0" (from the very first entry), a bare millisecond,
-    or a full "ms-seq" — plus an optional ``mkstream`` flag,
+    or a full "ms-seq" — plus an optional ``mkstream`` flag and an
+    optional non-negative integer ``entries_read``,
     ``xreadgroup`` a string key, a non-empty string group, a
     non-empty string consumer, and an ID — ">" (new entries, past
     the group's last delivery), "0", a bare millisecond, or a full
@@ -3181,12 +3195,14 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                        "greater than 0-0"}
         msg["ids"] = list(ids)
     if name == "xgroup_create":
-        # ``group``, ``start_id``, and ``mkstream`` ride along
-        # with a pipelined xgroup_create, validated here so a
-        # malformed one never goes on the wire: a non-empty string
-        # group, a start ID of "$", "0", a bare millisecond, or a
-        # full "ms-seq", and a bare ``mkstream`` flag — the same
-        # shapes the server enforces.
+        # ``group``, ``start_id``, ``mkstream``, and
+        # ``entries_read`` ride along with a pipelined
+        # xgroup_create, validated here so a malformed one never
+        # goes on the wire: a non-empty string group, a start ID
+        # of "$", "0", a bare millisecond, or a full "ms-seq", a
+        # bare ``mkstream`` flag, and a non-negative integer
+        # entries-read when one is given — the same shapes the
+        # server enforces.
         group = op.get("group")
         if not isinstance(group, str) or not group:
             return None, {"type": "client_response", "status": "error",
@@ -3220,6 +3236,18 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                               "error": "pipeline xgroup_create "
                                        "MKSTREAM takes no argument"}
             msg["mkstream"] = True
+        entries_read = op.get("entries_read")
+        if entries_read is not None and (
+                not isinstance(entries_read, int)
+                or isinstance(entries_read, bool)
+                or entries_read < 0):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline xgroup_create "
+                                   "entries_read must be a "
+                                   "non-negative integer"}
+        if entries_read is not None:
+            msg["entries_read"] = entries_read
     if name == "xreadgroup":
         # ``group``, ``consumer``, ``id``, ``count``, ``noack``,
         # and ``claim_min_idle_ms`` ride along with a pipelined
@@ -4485,6 +4513,7 @@ def xdel(node_addr: tuple[str, int], key: str, *ids: str,
 
 def xgroup_create(node_addr: tuple[str, int], key: str, group: str,
                   start_id: str = "$", mkstream: bool = False,
+                  entries_read: int | None = None,
                   timeout: float = 12.0) -> dict:
     """Create a consumer group on the stream at ``key``, following
     leader redirects like ``request`` — Redis XGROUP CREATE.
@@ -4500,10 +4529,13 @@ def xgroup_create(node_addr: tuple[str, int], key: str, group: str,
     appended after the group is created), "0" (from the very first
     entry), a bare millisecond, or a full "ms-seq" — and with
     ``mkstream`` a missing key is created as an empty stream, like
-    an xadd creating its key. A bad group name or start ID never
-    goes on the wire and returns the server's error shape instead.
-    A successful create keeps the key's TTL deadline, like an
-    xadd."""
+    an xadd creating its key. An optional ``entries_read`` sets
+    the group's entries-read count, Redis's ENTRIESREAD option,
+    so XINFO GROUPS reports it at once instead of only after a
+    later SETID. A bad group name, start ID, or entries-read
+    never goes on the wire and returns the server's error shape
+    instead. A successful create keeps the key's TTL deadline,
+    like an xadd."""
     if not isinstance(group, str) or not group:
         return {"type": "client_response", "status": "error",
                 "error": "xgroup_create group must be a non-empty "
@@ -4511,10 +4543,19 @@ def xgroup_create(node_addr: tuple[str, int], key: str, group: str,
     if not isinstance(start_id, str):
         return {"type": "client_response", "status": "error",
                 "error": "xgroup_create start_id must be a string"}
+    if entries_read is not None and (
+            not isinstance(entries_read, int)
+            or isinstance(entries_read, bool)
+            or entries_read < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "xgroup_create entries_read must be a "
+                         "non-negative integer"}
     msg: dict = {"type": "client", "op": "xgroup_create",
                  "key": key, "group": group, "start_id": start_id}
     if mkstream:
         msg["mkstream"] = True
+    if entries_read is not None:
+        msg["entries_read"] = entries_read
     return request(node_addr, msg, timeout=timeout)
 
 
@@ -6243,6 +6284,10 @@ def main(argv: list[str] | None = None) -> int:
     p_xgroup_create.add_argument("--mkstream", action="store_true",
                                  help="create the stream when the key "
                                       "does not exist yet")
+    p_xgroup_create.add_argument("--entries-read", type=int,
+                                 default=None,
+                                 help="set the group's entries-read "
+                                      "count (Redis ENTRIESREAD)")
     p_xgroup_create.add_argument("--client-id", default=None,
                                  help="session id for at-most-once writes: "
                                       "a retry with the same client id + "
@@ -6922,6 +6967,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["start_id"] = args.start_id
         if args.mkstream:
             msg["mkstream"] = True
+        if args.entries_read is not None:
+            msg["entries_read"] = args.entries_read
     if op == "xreadgroup":
         msg["group"] = args.group
         msg["consumer"] = args.consumer

@@ -1,5 +1,6 @@
 """Tests for raftkv consumer-group management: XGROUP SETID / DESTROY /
-DELCONSUMER / CREATECONSUMER (v0.69.0, v0.82.0).
+DELCONSUMER / CREATECONSUMER (v0.69.0, v0.82.0), and XGROUP CREATE
+with ENTRIESREAD (v0.83.0).
 
 ``xgroup_setid key group id [ENTRIESREAD n]`` moves a group's
 last-delivered ID — "$" (the stream's top), "0" (from the very first
@@ -55,12 +56,14 @@ def xadd(addr, key="events", pairs=(("type", "login"),), id="*",
 
 
 def xgroup_create(addr, key="events", group="workers",
-                  start_id="$", mkstream=None, client_id=None,
-                  request_id=None):
+                  start_id="$", mkstream=None, entries_read=None,
+                  client_id=None, request_id=None):
     msg = {"type": "client", "op": "xgroup_create", "key": key,
            "group": group, "start_id": start_id}
     if mkstream is not None:
         msg["mkstream"] = mkstream
+    if entries_read is not None:
+        msg["entries_read"] = entries_read
     if client_id is not None:
         msg["client_id"] = client_id
     if request_id is not None:
@@ -131,6 +134,11 @@ def xgroup_createconsumer(addr, key="events", group="workers",
     if request_id is not None:
         msg["request_id"] = request_id
     return client_request(addr, msg)
+
+
+def xinfo_groups(addr, key="events"):
+    return client_request(addr, {"type": "client", "op": "xinfo",
+                                 "sub": "GROUPS", "key": key})
 
 
 def xinfo_consumers(addr, key="events", group="workers"):
@@ -297,6 +305,47 @@ class TestXGroupManageStore(unittest.TestCase):
                      "group": "g", "id": "101-0", "entries_read": 3})
         self.assertEqual(
             groups_of(store.get("s"))["g"]["entries_read"], 3)
+
+    def test_create_entries_read(self):
+        """ENTRIESREAD on a create sets the group's entries-read
+        count at birth: XINFO GROUPS reports it at once, and a
+        create without it leaves the count unset — and a bad
+        entries-read raises at apply time instead of creating
+        anything."""
+        store = KVStore()
+        for entry_id in ("100-5", "100-6"):
+            store.apply({"op": "xadd", "key": "s",
+                         "pairs": [["a", entry_id]], "id": entry_id})
+        result = store.apply({"op": "xgroup_create", "key": "s",
+                              "group": "g", "start_id": "0",
+                              "entries_read": 7})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["xgroup_create"], 1, result)
+        self.assertEqual(
+            groups_of(store.get("s"))["g"]["entries_read"], 7)
+        self.assertEqual(
+            store.xinfo_groups("s")[0]["entries_read"], 7)
+        # A create without ENTRIESREAD leaves the count unset.
+        result = store.apply({"op": "xgroup_create", "key": "s",
+                              "group": "h", "start_id": "0"})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertNotIn("entries_read",
+                         groups_of(store.get("s"))["h"])
+        self.assertIsNone(
+            store.xinfo_groups("s")[1]["entries_read"])
+        # A bad count raises and creates nothing.
+        for bad in (-1, True, "7"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                store.apply({"op": "xgroup_create", "key": "s",
+                             "group": "bad", "start_id": "0",
+                             "entries_read": bad})
+        self.assertNotIn("bad", groups_of(store.get("s")))
+        # A later SETID without entries-read keeps the count the
+        # create set.
+        store.apply({"op": "xgroup_setid", "key": "s",
+                     "group": "g", "id": "100-5"})
+        self.assertEqual(
+            groups_of(store.get("s"))["g"]["entries_read"], 7)
 
     def test_setid_errors(self):
         """A SETID on a missing key or group fails as no_group, on
@@ -674,6 +723,102 @@ class TestXGroupManageCluster(unittest.TestCase):
         finally:
             cluster.stop_all()
 
+    def test_create_with_entries_read_replicates(self):
+        """A create with ENTRIESREAD stores the count on every
+        node, XINFO GROUPS reports it at once, and a later SETID
+        without ENTRIESREAD keeps it — through the raw request,
+        the Session method, the module function from a follower,
+        and a pipeline, while a bad count is a client error with
+        no log entry."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for entry_id in ("100-5", "100-6"):
+                resp = xadd(addr, pairs=(("a", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xgroup_create(addr, start_id="0", entries_read=7)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("xgroup_create"), 1, resp)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                groups = cluster.nodes[node_id].sm.xinfo_groups(
+                    "events")
+                self.assertEqual(groups[0]["entries_read"], 7,
+                                 groups)
+            resp = xinfo_groups(addr)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("groups")[0]["entries_read"],
+                             7, resp)
+            # A SETID that does not name ENTRIESREAD keeps the
+            # count the create set.
+            resp = xgroup_setid(addr, id="100-5")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xinfo_groups(addr)
+            self.assertEqual(resp.get("groups")[0]["entries_read"],
+                             7, resp)
+            # The Session method and the module function from a
+            # follower carry ENTRIESREAD the same way.
+            follower_id = next(n for n in cluster.live
+                               if n != leader.id)
+            with Session(addr) as session:
+                resp = session.xgroup_create("events", "session-g",
+                                             "0", entries_read=3)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            resp = client_xgroup_create(
+                cluster.addrs[follower_id], "events", "module-g",
+                "0", entries_read=5)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xinfo_groups(addr)
+            by_name = {g["name"]: g for g in resp.get("groups")}
+            self.assertEqual(by_name["session-g"]["entries_read"],
+                             3, resp)
+            self.assertEqual(by_name["module-g"]["entries_read"],
+                             5, resp)
+            # And a pipelined create, in position.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "xgroup_create", "key": "events",
+                     "group": "pipe-g", "start_id": "0",
+                     "entries_read": 4},
+                    {"op": "xgroup_create", "key": "events",
+                     "group": "pipe-bad", "start_id": "0",
+                     "entries_read": -1},
+                ])
+            self.assertEqual(len(replies), 2, replies)
+            self.assertEqual(replies[0].get("status"), "ok",
+                             replies[0])
+            self.assertEqual(replies[1].get("status"), "error",
+                             replies[1])
+            resp = xinfo_groups(addr)
+            by_name = {g["name"]: g for g in resp.get("groups")}
+            self.assertEqual(by_name["pipe-g"]["entries_read"], 4,
+                             resp)
+            self.assertNotIn("pipe-bad", by_name, resp)
+            # A bad count never goes on the wire: the Session
+            # method and the module function both answer error,
+            # and the log does not grow.
+            before = len(leader.log)
+            with Session(addr) as session:
+                resp = session.xgroup_create("events", "bad-g",
+                                             "0", entries_read=-1)
+                self.assertEqual(resp.get("status"), "error", resp)
+                resp = session.xgroup_create("events", "bad-g",
+                                             "0", entries_read="3")
+                self.assertEqual(resp.get("status"), "error", resp)
+            resp = client_xgroup_create(
+                cluster.addrs[follower_id], "events", "bad-g", "0",
+                entries_read=True)
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertEqual(len(leader.log), before)
+        finally:
+            cluster.stop_all()
+
     def test_manage_retry_returns_first_result(self):
         """A retried SETID / DESTROY / DELCONSUMER / CREATECONSUMER
         returns the first attempt's result and appends no second log
@@ -776,6 +921,12 @@ class TestXGroupManageCluster(unittest.TestCase):
                      "entries_read": -1},
                     {"type": "client", "op": "xgroup_setid",
                      "key": "events", "group": "g", "id": "0",
+                     "entries_read": "3"},
+                    {"type": "client", "op": "xgroup_create",
+                     "key": "events", "group": "g", "start_id": "0",
+                     "entries_read": -1},
+                    {"type": "client", "op": "xgroup_create",
+                     "key": "events", "group": "g", "start_id": "0",
                      "entries_read": "3"},
                     {"type": "client", "op": "xgroup_destroy",
                      "key": "events", "group": ""},
@@ -1121,9 +1272,17 @@ class TestXGroupManageCluster(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = client_main(["--node", node, "xgroup_create",
-                                  "events", "workers", "0"])
+                                  "events", "workers", "0",
+                                  "--entries-read", "5"])
             self.assertEqual(rc, 0, out.getvalue())
             self.assertEqual(out.getvalue().strip(), "OK")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xinfo", "GROUPS",
+                                  "events"])
+            self.assertEqual(rc, 0, out.getvalue())
+            groups = json.loads(out.getvalue())
+            self.assertEqual(groups[0]["entries_read"], 5, groups)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = client_main(["--node", node, "xreadgroup",

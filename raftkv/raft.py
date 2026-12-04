@@ -3934,12 +3934,15 @@ class RaftNode:
             # the group is created), "0" (from the very first
             # entry), a bare millisecond, or a full "ms-seq" — a
             # malformed name or ID is a client error, not a log
-            # entry. Whether the key holds a stream (and whether
-            # the group already exists) is decided at apply time,
-            # like a CAS, not here. ``mkstream`` creates the
-            # stream when the key does not exist yet, like an
-            # xadd creating its key; it is a bare flag, so any
-            # other value is a client error too.
+            # entry. An optional ``entries_read`` is a
+            # non-negative integer — Redis's ENTRIESREAD option —
+            # and rides in the command so every replica stores
+            # the same count. Whether the key holds a stream (and
+            # whether the group already exists) is decided at
+            # apply time, like a CAS, not here. ``mkstream``
+            # creates the stream when the key does not exist yet,
+            # like an xadd creating its key; it is a bare flag, so
+            # any other value is a client error too.
             group = msg.get("group")
             if not isinstance(group, str) or not group:
                 return {"type": "client_response", "status": "error",
@@ -3973,6 +3976,16 @@ class RaftNode:
                             "error": "xgroup_create MKSTREAM takes "
                                      "no argument"}
                 command["mkstream"] = True
+            entries_read = msg.get("entries_read")
+            if entries_read is not None and (
+                    not isinstance(entries_read, int)
+                    or isinstance(entries_read, bool)
+                    or entries_read < 0):
+                return {"type": "client_response", "status": "error",
+                        "error": "xgroup_create entries_read must "
+                                 "be a non-negative integer"}
+            if entries_read is not None:
+                command["entries_read"] = entries_read
         if op == "xreadgroup":
             # Read entries for one consumer of one group, Redis
             # XREADGROUP: the group and the consumer must be

@@ -896,12 +896,14 @@ logic and the failure handling, not the key-value API on top.
   growth as xadd: the whole stream is one blob, so a trim still
   rewrites the blob whole — there is no index over entries.
 - **Streams (XREADGROUP)** — since v0.67.0 `xgroup_create key group
-  [start] [--mkstream]`, `xreadgroup key group consumer [id]
+  [start] [--mkstream] [--entries-read n]`, `xreadgroup key group consumer [id]
   [--count n] [--noack] [--block ms]`, `xack key group id ...`, and `xpending key
-  group` (`Session.xgroup_create(k, group, start_id, mkstream)`,
+  group` (`Session.xgroup_create(k, group, start_id, mkstream,
+  entries_read)`,
   `Session.xreadgroup(k, group, consumer, id, count, noack, block)`,
   `Session.xack(k, group, *ids)`, `Session.xpending(k, group)`,
-  `client.xgroup_create(addr, k, group, start_id, mkstream)`,
+  `client.xgroup_create(addr, k, group, start_id, mkstream,
+  entries_read)`,
   `client.xreadgroup(addr, k, group, consumer, id, count, noack,
   block)`,
   `client.xack(addr, k, group, ids)`,
@@ -910,7 +912,10 @@ logic and the failure handling, not the key-value API on top.
   XPENDING. A group starts reading from "$" (only entries appended
   after the group is created), "0" (from the very first entry), a
   bare millisecond, or a full "ms-seq", and MKSTREAM creates the
-  stream when the key does not exist yet. XREADGROUP with ">" hands
+  stream when the key does not exist yet. An optional ENTRIESREAD,
+  since v0.83.0, sets the group's entries-read count at birth, so
+  XINFO GROUPS reports it at once instead of only after a later
+  SETID. XREADGROUP with ">" hands
   a consumer the entries appended after the group's last delivery —
   in ID order, at most COUNT of them — and marks each one pending
   for that consumer, moving the last delivery to the last entry
@@ -4872,8 +4877,36 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the module functions from a follower, a pipelined create in
   position, snapshot + restart survival, watch events for a
   create — and none for a duplicate — and the CLI end to end.
+- ~~Streams (XGROUP CREATE with ENTRIESREAD)~~ — done in
+  v0.83.0, Dec 3, 2026: `xgroup_create key group [start]
+  [--mkstream] [--entries-read n]` sets the group's
+  entries-read count at birth — Redis 7.0's XGROUP CREATE
+  ENTRIESREAD — so XINFO GROUPS reports it at once instead of
+  only after a later SETID, and a create without it leaves the
+  count unset, exactly as before. The count rides in the group
+  in the blob, so it survives snapshots and replay like the rest
+  of the group, and a later SETID that does not name
+  ENTRIESREAD keeps the count the create set. A bad count — a
+  negative integer, a bool, or a non-integer — is a client
+  error, never a log entry, at every layer: the leader's
+  validation, the Session method, the module function, the
+  pipeline op, and the CLI. `Session` methods, `client` module
+  functions, and the `xgroup_create` command on the CLI; it is
+  a pipeline op too.
+  `tests/test_xgroup_manage.py` proves it: store-level the
+  created group's entries-read in the blob and in XINFO GROUPS,
+  a create without it leaving the count unset, bad counts
+  raising at apply time and creating nothing, and a later SETID
+  keeping the count; and cluster-level the count replicated to
+  every node, a SETID keeping it, the Session method, the module
+  function from a follower, a pipelined create in position —
+  and a pipelined create with a bad count as an error in
+  position — bad counts as client errors with no log entry, and
+  the CLI end to end with `--entries-read` verified through
+  `xinfo groups`.
   The roadmap is exhausted again, so the next real thing is
   a new roadmap item grounded in this project's purpose,
-  proposed by the next run — candidate: XGROUP CREATE with
-  ENTRIESREAD, letting a group start with a preset entries-read
-  count instead of only setting it later with SETID.
+  proposed by the next run — candidate: XPENDING in per-entry
+  form, listing the pending entries themselves with their idle
+  times and delivery counts, the remaining gap between this
+  store's pending summary and Redis's.

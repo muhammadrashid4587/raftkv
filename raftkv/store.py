@@ -2319,8 +2319,13 @@ class KVStore:
             # None on an empty stream, so every later entry
             # counts as new), "0" (from the very first entry:
             # last_delivered "0-0"), a bare millisecond, or a
-            # full "ms-seq". The reply carries ``xgroup_create``
-            # 1. A missing key is created as an empty stream when
+            # full "ms-seq". An optional ``entries_read`` sets
+            # the group's entries-read count (Redis's ENTRIESREAD
+            # option), a non-negative integer stored alongside
+            # the group in the blob, so XINFO GROUPS reports it
+            # at once instead of only after a later SETID. The
+            # reply carries ``xgroup_create`` 1. A missing key is
+            # created as an empty stream when
             # ``mkstream`` rides along, like an xadd creating its
             # key; without it the create fails with
             # ``xgroup_create_failed`` / ``no_group`` — a group
@@ -2336,12 +2341,14 @@ class KVStore:
             # replay exactly like the entries, and a successful
             # create keeps the key's deadline, like an xadd: it
             # is an update of the value, not a fresh set. The
-            # group name and start ID were validated on the leader
-            # before the entry was logged (a non-empty string
-            # name; "$" or a bound a range bound can parse), so
-            # by apply time they are well-formed — a hand-built
-            # log entry with a bad name or ID still raises rather
-            # than silently creating nonsense.
+            # group name, start ID, and entries-read were
+            # validated on the leader before the entry was logged
+            # (a non-empty string name; "$" or a bound a range
+            # bound can parse; a non-negative integer
+            # entries-read), so by apply time they are
+            # well-formed — a hand-built log entry with a bad
+            # name, ID, or count still raises rather than
+            # silently creating nonsense.
             key = command["key"]
             group = command.get("group")
             if not isinstance(group, str) or not group:
@@ -2351,6 +2358,14 @@ class KVStore:
             if not isinstance(start_id, str):
                 raise ValueError("xgroup_create start_id must be a "
                                  "string")
+            entries_read = command.get("entries_read")
+            if entries_read is not None and (
+                    not isinstance(entries_read, int)
+                    or isinstance(entries_read, bool)
+                    or entries_read < 0):
+                raise ValueError(
+                    "xgroup_create entries_read must be a "
+                    "non-negative integer")
             current = self._data.get(key)
             if current is not None and not is_stream(current):
                 return {"type": "client_response",
@@ -2382,8 +2397,11 @@ class KVStore:
                 start_ms, start_seq = parse_stream_range_bound(
                     start_id)
                 last_delivered = f"{start_ms}-{start_seq}"
-            groups[group] = {"last_delivered": last_delivered,
-                             "pending": {}}
+            group_state = {"last_delivered": last_delivered,
+                           "pending": {}}
+            if entries_read is not None:
+                group_state["entries_read"] = entries_read
+            groups[group] = group_state
             if key not in self._data:
                 bisect.insort(self._keys, key)
             self._data[key] = _stream_value(stream)
