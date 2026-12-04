@@ -1299,9 +1299,19 @@ logic and the failure handling, not the key-value API on top.
   number of entries, `last_generated_id` the top ID ("0-0" when
   the stream holds no entries yet, as a group created with
   MKSTREAM on an empty stream does), `groups` how many consumer
-  groups the stream has, and `first_entry` / `last_entry` the [id,
-  {field: value}] pairs at the ends of the stream, None when it
-  holds no entries. GROUPS reports one dict per group, sorted by
+  groups the stream has, and — since v0.87.0 — `entries-added`
+  the count of entries ever appended, which survives trims and
+  deletes that shrink `length`: the count rides in the stream
+  blob and advances by one at xadd apply time, so an entry
+  trimmed straight back out by an inline MAXLEN 0 still counts
+  — it was appended — while a stream deleted outright loses the
+  counter with the key, like Redis, and a fresh stream starts
+  at 0 again. A stream created before v0.87.0 carries no counter
+  until its next append, and reports the entries still present
+  as the count until then — the entries it lost to trims before
+  the upgrade are not counted, and `first_entry` / `last_entry`
+  the [id, {field: value}] pairs at the ends of the stream, None
+  when it holds no entries. GROUPS reports one dict per group, sorted by
   group name: `name`, `last_delivered_id` — the last entry the
   group was handed, None when it was created on an empty stream
   with "$" and nothing has been handed out yet — `entries_read` —
@@ -1352,15 +1362,17 @@ logic and the failure handling, not the key-value API on top.
   or a consumer never read, and entries handed to other consumers
   count as lag for this one, since it has not read them — the lag
   is how far behind the stream head the consumer sits, not how
-  many entries it still holds pending; there is no entries-added
-  counter, so STREAM reports no `entries-added` and no
-  `max-deleted-entry-id`, and no radix tree, so no
+  many entries it still holds pending; there is no
+  `max-deleted-entry-id` yet, and no radix tree, so no
   `radix-tree-keys` / `radix-tree-nodes`; and an idle of None is
   the honest answer for a consumer whose deliveries all came from
   replays of pre-v0.70.0 log entries, which carry no stamp, and a
   lag of None the honest answer for one whose deliveries all came
   from replays of pre-v0.74.0 log entries, which carry no
-  last-delivered ID.
+  last-delivered ID; and a stream created before v0.87.0
+  undercounts `entries-added` by the entries it lost to trims
+  before the upgrade, since the counter starts from the entries
+  still present.
 - **HyperLogLog** — since v0.47.0 `pfadd key element [element ...]`
   (`Session.pfadd(k, *elements)`, `client.pfadd(addr, k, *elements)`,
   `pfadd key element ...` on the CLI) adds elements to the
@@ -5092,3 +5104,34 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the stream blob keeps only the entries still in the stream
   and the top ID, so the count would need a counter carried in
   the blob and advanced at apply time.
+- **Streams (XINFO STREAM `entries-added`)** — done in v0.87.0,
+  Dec 4, 2026: XINFO STREAM now reports `entries-added`, the
+  count of entries ever appended, which survives trims and
+  deletes that shrink `length` — the count rides in the stream
+  blob as an optional `entries_added` key and advances by one
+  at xadd apply time, so an entry trimmed straight back out by
+  an inline MAXLEN 0 still counts, while a stream deleted
+  outright loses the counter with the key and a fresh stream
+  starts at 0 again, like Redis. A stream created before
+  v0.87.0 carries no counter until its next append, and reports
+  the entries still present as the count until then — the
+  entries it lost to trims before the upgrade are not counted.
+  `Session.xinfo_stream`, `client.xinfo_stream`, and `xinfo
+  STREAM` on the CLI all report it, and the counter rides
+  snapshots and replay like the rest of the blob, so every node
+  agrees on it. `tests/test_xinfo.py` proves it: store-level
+  the count surviving XTRIM and XDEL, an inline-trimmed append
+  still counting and the counter resetting when the stream is
+  deleted, a pre-v0.87.0 blob reporting the entries still
+  present and starting the counter from there, and
+  cluster-level the count replicated to every node and reported
+  by the Session after a trim.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XINFO STREAM
+  `max-deleted-entry-id`, the ID of the last entry a trim or
+  delete took, or "0-0" when nothing was ever deleted — the
+  other Redis stream field this store cannot report yet, and
+  the natural companion to `entries-added`: it would need the
+  same treatment, a field carried in the blob and advanced at
+  apply time whenever a trim or delete drops an entry.

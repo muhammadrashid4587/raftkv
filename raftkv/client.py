@@ -2004,7 +2004,9 @@ class Session:
         the reply carries ``length`` — the number of entries —
         ``last_generated_id`` — the top ID, "0-0" when the stream
         holds no entries yet — ``groups`` — how many consumer
-        groups the stream has — and ``first_entry`` / ``last_entry``
+        groups the stream has — ``entries_added`` — since v0.87.0
+        the count of entries ever appended, which survives trims
+        and deletes — and ``first_entry`` / ``last_entry``
         — the [id, {field: value}] pairs at the ends of the stream,
         None when it holds no entries. A missing key is a client
         error — not an empty report — and a plain string value is
@@ -7427,6 +7429,7 @@ def main(argv: list[str] | None = None) -> int:
                     "last_generated_id":
                         resp.get("last_generated_id"),
                     "groups": resp.get("groups"),
+                    "entries_added": resp.get("entries_added"),
                     "first_entry": resp.get("first_entry"),
                     "last_entry": resp.get("last_entry")}))
         elif op == "geodist":

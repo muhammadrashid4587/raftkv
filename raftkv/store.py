@@ -216,7 +216,16 @@ def geo_distance(lon1: float, lat1: float, lon2: float,
 # value, ...}], ...]}: the entries in ID order, "last" the
 # greatest ID appended, dumped with sorted keys and no spaces, so
 # the encoding is a pure function of the entries and every node
-# applying the same log computes the same bytes. A plain `get` on
+# applying the same log computes the same bytes. Since v0.87.0
+# the JSON also carries an optional "entries_added" — the count
+# of entries ever appended, advanced by one at xadd apply time,
+# so it survives trims and deletes that shrink "entries" (and a
+# stream created before v0.87.0 carries no counter until its next
+# append, when it starts from the entries still present — the
+# entries it lost to trims before the upgrade are not counted).
+# A stream deleted outright — trimmed to empty, or DEL'd — loses
+# the counter with the key, like Redis, so a fresh stream starts
+# at 0 again. XINFO STREAM reports it as "entries_added". A plain `get` on
 # a stream key returns the encoded blob, not an entry, exactly as
 # it does for a hash key. XTRIM (v0.66.0) trims the entries from
 # the front — MAXLEN keeps at most N, MINID drops every entry
@@ -621,12 +630,16 @@ def _is_group_map(groups) -> bool:
 def is_stream(value) -> bool:
     """Whether ``value`` is a stream blob: a string carrying the
     marker prefix and a JSON object with "last" and "entries" —
-    and, since v0.67.0, an optional "groups" consumer-group map —
-    behind it. A plain string can only pass this by being
-    hand-built to the exact shape — the same class of collision
-    the hash check has — so an XADD trusts the shape. A stream
-    created before groups existed carries no "groups" key, and
-    reads like one with no groups."""
+    and, since v0.67.0, an optional "groups" consumer-group map,
+    and since v0.87.0 an optional "entries_added" — the count of
+    entries ever appended, a non-negative integer — behind it. A
+    plain string can only pass this by being hand-built to the
+    exact shape — the same class of collision the hash check has
+    — so an XADD trusts the shape. A stream created before groups
+    existed carries no "groups" key, and reads like one with no
+    groups; one created before v0.87.0 carries no "entries_added"
+    key, and reads like one whose count is the entries still
+    present."""
     if not isinstance(value, str) or not value.startswith(STREAM_PREFIX):
         return False
     try:
@@ -634,8 +647,9 @@ def is_stream(value) -> bool:
     except (ValueError, TypeError):
         return False
     if (not isinstance(data, dict)
-            or set(data) not in ({"last", "entries"},
-                                 {"last", "entries", "groups"})):
+            or not {"last", "entries"} <= set(data)
+            or not set(data) <= {"last", "entries", "groups",
+                                 "entries_added"}):
         return False
     last = data["last"]
     if last is not None:
@@ -657,16 +671,23 @@ def is_stream(value) -> bool:
                             for f, v in e[1].items())
                     for e in entries)):
         return False
+    if "entries_added" in data:
+        added = data["entries_added"]
+        if (not isinstance(added, int) or isinstance(added, bool)
+                or added < 0):
+            return False
     if "groups" in data and not _is_group_map(data["groups"]):
         return False
     return True
 
 
 def _stream_data(value: str) -> dict:
-    """The {"last": ..., "entries": ...} dict behind a stream blob.
-    Only called on values ``is_stream`` already accepted, so the
-    JSON is a dict with a valid last ID and a list of [id, fields]
-    entries and the parse cannot fail."""
+    """The {"last": ..., "entries": ...} dict behind a stream blob
+    — with the optional "groups" and "entries_added" keys when
+    the stream has them. Only called on values ``is_stream``
+    already accepted, so the JSON is a dict with a valid last ID
+    and a list of [id, fields] entries and the parse cannot
+    fail."""
     return json.loads(value[len(STREAM_PREFIX):])
 
 
@@ -2249,6 +2270,16 @@ class KVStore:
             new_id = f"{new_ms}-{new_seq}"
             stream["entries"].append([new_id, fields])
             stream["last"] = new_id
+            # The entries-ever-appended counter (since v0.87.0):
+            # one per append, whatever the trim below does with
+            # the entry — an entry trimmed straight back out by
+            # an inline MAXLEN 0 was still appended — and it
+            # starts from the entries still present on a stream
+            # created before the counter existed, since those
+            # are the only ones knowable (len - 1 is the count
+            # before this append, the one just made).
+            stream["entries_added"] = stream.get(
+                "entries_added", len(stream["entries"]) - 1) + 1
             trimmed = 0
             if trim_strategy is not None:
                 # Inline trim (since v0.85.0), Redis's XADD ...
@@ -2544,7 +2575,8 @@ class KVStore:
                                  "the stream)"}
             stream = (_stream_data(current)
                       if current is not None
-                      else {"last": None, "entries": []})
+                      else {"last": None, "entries": [],
+                            "entries_added": 0})
             groups = stream.setdefault("groups", {})
             if group in groups:
                 return {"type": "client_response",
@@ -4344,7 +4376,13 @@ class KVStore:
         the top ID ("0-0" when the stream holds no entries yet,
         as a group created with MKSTREAM on an empty stream
         does), ``groups`` how many consumer groups the stream
-        has, and ``first_entry`` / ``last_entry`` the [id,
+        has, ``entries_added`` — since v0.87.0 the count of
+        entries ever appended, which survives trims and deletes
+        that shrink ``length`` (a stream created before v0.87.0
+        reports the entries still present until its next append
+        starts the counter from there — the entries it lost to
+        trims before the upgrade are not counted) — and
+        ``first_entry`` / ``last_entry`` the [id,
         {field: value}] pairs at the ends of the stream, None
         when it holds no entries. Raises TypeError when the value
         is a plain string: an XINFO reads a stream, not bytes, so
@@ -4369,6 +4407,8 @@ class KVStore:
                                       if stream["last"] is not None
                                       else "0-0"),
                 "groups": len(stream.get("groups", {})),
+                "entries_added": stream.get("entries_added",
+                                            len(entries)),
                 "first_entry": ([entries[0][0], dict(entries[0][1])]
                                 if entries else None),
                 "last_entry": ([entries[-1][0], dict(entries[-1][1])]

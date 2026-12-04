@@ -2,7 +2,8 @@
 CONSUMERS (v0.70.0).
 
 ``xinfo_stream key`` reports the stream itself — its length, top ID,
-group count, and first / last entry. ``xinfo_groups key`` lists one
+group count, entries-added count (since v0.87.0), and first / last
+entry. ``xinfo_groups key`` lists one
 dict per consumer group — its last-delivered ID, entries-read count,
 lag, and pending count. ``xinfo_consumers key group`` lists one dict
 per consumer — its pending count, its idle time, the milliseconds since
@@ -151,6 +152,7 @@ class TestXInfoStore(unittest.TestCase):
             "length": 3,
             "last_generated_id": "101-0",
             "groups": 1,
+            "entries_added": 3,
             "first_entry": ["100-5", {"a": "100-5"}],
             "last_entry": ["101-0", {"a": "101-0"}]})
 
@@ -165,8 +167,82 @@ class TestXInfoStore(unittest.TestCase):
             "length": 0,
             "last_generated_id": "0-0",
             "groups": 1,
+            "entries_added": 0,
             "first_entry": None,
             "last_entry": None})
+
+    def test_entries_added_survives_trim_and_delete(self):
+        """XINFO STREAM `entries-added` (since v0.87.0) counts the
+        entries ever appended: three appends, then an XTRIM that
+        keeps one and an XDEL that takes another, leave length 0
+        and entries-added 3 — the count survives both, since
+        neither un-appends an entry."""
+        store = _seed_store()
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 1})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
+        store.apply({"op": "xdel", "key": "s", "ids": ["101-0"]})
+        self.assertEqual(store.xinfo_stream("s")["length"], 0)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
+
+    def test_entries_added_counts_inline_trimmed_append(self):
+        """An entry appended by an xadd with an inline MAXLEN 0
+        trim — trimmed straight back out the moment it lands —
+        still counts: it was appended, and the reply still
+        carries its ID. The trim empties the stream and deletes
+        the key, so the counter dies with it: a fresh stream
+        after that starts at 1 again, like Redis."""
+        store = KVStore()
+        resp = store.apply({"op": "xadd", "key": "s",
+                            "pairs": [["a", "1"]], "id": "100-5",
+                            "trim_strategy": "MAXLEN",
+                            "trim_threshold": 0})
+        self.assertEqual(resp.get("xadd"), "100-5")
+        self.assertEqual(resp.get("trimmed"), 1)
+        self.assertIsNone(store.get("s"))
+        resp = store.apply({"op": "xadd", "key": "s",
+                            "pairs": [["a", "2"]], "id": "100-6"})
+        self.assertEqual(resp.get("xadd"), "100-6")
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 1)
+
+    def test_entries_added_on_pre_counter_blob(self):
+        """A stream blob written before v0.87.0 carries no
+        counter: XINFO STREAM reports the entries still present
+        as the count — the best number knowable — and the first
+        append after the upgrade starts the counter from there,
+        so entries lost to trims before the upgrade stay
+        uncounted, and later trims stop moving it."""
+        store = KVStore()
+        stream = {"last": "101-0",
+                  "entries": [["100-5", {"a": "1"}],
+                              ["101-0", {"a": "2"}]]}
+        store.apply({"op": "xadd", "key": "s",
+                     "pairs": [["a", "0"]], "id": "100-0"})
+        # Replace the blob with a hand-built pre-v0.87.0 one: two
+        # entries, no counter — as if an earlier version wrote
+        # it and a trim had already taken a third.
+        from raftkv.store import STREAM_PREFIX
+        store._data["s"] = STREAM_PREFIX + json.dumps(
+            stream, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(store.xinfo_stream("s")["length"], 2)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 2)
+        store.apply({"op": "xadd", "key": "s",
+                     "pairs": [["a", "3"]], "id": "102-0"})
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
+        store.apply({"op": "xtrim", "key": "s",
+                     "strategy": "MAXLEN", "threshold": 1})
+        self.assertEqual(store.xinfo_stream("s")["length"], 1)
+        self.assertEqual(
+            store.xinfo_stream("s")["entries_added"], 3)
 
     def test_groups_report_last_delivered_lag_and_pending(self):
         """XINFO GROUPS answers one dict per group, sorted by name:
@@ -407,6 +483,7 @@ class TestXInfoCluster(unittest.TestCase):
                     "length": 3,
                     "last_generated_id": "101-0",
                     "groups": 1,
+                    "entries_added": 3,
                     "first_entry": ["100-5", {"a": "100-5"}],
                     "last_entry": ["101-0", {"a": "101-0"}]})
                 self.assertEqual(node.sm.xinfo_groups("events"), [
@@ -473,6 +550,43 @@ class TestXInfoCluster(unittest.TestCase):
             resp = xinfo(addr, sub="STREAM")
             self.assertEqual(resp.get("length"), 3, resp)
             self.assertEqual(resp.get("groups"), 0, resp)
+        finally:
+            cluster.stop_all()
+
+    def test_entries_added_replicates_and_survives_trim(self):
+        """XINFO STREAM `entries-added` replicates to every node
+        and survives a trim: five appends, then an XTRIM that
+        keeps two, leave length 2 and entries-added 5 on every
+        node — and the Session method reports the same count,
+        since it rides the same ReadIndex path."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for entry_id in ("100-1", "100-2", "100-3", "100-4",
+                             "100-5"):
+                resp = xadd(addr, pairs=(("n", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            msg = {"type": "client", "op": "xtrim", "key": "events",
+                   "strategy": "MAXLEN", "threshold": 2}
+            resp = client_request(addr, msg)
+            self.assertEqual(resp.get("xtrim"), 3, resp)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                report = cluster.nodes[node_id].sm.xinfo_stream(
+                    "events")
+                self.assertEqual(report["length"], 2, report)
+                self.assertEqual(report["entries_added"], 5, report)
+            session = Session(addr)
+            resp = session.xinfo_stream("events")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("length"), 2, resp)
+            self.assertEqual(resp.get("entries_added"), 5, resp)
         finally:
             cluster.stop_all()
 
@@ -810,7 +924,7 @@ class TestXInfoCluster(unittest.TestCase):
             self.assertEqual(rc, 0, out.getvalue())
             self.assertEqual(json.loads(out.getvalue()), {
                 "length": 1, "last_generated_id": "100-5",
-                "groups": 1,
+                "groups": 1, "entries_added": 1,
                 "first_entry": ["100-5", {"a": "1"}],
                 "last_entry": ["100-5", {"a": "1"}]})
             out = io.StringIO()
