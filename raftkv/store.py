@@ -4659,6 +4659,118 @@ class KVStore:
                 "last_entry": ([entries[-1][0], dict(entries[-1][1])]
                                if entries else None)}
 
+    def xinfo_stream_full(self, key: str, now_ms: int,
+                          count: int | None = None) -> dict:
+        """The stream at ``key`` itself, whole — Redis XINFO
+        STREAM FULL: the summary fields of ``xinfo_stream``
+        (``length``, ``last_generated_id``, ``entries_added``,
+        ``max_deleted_entry_id``), plus ``entries`` — every entry
+        still in the stream as [id, {field: value}] pairs, in ID
+        order, at most ``count`` of them when a count is given —
+        and ``groups`` — one dict per group, sorted by group name,
+        carrying the ``xinfo_groups`` fields (``name``,
+        ``last_delivered_id``, ``entries_read``, ``lag``) plus
+        ``pel`` — the group's pending entries in ID order, each
+        with ``id``, ``consumer`` — who holds it — ``idle`` — the
+        milliseconds since it was last delivered, None when it was
+        never delivered through a delivery this version stamped —
+        and ``deliveries`` — how many times it has been handed out
+        — and ``consumers`` — one dict per consumer of the group,
+        sorted by consumer name, carrying ``name``, ``seen_time``
+        — the milliseconds since that consumer was last handed an
+        entry, None when it was never handed one through a
+        delivery this version stamped — ``active_time`` — the
+        milliseconds since that consumer was last handed an entry
+        too: this store records a delivery as the consumer's only
+        interaction, stamping ``last_seen_ms`` on delivery and on
+        nothing else, so the two times are the same measurement,
+        and a consumer that only ever polled an empty group is
+        not listed at all — and ``pel`` — that consumer's pending
+        entries in ID order, each with ``id``, ``idle`` and
+        ``deliveries``. ``count`` caps the entries only: the
+        groups ride whole, like Redis's COUNT. ``now_ms`` is the
+        wall-clock millisecond the idle and seen/active times are
+        measured against, so the store itself never reads a clock:
+        the caller passes its own now, and every time is clamped
+        at 0, so a stamp from a leader whose clock runs ahead
+        never reads as a negative time. Raises TypeError when the
+        value is a plain string and ValueError when the key does
+        not exist or the count is bad, like ``xinfo_stream``.
+        Pure read: no log entry, no state change. The entries and
+        pending records come back as fresh copies, so the caller
+        cannot mutate the stored blob's parse. There is no radix
+        tree in this store, so there are no ``radix-tree-keys`` /
+        ``radix-tree-nodes`` to report — the honest limit is the
+        same one the summary form carries."""
+        if count is not None and (
+                not isinstance(count, int) or isinstance(count, bool)
+                or count < 0):
+            raise ValueError(
+                "xinfo count must be a non-negative integer")
+        value = self._data.get(key)
+        if value is None:
+            raise ValueError(
+                f"xinfo failed: no such key {key!r}")
+        if not is_stream(value):
+            raise TypeError(
+                f"xinfo failed: value of {key!r} is not a stream")
+        stream = _stream_data(value)
+        entries = stream["entries"]
+        entries_added = stream.get("entries_added", len(entries))
+        shown = entries if count is None else entries[:count]
+        groups: list[dict] = []
+        for name in sorted(stream.get("groups", {})):
+            state = stream["groups"][name]
+            last = state["last_delivered"]
+            pending = state["pending"]
+            pel: list[dict] = []
+            for entry_id in sorted(pending, key=parse_stream_id):
+                info = pending[entry_id]
+                delivered_ms = info.get("delivered_ms")
+                pel.append({"id": entry_id,
+                            "consumer": info["consumer"],
+                            "idle": (None if delivered_ms is None
+                                     else max(0, now_ms - delivered_ms)),
+                            "deliveries": info["deliveries"]})
+            counts: dict[str, int] = {}
+            for info in pending.values():
+                consumer = info["consumer"]
+                counts[consumer] = counts.get(consumer, 0) + 1
+            seen = state.get("consumers", {})
+            consumers: list[dict] = []
+            for cname in sorted(set(counts) | set(seen)):
+                record = seen.get(cname)
+                idle = (None if record is None
+                        else max(0, now_ms - record["last_seen_ms"]))
+                cpel: list[dict] = []
+                for entry in pel:
+                    if entry["consumer"] == cname:
+                        cpel.append({"id": entry["id"],
+                                     "idle": entry["idle"],
+                                     "deliveries": entry["deliveries"]})
+                consumers.append({"name": cname,
+                                  "seen_time": idle,
+                                  "active_time": idle,
+                                  "pel": cpel})
+            groups.append({"name": name,
+                           "last_delivered_id": last,
+                           "entries_read": state.get("entries_read"),
+                           "lag": _lag_after(stream, entries_added,
+                                             last,
+                                             state.get("entries_upto")),
+                           "pel": pel,
+                           "consumers": consumers})
+        return {"length": len(entries),
+                "last_generated_id": (stream["last"]
+                                      if stream["last"] is not None
+                                      else "0-0"),
+                "entries_added": entries_added,
+                "max_deleted_entry_id": stream.get(
+                    "max_deleted_entry_id", "0-0"),
+                "entries": [[eid, dict(fields)]
+                            for eid, fields in shown],
+                "groups": groups}
+
     def xinfo_groups(self, key: str) -> list[dict]:
         """The consumer groups on the stream at ``key`` — Redis
         XINFO GROUPS: one dict per group, sorted by group name,

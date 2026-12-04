@@ -1999,7 +1999,8 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
-    def xinfo_stream(self, key: str) -> dict:
+    def xinfo_stream(self, key: str, full: bool = False,
+                     count: int | None = None) -> dict:
         """Ask for the stream at ``key`` itself, Redis XINFO STREAM:
         the reply carries ``length`` — the number of entries —
         ``last_generated_id`` — the top ID, "0-0" when the stream
@@ -2010,16 +2011,36 @@ class Session:
         the ID of the last entry a trim or delete took, "0-0"
         when nothing was ever deleted — and ``first_entry`` /
         ``last_entry`` — the [id, {field: value}] pairs at the
-        ends of the stream, None when it holds no entries. A
-        missing key is a client error — not an empty report — and
-        a plain string value is one too. A bad key never goes on
-        the wire and returns the server's error shape instead. It
-        rides the same ReadIndex path as ``get``, so it carries
-        the same session watermark and advances the read watermark
-        from the reply's ``read_index`` exactly the same way: a
-        report queried after your own xadd counts the entry that
-        xadd appended, and a later read never goes backwards past
-        it."""
+        ends of the stream, None when it holds no entries. With
+        ``full`` — since v0.92.0, Redis XINFO STREAM FULL — the
+        reply carries the summary fields plus ``entries`` — every
+        entry still in the stream as [id, {field: value}] pairs,
+        at most ``count`` of them when a count is given — and
+        ``groups`` — one dict per group, sorted by group name,
+        each with ``name``, ``last_delivered_id``,
+        ``entries_read``, ``lag``, ``pel`` — the group's pending
+        entries in ID order, each with ``id``, ``consumer``,
+        ``idle`` and ``deliveries`` — and ``consumers`` — one
+        dict per consumer, each with ``name``, ``seen_time`` and
+        ``active_time`` — the milliseconds since that consumer
+        was last handed an entry, the same measurement twice,
+        since a delivery is the only interaction this store
+        records — and ``pel`` — that consumer's pending entries.
+        A missing key is a client error — not an empty report —
+        and a plain string value is one too. A bad count never
+        goes on the wire and returns the server's error shape
+        instead. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a report queried after your own xadd counts
+        the entry that xadd appended, and a later read never goes
+        backwards past it."""
+        if count is not None and (
+                not isinstance(count, int) or isinstance(count, bool)
+                or count < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "xinfo count must be a non-negative "
+                             "integer"}
         if self.last_read_index > self.last_write_index:
             min_index = self.last_read_index
             term = self.last_read_term
@@ -2031,6 +2052,10 @@ class Session:
                      "client_id": self.client_id,
                      "min_commit_index": min_index,
                      "session_term": term}
+        if full:
+            msg["full"] = True
+        if count is not None:
+            msg["count"] = count
         resp = request(self.node_addr, msg, pool=self._pooled)
         if (resp.get("status") == "ok"
                 and resp.get("read_index") is not None):
@@ -5301,6 +5326,7 @@ def xpending_entries(node_addr: tuple[str, int], key: str, group: str,
 
 
 def xinfo_stream(node_addr: tuple[str, int], key: str,
+                 full: bool = False, count: int | None = None,
                  timeout: float = 12.0) -> dict:
     """Ask for the stream at ``key`` itself, following leader
     redirects like ``request`` — Redis XINFO STREAM.
@@ -5318,11 +5344,29 @@ def xinfo_stream(node_addr: tuple[str, int], key: str,
     deleted — and ``first_entry`` / ``last_entry`` — the [id,
     {field: value}] pairs at the ends of the stream, None when it
     holds no entries — plus the ``read_index`` / ``read_term``
-    they were measured at). A missing key is a client error, not
-    an empty report, and a plain string value is one too."""
-    return request(node_addr, {"type": "client", "op": "xinfo",
-                               "sub": "STREAM", "key": key},
-                   timeout=timeout)
+    they were measured at). With ``full`` — since v0.92.0, Redis
+    XINFO STREAM FULL — the reply carries the summary fields plus
+    ``entries`` — every entry still in the stream, at most
+    ``count`` of them when a count is given — and ``groups`` —
+    one dict per group with ``name``, ``last_delivered_id``,
+    ``entries_read``, ``lag``, ``pel`` and ``consumers`` with
+    their pending lists. A missing key is a client error, not
+    an empty report, and a plain string value is one too. A bad
+    count never goes on the wire and returns the server's error
+    shape instead."""
+    if count is not None and (
+            not isinstance(count, int) or isinstance(count, bool)
+            or count < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "xinfo count must be a non-negative "
+                         "integer"}
+    msg: dict = {"type": "client", "op": "xinfo",
+                 "sub": "STREAM", "key": key}
+    if full:
+        msg["full"] = True
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
 
 
 def xinfo_groups(node_addr: tuple[str, int], key: str,
@@ -6754,9 +6798,12 @@ def main(argv: list[str] | None = None) -> int:
         "xinfo",
         help="print stream introspection as JSON: STREAM reports "
              "the stream itself ({length, last_generated_id, "
-             "groups, first_entry, last_entry}), GROUPS one dict "
-             "per consumer group, CONSUMERS one dict per consumer "
-             "of the group")
+             "groups, first_entry, last_entry}), or with --full "
+             "the whole stream ({length, last_generated_id, "
+             "entries_added, max_deleted_entry_id, entries, "
+             "groups} with each group's pel and consumers), "
+             "GROUPS one dict per consumer group, CONSUMERS one "
+             "dict per consumer of the group")
     p_xinfo.add_argument("sub", choices=["STREAM", "GROUPS",
                                          "CONSUMERS"],
                          help="which report: STREAM, GROUPS, or "
@@ -6764,6 +6811,13 @@ def main(argv: list[str] | None = None) -> int:
     p_xinfo.add_argument("key")
     p_xinfo.add_argument("group", nargs="?",
                          help="consumer group, for CONSUMERS only")
+    p_xinfo.add_argument("--full", action="store_true",
+                         help="STREAM only: report the whole stream "
+                              "— its entries and its groups with "
+                              "their pending lists and consumers")
+    p_xinfo.add_argument("--count", type=int, default=None,
+                         help="STREAM --full only: at most this many "
+                              "entries in the report")
     p_pfadd = sub.add_parser(
         "pfadd",
         help="add elements to the HyperLogLog at key and print 1 "
@@ -7267,6 +7321,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.group is None:
                 parser.error("xinfo CONSUMERS takes a group")
             msg["group"] = args.group
+        if args.sub == "STREAM":
+            if args.full:
+                msg["full"] = True
+            if args.count is not None:
+                msg["count"] = args.count
+        elif args.full or args.count is not None:
+            parser.error("xinfo --full / --count are only for STREAM")
     if op == "pfadd":
         msg["elements"] = args.elements
     if op == "hset":
@@ -7436,6 +7497,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(resp.get("groups")))
             elif args.sub == "CONSUMERS":
                 print(json.dumps(resp.get("consumers")))
+            elif args.full:
+                print(json.dumps({
+                    "length": resp.get("length"),
+                    "last_generated_id":
+                        resp.get("last_generated_id"),
+                    "entries_added": resp.get("entries_added"),
+                    "max_deleted_entry_id":
+                        resp.get("max_deleted_entry_id"),
+                    "entries": resp.get("entries"),
+                    "groups": resp.get("groups")}))
             else:
                 print(json.dumps({
                     "length": resp.get("length"),

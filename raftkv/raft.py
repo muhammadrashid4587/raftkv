@@ -2917,7 +2917,10 @@ class RaftNode:
         if op == "xinfo":
             # Stream introspection: XINFO STREAM (the stream
             # itself: length, top ID, group count, first / last
-            # entry), XINFO GROUPS (one dict per consumer group:
+            # entry — or with FULL the whole stream: the summary
+            # fields plus every entry still in it and the groups
+            # with their pending lists and consumers), XINFO
+            # GROUPS (one dict per consumer group:
             # last delivery, entries-read, lag, pending), or
             # XINFO CONSUMERS (one dict per consumer of one group:
             # pending count, idle time). It rides the same
@@ -2953,12 +2956,28 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "xinfo group must be a non-empty "
                                  "string"}
+            full = msg.get("full", False)
+            if not isinstance(full, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "xinfo full must be a boolean"}
+            if full and sub.upper() != "STREAM":
+                return {"type": "client_response", "status": "error",
+                        "error": "xinfo full is only for STREAM"}
+            count = msg.get("count")
+            if count is not None and (
+                    not isinstance(count, int)
+                    or isinstance(count, bool) or count < 0):
+                return {"type": "client_response", "status": "error",
+                        "error": "xinfo count must be a non-negative "
+                                 "integer"}
             min_index, session_term, error = self._parse_read_params(msg)
             if error is not None:
                 return error
             return self._serve_read(xinfo_key=msg.get("key"),
                                     xinfo_sub=sub.upper(),
                                     xinfo_group=group,
+                                    xinfo_full=full,
+                                    xinfo_count=count,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -5904,6 +5923,8 @@ class RaftNode:
                     xinfo_key: str | None = None,
                     xinfo_sub: str = "STREAM",
                     xinfo_group: str | None = None,
+                    xinfo_full: bool = False,
+                    xinfo_count: int | None = None,
                     scan_prefix: str | None = None,
                     scan_limit: int = MAX_KEYS_SCAN,
                     scan_start_after: str | None = None) -> dict:
@@ -6093,7 +6114,10 @@ class RaftNode:
         ``xinfo_key`` serves stream introspection instead —
         ``xinfo_sub`` naming which: STREAM reports the stream
         itself (``length``, ``last_generated_id``, ``groups``
-        the group count, ``first_entry`` / ``last_entry``),
+        the group count, ``first_entry`` / ``last_entry``), or
+        with ``xinfo_full`` the whole stream — the summary fields
+        plus ``entries`` (at most ``xinfo_count`` of them) and
+        ``groups`` with their pending lists and consumers —
         GROUPS reports one dict per consumer group
         (``name``, ``last_delivered_id``, ``entries_read``,
         ``lag``, ``pending``), and CONSUMERS reports one dict per
@@ -6540,6 +6564,10 @@ class RaftNode:
                                 self.sm.xinfo_consumers(
                                     xinfo_key, xinfo_group,
                                     int(time.time() * 1000))}
+                    if xinfo_full:
+                        return self.sm.xinfo_stream_full(
+                            xinfo_key, count=xinfo_count,
+                            now_ms=int(time.time() * 1000))
                     return self.sm.xinfo_stream(xinfo_key)
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}

@@ -720,6 +720,114 @@ class TestXInfoStore(unittest.TestCase):
             loaded.xinfo_consumers("s", "g", 1700000003000),
             [{"name": "c1", "pending": 2, "idle": 3000, "lag": 1}])
 
+    def test_full_reports_entries_groups_and_pending(self):
+        """XINFO STREAM FULL (since v0.92.0) reports the summary
+        fields plus every entry still in the stream and the group
+        with its pending list and its consumer: the seeded store
+        has three entries, group g handed the first two to c1 at
+        a fixed millisecond, so the full report lists all three
+        entries, the group's pel with both pending entries —
+        consumer c1, idle 3000ms at the queried now, one delivery
+        each — and c1 with seen-time and active-time both 3000,
+        since a delivery is the only interaction this store
+        records, and its own pel with the same two entries."""
+        store = _seed_store()
+        self.assertEqual(store.xinfo_stream_full(
+            "s", now_ms=1700000003000), {
+                "length": 3,
+                "last_generated_id": "101-0",
+                "entries_added": 3,
+                "max_deleted_entry_id": "0-0",
+                "entries": [["100-5", {"a": "100-5"}],
+                            ["100-6", {"a": "100-6"}],
+                            ["101-0", {"a": "101-0"}]],
+                "groups": [{
+                    "name": "g",
+                    "last_delivered_id": "100-6",
+                    "entries_read": None,
+                    "lag": 1,
+                    "pel": [{"id": "100-5", "consumer": "c1",
+                             "idle": 3000, "deliveries": 1},
+                            {"id": "100-6", "consumer": "c1",
+                             "idle": 3000, "deliveries": 1}],
+                    "consumers": [{
+                        "name": "c1",
+                        "seen_time": 3000,
+                        "active_time": 3000,
+                        "pel": [{"id": "100-5", "idle": 3000,
+                                 "deliveries": 1},
+                                {"id": "100-6", "idle": 3000,
+                                 "deliveries": 1}]}]}]})
+
+    def test_full_count_caps_entries_only(self):
+        """COUNT caps the entries in a FULL report — two of three
+        with count 2, none with count 0 — while the groups ride
+        whole, like Redis's COUNT."""
+        store = _seed_store()
+        report = store.xinfo_stream_full("s", now_ms=1700000003000,
+                                         count=2)
+        self.assertEqual(report["length"], 3, report)
+        self.assertEqual(report["entries"],
+                         [["100-5", {"a": "100-5"}],
+                          ["100-6", {"a": "100-6"}]], report)
+        self.assertEqual(len(report["groups"]), 1, report)
+        self.assertEqual(len(report["groups"][0]["pel"]), 2, report)
+        report = store.xinfo_stream_full("s", now_ms=1700000003000,
+                                         count=0)
+        self.assertEqual(report["entries"], [], report)
+        self.assertEqual(len(report["groups"]), 1, report)
+
+    def test_full_empty_stream_and_errors(self):
+        """A FULL report on a stream created with MKSTREAM and no
+        entries yet lists no entries and its one group with an
+        empty pending list and no consumers — and a missing key,
+        a plain string value, and a bad count are the same
+        errors the summary form raises."""
+        store = KVStore()
+        store.apply({"op": "xgroup_create", "key": "s",
+                     "group": "g", "start_id": "$", "mkstream": True})
+        self.assertEqual(store.xinfo_stream_full(
+            "s", now_ms=1700000003000), {
+                "length": 0,
+                "last_generated_id": "0-0",
+                "entries_added": 0,
+                "max_deleted_entry_id": "0-0",
+                "entries": [],
+                "groups": [{"name": "g",
+                            "last_delivered_id": None,
+                            "entries_read": None,
+                            "lag": 0,
+                            "pel": [],
+                            "consumers": []}]})
+        with self.assertRaises(ValueError):
+            store.xinfo_stream_full("nope", now_ms=1700000003000)
+        store.apply({"op": "set", "key": "plain", "value": "x"})
+        with self.assertRaises(TypeError):
+            store.xinfo_stream_full("plain", now_ms=1700000003000)
+        with self.assertRaises(ValueError):
+            store.xinfo_stream_full("s", now_ms=1700000003000,
+                                    count=-1)
+        with self.assertRaises(ValueError):
+            store.xinfo_stream_full("s", now_ms=1700000003000,
+                                    count=True)
+
+    def test_full_ack_shrinks_the_pending_lists(self):
+        """An ack drops the entry from the group's pel and from
+        the consumer's pel, while the entries and the consumer
+        listing stay: the consumer still holds nothing pending,
+        but it was handed an entry, so it is still listed."""
+        store = _seed_store()
+        store.apply({"op": "xack", "key": "s", "group": "g",
+                     "ids": ["100-5"]})
+        report = store.xinfo_stream_full("s", now_ms=1700000003000)
+        group = report["groups"][0]
+        self.assertEqual([e["id"] for e in group["pel"]],
+                         ["100-6"], report)
+        self.assertEqual(group["consumers"][0]["pel"],
+                         [{"id": "100-6", "idle": 3000,
+                           "deliveries": 1}], report)
+        self.assertEqual(len(report["entries"]), 3, report)
+
 
 class TestXInfoCluster(unittest.TestCase):
     def test_full_flow_reports_replicate(self):
@@ -1324,6 +1432,147 @@ class TestXInfoCluster(unittest.TestCase):
                 rc = client_main(["--node", node, "xinfo", "STREAM",
                                   "nope"])
             self.assertEqual(rc, 1, out.getvalue())
+        finally:
+            cluster.stop_all()
+
+    def test_full_reports_replicate(self):
+        """XINFO STREAM FULL rides the ReadIndex path, so the
+        Session method reports the whole stream — its entries and
+        its group with the pending list and the consumers — and
+        every node agrees on it once the deliveries have
+        replicated; COUNT caps the entries the Session sees, and
+        a bad count is an error, not a request."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for entry_id in ("100-5", "100-6", "101-0"):
+                resp = xadd(addr, pairs=(("a", entry_id),),
+                            id=entry_id)
+                self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xgroup_create(addr, start_id="0")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            resp = xreadgroup(addr, consumer="c1", count=2)
+            self.assertEqual([e[0] for e in resp.get("entries")],
+                             ["100-5", "100-6"])
+            resp = xreadgroup(addr, consumer="c2")
+            self.assertEqual([e[0] for e in resp.get("entries")],
+                             ["101-0"])
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "events",
+                                 cluster.nodes[leader.id].sm.get(
+                                     "events")))
+                report = cluster.nodes[node_id].sm.xinfo_stream_full(
+                    "events", now_ms=int(time.time() * 1000))
+                self.assertEqual(report["length"], 3, report)
+                self.assertEqual(
+                    [e[0] for e in report["entries"]],
+                    ["100-5", "100-6", "101-0"], report)
+                self.assertEqual(len(report["groups"]), 1, report)
+                group = report["groups"][0]
+                self.assertEqual(group["name"], "workers", report)
+                self.assertEqual(group["last_delivered_id"], "101-0",
+                                 report)
+                self.assertEqual(group["lag"], 0, report)
+                self.assertEqual(
+                    [(e["id"], e["consumer"])
+                     for e in group["pel"]],
+                    [("100-5", "c1"), ("100-6", "c1"),
+                     ("101-0", "c2")], report)
+                for entry in group["pel"]:
+                    self.assertIsInstance(entry["idle"], int, report)
+                    self.assertGreaterEqual(entry["idle"], 0, report)
+                    self.assertEqual(entry["deliveries"], 1, report)
+                self.assertEqual(
+                    [(c["name"],
+                      [e["id"] for e in c["pel"]])
+                     for c in group["consumers"]],
+                    [("c1", ["100-5", "100-6"]), ("c2", ["101-0"])],
+                    report)
+                for consumer in group["consumers"]:
+                    self.assertIsInstance(consumer["seen_time"], int,
+                                          report)
+                    self.assertEqual(consumer["seen_time"],
+                                     consumer["active_time"], report)
+            session = Session(addr)
+            resp = session.xinfo_stream("events", full=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("length"), 3, resp)
+            self.assertEqual(
+                [e[0] for e in resp.get("entries")],
+                ["100-5", "100-6", "101-0"], resp)
+            self.assertEqual(
+                [e["id"] for e in resp.get("groups")[0]["pel"]],
+                ["100-5", "100-6", "101-0"], resp)
+            resp = session.xinfo_stream("events", full=True, count=1)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("entries"),
+                             [["100-5", {"a": "100-5"}]], resp)
+            self.assertEqual(len(resp.get("groups")[0]["pel"]), 3,
+                             resp)
+            resp = session.xinfo_stream("events", full=True, count=-1)
+            self.assertEqual(resp.get("status"), "error", resp)
+            # The plain summary form is unchanged by the FULL flag.
+            resp = session.xinfo_stream("events")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertNotIn("entries", resp, resp)
+            self.assertEqual(resp.get("first_entry"),
+                             ["100-5", {"a": "100-5"}], resp)
+        finally:
+            cluster.stop_all()
+
+    def test_full_cli(self):
+        """The CLI prints a FULL report as JSON with --full, and
+        --count caps the entries it prints."""
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            node = f"{addr[0]}:{addr[1]}"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xadd", "events",
+                                  "100-5", "a", "1"])
+            self.assertEqual(rc, 0, out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xgroup_create",
+                                  "events", "workers", "0"])
+            self.assertEqual(rc, 0, out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xreadgroup",
+                                  "events", "workers", "c1"])
+            self.assertEqual(rc, 0, out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xinfo", "STREAM",
+                                  "events", "--full"])
+            self.assertEqual(rc, 0, out.getvalue())
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["length"], 1, report)
+            self.assertEqual(report["entries"],
+                             [["100-5", {"a": "1"}]], report)
+            self.assertEqual(report["groups"][0]["name"], "workers",
+                             report)
+            self.assertEqual(
+                [e["id"] for e in report["groups"][0]["pel"]],
+                ["100-5"], report)
+            self.assertEqual(
+                report["groups"][0]["consumers"][0]["name"], "c1",
+                report)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = client_main(["--node", node, "xinfo", "STREAM",
+                                  "events", "--full", "--count", "0"])
+            self.assertEqual(rc, 0, out.getvalue())
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["entries"], [], report)
+            self.assertEqual(len(report["groups"][0]["pel"]), 1,
+                             report)
         finally:
             cluster.stop_all()
 

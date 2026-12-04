@@ -1406,6 +1406,39 @@ logic and the failure handling, not the key-value API on top.
   still present; and a stream created before v0.88.0 reports
   `max-deleted-entry-id` "0-0" until its first delete after the
   upgrade, since the record starts from the deletions after it.
+- **Streams (XINFO STREAM FULL)** — since v0.92.0 `xinfo STREAM key
+  --full [--count n]` (`Session.xinfo_stream(k, full=True, count=n)`,
+  `client.xinfo_stream(addr, k, full=True, count=n)`, and `xinfo
+  STREAM key --full [--count n]` on the CLI) is Redis XINFO STREAM
+  FULL: the summary fields of XINFO STREAM — `length`,
+  `last_generated_id`, `entries_added`, `max_deleted_entry_id` —
+  plus `entries`, every entry still in the stream as [id, {field:
+  value}] pairs in ID order, at most `count` of them when a count
+  is given, and `groups`, one dict per group, sorted by group name,
+  carrying the XINFO GROUPS fields (`name`, `last_delivered_id`,
+  `entries_read`, `lag`) plus `pel`, the group's pending entries in
+  ID order, each with `id`, `consumer`, `idle` — the milliseconds
+  since it was last delivered, None when it was never delivered
+  through a delivery this version stamped — and `deliveries`, and
+  `consumers`, one dict per consumer, sorted by consumer name,
+  carrying `name`, `seen_time` and `active_time` — the milliseconds
+  since that consumer was last handed an entry — and `pel`, that
+  consumer's pending entries in ID order, each with `id`, `idle`
+  and `deliveries`. The count caps the entries only: the groups
+  ride whole, like Redis's COUNT. The two consumer times are the
+  same measurement, honestly: this store records a delivery as the
+  consumer's only interaction, stamping `last_seen_ms` on delivery
+  and on nothing else, so there is no second clock to report — a
+  consumer that only ever polled an empty group is not listed at
+  all, like in XINFO CONSUMERS. All three reports ride the same
+  ReadIndex path as a `get`, so a FULL report is exactly as
+  linearizable, and a missing key, a plain string value, or a bad
+  count fails the same way the summary form does. The honest
+  limits are the same growth as xadd — the whole stream is one
+  blob, so a FULL report still reads the blob whole — and the
+  scope: there is no radix tree, so no `radix-tree-keys` /
+  `radix-tree-nodes`, and the lag and idle rules are the same ones
+  the summary and per-group forms carry.
 - **HyperLogLog** — since v0.47.0 `pfadd key element [element ...]`
   (`Session.pfadd(k, *elements)`, `client.pfadd(addr, k, *elements)`,
   `pfadd key element ...` on the CLI) adds elements to the
@@ -5341,3 +5374,45 @@ entries left in `log.jsonl` are dropped by their index on reload.
   introspection form reporting the stream's entries and its groups
   with their pending lists — the one XINFO form this store cannot
   report yet, since XINFO STREAM reports the summary fields only.
+- **Streams (XINFO STREAM FULL)** — done in v0.92.0, Dec 4, 2026:
+  `xinfo STREAM key --full [--count n]` is Redis XINFO STREAM
+  FULL — the summary fields plus `entries`, every entry still in
+  the stream as [id, {field: value}] pairs, at most `count` of
+  them when a count is given, and `groups`, one dict per group
+  with the XINFO GROUPS fields plus `pel`, the group's pending
+  entries in ID order with `id`, `consumer`, `idle` and
+  `deliveries`, and `consumers`, one dict per consumer with
+  `name`, `seen_time` and `active_time` — the same measurement
+  twice, since a delivery is the only interaction this store
+  records — and `pel`, that consumer's pending entries. The
+  count caps the entries only; the groups ride whole, like
+  Redis's COUNT. It rides the same ReadIndex path as a `get`,
+  so it is exactly as linearizable, and it is exposed as
+  `Session.xinfo_stream(k, full=True, count=n)`,
+  `client.xinfo_stream(addr, k, full=True, count=n)`, and
+  `xinfo STREAM key --full [--count n]` on the CLI.
+  `tests/test_xinfo.py` proves it: store-level the full report
+  on a seeded stream — three entries, a group with two pending
+  handed to one consumer — the COUNT cap leaving the groups
+  whole, an empty MKSTREAM stream with an empty pel and no
+  consumers, the missing-key / wrongtype / bad-count errors, and
+  an ack shrinking both pending lists; and cluster-level the
+  report replicating to every node, the Session method with and
+  without COUNT, and the CLI with `--full` and `--count 0`.
+  The honest limits are the same growth as xadd — the whole
+  stream is one blob, so a FULL report still reads the blob
+  whole — and the scope: there is no radix tree, so no
+  `radix-tree-keys` / `radix-tree-nodes`.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: XINFO is now complete in all four
+  forms (STREAM, GROUPS, CONSUMERS, FULL), and the stream surface
+  is otherwise covered too (XADD with inline trim and NOMKSTREAM,
+  XRANGE / XREVRANGE, XTRIM with KEEPREF / DELREF / ACKED, XDEL,
+  XREADGROUP with BLOCK / NOACK / CLAIM, XAUTOCLAIM, XPENDING,
+  XGROUP CREATE / SETID / DESTROY / DELCONSUMER /
+  CREATECONSUMER), so the next real thing is a Raft surface:
+  a non-voting learner — a server that catches up through
+  replication and serves stale reads but never votes or stands
+  for election, so a new node can warm up before it joins the
+  voting config.
