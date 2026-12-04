@@ -1366,8 +1366,15 @@ class RaftNode:
             old, new = set(self.config), set(self._joint_new)
             added, removed = new - old, old - new
             if len(added) == 1 and not removed:
-                pending = {"op": "add_server",
-                           "server_id": sorted(added)[0],
+                added_id = sorted(added)[0]
+                # A server the joint phase adds that is still a
+                # learner is being promoted, not added fresh: the
+                # joint entry (which named the op) has been compacted
+                # away, so the learner set is the only record left.
+                op = ("promote_learner" if added_id in self.learners
+                      else "add_server")
+                pending = {"op": op,
+                           "server_id": added_id,
                            "joint_index": None, "final_index": None}
             elif len(removed) == 1 and not added:
                 pending = {"op": "remove_server",
@@ -2875,7 +2882,8 @@ class RaftNode:
     def _on_client(self, msg: dict) -> dict:
         op = msg.get("op")
         if op in ("add_server", "remove_server",
-                  "add_learner", "remove_learner"):
+                  "add_learner", "remove_learner",
+                  "promote_learner"):
             return self._on_membership_request(msg)
         if op == "mget":
             if self._is_removed():
@@ -5532,7 +5540,7 @@ class RaftNode:
     # ------------------------------------------------------------------
     def _on_membership_request(self, msg: dict) -> dict:
         """Handle a client add_server / remove_server / add_learner /
-        remove_learner request.
+        remove_learner / promote_learner request.
 
         Only the leader drives a change, and only one voting change at
         a time (see _membership_change_in_progress). An add first
@@ -5542,9 +5550,14 @@ class RaftNode:
         joint_config entry (C-old,new), then a final_config entry
         (C-new). A learner add is simpler — a learner is not a voting
         change, so it needs no joint consensus and no in-flight flag:
-        catch it up, then commit one add_learner entry. A leader that
-        removes itself steps down as soon as the final entry commits
-        (in _apply_config_entry). Runs on a connection thread; the
+        catch it up, then commit one add_learner entry. A promotion
+        is a voting change with the catch-up already done: the learner
+        has been replicating all along, so the leader only waits for
+        its match_index to reach the log end and then runs the same
+        two-phase change, with no remove-learner and no second
+        catch-up (see _promote_learner). A leader that removes
+        itself steps down as soon as the final entry commits (in
+        _apply_config_entry). Runs on a connection thread; the
         catch-up and commit waits happen outside the lock.
         """
         op = msg.get("op")
@@ -5579,6 +5592,18 @@ class RaftNode:
                 if server_id not in self.learners:
                     return {"type": "client_response", "status": "error",
                             "error": f"{server_id} is not a learner"}
+            elif op == "promote_learner":
+                if self._membership_change_in_progress():
+                    return {"type": "client_response", "status": "error",
+                            "error": "a membership change is already in progress"}
+                if server_id in self.config:
+                    return {"type": "client_response", "status": "error",
+                            "error": f"{server_id} is already a member"}
+                if server_id not in self.learners:
+                    return {"type": "client_response", "status": "error",
+                            "error": f"{server_id} is not a learner"}
+                self._membership_change = {
+                    "op": op, "server_id": server_id, "index": None}
             else:
                 if self._membership_change_in_progress():
                     return {"type": "client_response", "status": "error",
@@ -5619,6 +5644,8 @@ class RaftNode:
                 return self._add_learner(server_id, (addr[0], int(addr[1])))
             if op == "remove_learner":
                 return self._remove_learner(server_id)
+            if op == "promote_learner":
+                return self._promote_learner(server_id)
             return self._remove_server(server_id)
         finally:
             with self.lock:
@@ -5730,6 +5757,74 @@ class RaftNode:
         so it learns it is out. Caller holds no lock."""
         return self._submit_config_entry(
             {"op": "remove_learner", "server_id": server_id})
+
+    def _promote_learner(self, server_id: str) -> dict:
+        """Promote a caught-up learner to a voter, in one joint
+        transition. Caller holds no lock (the flag is already set).
+
+        The learner has been replicating all along, so there is no
+        second catch-up from index 1 and no remove-learner first:
+        wait only until its match_index reaches the log end, then run
+        the same two-phase change an add_server runs
+        (_submit_joint_change with change_op "promote_learner"), and
+        the final_config entry moves it out of the learner set and
+        into the voting config atomically (see _apply_config_entry).
+        A learner that never catches up — it is down, or partitioned
+        — fails here and stays a learner: its peer state is left
+        alone, so replication to it resumes on its own and the
+        promotion can be retried. A remove_learner that lands while
+        the wait runs is re-checked just before the joint entry is
+        submitted, so the promotion does not resurrect a learner
+        that was just removed.
+        """
+        with self.lock:
+            target = self._last_log_index()
+            if server_id not in self.learners:
+                return {"type": "client_response", "status": "error",
+                        "error": f"{server_id} is not a learner"}
+            if self.learners[server_id] is None:
+                # A learner with no recorded address cannot join the
+                # voting config: C-new needs an address to replicate
+                # to. Only a hand-built entry can produce this; the
+                # wire path always records one.
+                return {"type": "client_response", "status": "error",
+                        "error": f"{server_id} has no recorded address"}
+            if server_id not in self.next_index:
+                # A leader that inherited this learner (e.g. through
+                # a restart) has no replication state for it yet:
+                # start it from 1 like a fresh catch-up peer instead
+                # of assuming it is caught up. A learner that already
+                # has state keeps it — this never clobbers progress.
+                self._init_peer_state(server_id, 1)
+        # Drive replication to the learner right away instead of
+        # waiting for the next heartbeat; heartbeats keep driving it
+        # afterwards through _send_heartbeats.
+        threading.Thread(target=self._replicate_to_peer, args=(server_id,),
+                         daemon=True).start()
+        deadline = time.monotonic() + self.membership_catchup_timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.role != "leader":
+                    return {"type": "client_response", "status": "error",
+                            "error": "lost leadership while promoting learner"}
+                if self.match_index.get(server_id, 0) >= target:
+                    break
+            time.sleep(0.02)
+        else:
+            return {"type": "client_response", "status": "error",
+                    "error": f"{server_id} did not catch up in time"}
+        # Still a learner? A remove_learner that committed during the
+        # wait took it out of the set; promoting it now would undo a
+        # removal the cluster already agreed on.
+        with self.lock:
+            if server_id not in self.learners:
+                return {"type": "client_response", "status": "error",
+                        "error": f"{server_id} is not a learner"}
+            addr = self.learners[server_id]
+        # Caught up and still a learner: the two-phase change (joint
+        # entry, then final). The final entry pops it from the learner
+        # set as it adopts C-new, so the move is atomic.
+        return self._submit_joint_change("promote_learner", server_id, addr)
 
     def _remove_server(self, server_id: str) -> dict:
         """Remove one server: the two-phase change (joint entry, then
@@ -5853,7 +5948,7 @@ class RaftNode:
             if self.role != "leader":
                 return self._redirect()
             new_config = dict(self.config)
-            if change_op == "add_server":
+            if change_op in ("add_server", "promote_learner"):
                 new_config[server_id] = tuple(addr) if addr else None
             else:  # remove_server
                 new_config.pop(server_id, None)

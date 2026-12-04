@@ -31,6 +31,11 @@ def _remove_learner(addr, server_id):
                                  "server_id": server_id})
 
 
+def _promote_learner(addr, server_id):
+    return client_request(addr, {"type": "client", "op": "promote_learner",
+                                 "server_id": server_id})
+
+
 def _wait_for_learners(cluster, node_id, learners, timeout=5.0):
     """Poll a node's status until its learner set is ``learners``."""
     deadline = time.monotonic() + timeout
@@ -319,6 +324,179 @@ class TestAddLearner(unittest.TestCase):
                 cluster.wait_for_config(
                     "node4", ["node1", "node2", "node3"]),
                 "learner adopted the wrong voting config from a snapshot")
+        finally:
+            cluster.stop_all()
+
+
+class TestPromoteLearner(unittest.TestCase):
+    def test_promote_learner_joins_voting_config(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            for i in range(5):
+                self.assertEqual(
+                    _set(cluster.addrs[leader.id], f"k{i}", f"v{i}").get("status"),
+                    "ok")
+            node4 = cluster.add_node("node4")
+            self.assertEqual(
+                _add_learner(cluster.addrs[leader.id], "node4",
+                             cluster.addrs["node4"]).get("status"), "ok")
+            self.assertTrue(wait_for_key(node4, "k4", "v4"))
+            resp = _promote_learner(cluster.addrs[leader.id], "node4")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            # The promotion is one first-class joint transition, not
+            # a remove-learner plus an add-server: the leader's log
+            # holds a single joint entry naming the promotion, and
+            # no remove_learner entry for node4 at all.
+            joint = [e for e in leader.log
+                     if e["command"].get("op") == "joint_config"]
+            self.assertEqual(len(joint), 1, leader.log)
+            self.assertEqual(joint[0]["command"].get("change_op"),
+                             "promote_learner", joint[0])
+            self.assertEqual(
+                [e for e in leader.log
+                 if e["command"].get("op") == "remove_learner"], [])
+            # Every node now votes node4 and lists no learners, and
+            # a write after the promotion replicates to it as a voter.
+            for nid in ("node1", "node2", "node3", "node4"):
+                self.assertTrue(
+                    cluster.wait_for_config(
+                        nid, ["node1", "node2", "node3", "node4"]),
+                    f"{nid} config is not the 4-node config: "
+                    f"{cluster.status(nid).get('config')}")
+                self.assertTrue(
+                    _wait_for_learners(cluster, nid, []),
+                    f"{nid} still lists a learner: "
+                    f"{cluster.status(nid).get('membership')}")
+            self.assertEqual(
+                _set(cluster.addrs[leader.id], "after", "yes").get("status"),
+                "ok")
+            self.assertTrue(wait_for_key(node4, "after", "yes"))
+        finally:
+            cluster.stop_all()
+
+    def test_promoted_learner_votes(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            node4 = cluster.add_node("node4")
+            self.assertEqual(
+                _add_learner(cluster.addrs[leader.id], "node4",
+                             cluster.addrs["node4"]).get("status"), "ok")
+            self.assertEqual(
+                _promote_learner(cluster.addrs[leader.id], "node4").get("status"),
+                "ok")
+            self.assertTrue(cluster.wait_for_config(
+                "node4", ["node1", "node2", "node3", "node4"]))
+            # Kill the leader: a majority of the 4 voters is 3, so
+            # the three survivors must all vote for the candidate —
+            # if the promoted node could not vote, no leader could
+            # be elected at all.
+            cluster.stop_node(leader.id)
+            new_leader = cluster.wait_for_leader()
+            self.assertIn(new_leader.id,
+                          ("node1", "node2", "node3", "node4"))
+            self.assertEqual(
+                _set(cluster.addrs[new_leader.id], "k", "v").get("status"),
+                "ok")
+            self.assertTrue(wait_for_key(node4, "k", "v"))
+        finally:
+            cluster.stop_all()
+
+    def test_promote_rejects_non_learner(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            # A voting member is not a learner, and neither is a
+            # server that was never added.
+            resp = _promote_learner(cluster.addrs[leader.id], "node2")
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = _promote_learner(cluster.addrs[leader.id], "node5")
+            self.assertEqual(resp.get("status"), "error", resp)
+            node4 = cluster.add_node("node4")
+            self.assertEqual(
+                _add_learner(cluster.addrs[leader.id], "node4",
+                             cluster.addrs["node4"]).get("status"), "ok")
+            self.assertEqual(
+                _promote_learner(cluster.addrs[leader.id], "node4").get("status"),
+                "ok")
+            # Promoting it again is an error: it is a voter now.
+            resp = _promote_learner(cluster.addrs[leader.id], "node4")
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertTrue(cluster.wait_for_config(
+                "node1", ["node1", "node2", "node3", "node4"]))
+        finally:
+            cluster.stop_all()
+
+    def test_promote_down_learner_fails_and_learner_survives(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            node4 = cluster.add_node("node4")
+            self.assertEqual(
+                _add_learner(cluster.addrs[leader.id], "node4",
+                             cluster.addrs["node4"]).get("status"), "ok")
+            self.assertTrue(_wait_for_learners(cluster, "node4", ["node4"]))
+            # Stop the learner, then write past it: the promotion's
+            # catch-up target is past what it holds, so the promote
+            # times out — and the learner stays a learner, still
+            # replicating once it is back.
+            cluster.stop_node("node4")
+            self.assertEqual(
+                _set(cluster.addrs[leader.id], "past", "it").get("status"),
+                "ok")
+            resp = _promote_learner(cluster.addrs[leader.id], "node4")
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertIn("catch up", resp.get("error") or "", resp)
+            for nid in ("node1", "node2", "node3"):
+                self.assertTrue(
+                    _wait_for_learners(cluster, nid, ["node4"]),
+                    f"{nid} dropped the learner after a failed promote")
+                self.assertTrue(
+                    cluster.wait_for_config(
+                        nid, ["node1", "node2", "node3"]),
+                    f"{nid} config changed after a failed promote")
+            node4 = cluster.restart_node("node4")
+            self.assertTrue(wait_for_key(node4, "past", "it", timeout=10.0),
+                            "learner never caught up after restart")
+            self.assertEqual(
+                _promote_learner(cluster.addrs[leader.id], "node4").get("status"),
+                "ok")
+            self.assertTrue(cluster.wait_for_config(
+                "node4", ["node1", "node2", "node3", "node4"]))
+        finally:
+            cluster.stop_all()
+
+    def test_promoted_learner_survives_restart(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            self.assertEqual(
+                _set(cluster.addrs[leader.id], "k", "v").get("status"), "ok")
+            node4 = cluster.add_node("node4")
+            self.assertEqual(
+                _add_learner(cluster.addrs[leader.id], "node4",
+                             cluster.addrs["node4"]).get("status"), "ok")
+            self.assertEqual(
+                _promote_learner(cluster.addrs[leader.id], "node4").get("status"),
+                "ok")
+            self.assertTrue(cluster.wait_for_config(
+                "node4", ["node1", "node2", "node3", "node4"]))
+            # Restart the promoted node: it comes back a voter (the
+            # config is persisted), not a learner, and keeps serving.
+            cluster.stop_node("node4")
+            node4 = cluster.restart_node("node4")
+            self.assertTrue(cluster.wait_for_config(
+                "node4", ["node1", "node2", "node3", "node4"]),
+                "restarted node4 lost its voter status")
+            self.assertTrue(_wait_for_learners(cluster, "node4", []),
+                            "restarted node4 came back a learner")
+            self.assertTrue(wait_for_key(node4, "k", "v"))
         finally:
             cluster.stop_all()
 

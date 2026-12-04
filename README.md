@@ -5427,24 +5427,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   (`membership-status` prints them as `learners (non-voting)`).
   A learner add is not a voting change, so it needs no joint
   consensus and runs independently of voting membership changes;
-  a server that is a learner cannot be added as a voter until it
-  is removed as a learner first, and a server that becomes a
-  voter stops being a learner. `tests/test_learner.py` proves
-  it: the learner catches up and replicates, the voting config
-  stays three nodes, a learner's vote rounds are refused, a new
-  leader is elected from the voters alone after the old one dies,
-  a write with only the leader and the learner up times out
-  instead of committing, a stale read is served from the learner,
-  removal drops it everywhere and stops replication to it, and
-  restart and snapshot catch-up both keep it a learner. The
-  honest limit is the promotion: there is no learner-to-voter
-  step yet — warming a node up and then promoting it still takes
-  a remove-learner followed by an add-server, with the catch-up
-  run twice.
+  a server that is a learner cannot be added as a voter with
+  add-server until it is removed as a learner first — promotion
+  is the way a learner becomes a voter. `tests/test_learner.py`
+  proves it: the learner catches up and replicates, the voting
+  config stays three nodes, a learner's vote rounds are refused,
+  a new leader is elected from the voters alone after the old
+  one dies, a write with only the leader and the learner up
+  times out instead of committing, a stale read is served from
+  the learner, removal drops it everywhere and stops replication
+  to it, and restart and snapshot catch-up both keep it a
+  learner. Since v0.94.0 the promotion is a first-class step:
+  `promote-learner server_id` (`promote-learner` on the CLI, or
+  the `promote_learner` client op on the wire) moves a caught-up
+  learner into the voting config in one joint transition — no
+  remove-learner first and no second catch-up from index 1: the
+  learner has been replicating all along, so the leader only
+  waits for its match_index to reach the log end and then runs
+  the same two-phase change an add-server runs, with the joint
+  entry's change_op recorded as `promote_learner`, and the
+  final entry pops the server from the learner set as it adopts
+  C-new, so the move is atomic. A learner that is down or behind
+  fails the promote and stays a learner — its peer state is left
+  alone, so replication resumes on its own and the promotion can
+  be retried — and a remove-learner that lands during the wait
+  is re-checked before the joint entry is submitted, so a
+  promotion cannot resurrect a learner the cluster just removed.
+  The membership status reports the pending op as
+  `promote_learner` while the transition is in flight.
+  `tests/test_learner.py` proves it: the promotion is a single
+  joint entry (no remove_learner entry for the server), the
+  voting config grows to four and the learner set empties on
+  every node, the promoted node votes — killing the leader
+  leaves three survivors of four voters, and a new leader is
+  elected only because the promoted node votes — a non-learner
+  cannot be promoted, a down learner fails the promote and stays
+  a learner until it catches up, and a promoted node restarts
+  as a voter, not a learner.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: the learner's missing step is
-  promotion — a single joint transition that moves a caught-up
-  learner into the voting config without removing it and
-  re-adding it — or, on the data surface, the next Redis type
-  after streams and hashes: a sorted set.
+  by the next run — candidate: on the data surface, the next
+  Redis type after streams and hashes: a sorted set.

@@ -6948,6 +6948,12 @@ def main(argv: list[str] | None = None) -> int:
         "remove-learner",
         help="remove a learner from the cluster")
     p_remove_learner.add_argument("server_id")
+    p_promote_learner = sub.add_parser(
+        "promote-learner",
+        help="promote a caught-up learner to a voter in one joint "
+             "transition: no remove-learner and no second catch-up, "
+             "the learner moves into the voting config atomically")
+    p_promote_learner.add_argument("server_id")
     p_watch = sub.add_parser(
         "watch",
         help="long-poll for committed changes to a key (or key prefix): "
@@ -7077,6 +7083,8 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "remove_server":
         msg["server_id"] = args.server_id
     elif op == "remove_learner":
+        msg["server_id"] = args.server_id
+    elif op == "promote_learner":
         msg["server_id"] = args.server_id
     if op == "set":
         msg["value"] = args.value
