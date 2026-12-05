@@ -1937,6 +1937,38 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+                elif (op == "zincrby" and result is not None
+                        and result.get("status") == "ok"):
+                    # A successful zincrby fires like a set, with
+                    # the new (sorted-set blob) value: a failed
+                    # zincrby wrote nothing, so it fires nothing,
+                    # like a failed zadd — and an overflow failure
+                    # is a failed zincrby too.
+                    self.watch.notify(entry["command"]["key"],
+                                      self.sm.get(entry["command"]["key"]),
+                                      "set",
+                                      index=self.last_applied)
+                elif (op in ("zpopmin", "zpopmax") and result is not None
+                        and result.get("status") == "ok"
+                        and len(result.get(op, [])) > 0):
+                    # A zpopmin / zpopmax that popped members
+                    # fires like the change it made: a ``del``
+                    # when the last member took the key with it,
+                    # a ``set`` with the new (sorted-set blob)
+                    # value while members remain. One that popped
+                    # nothing — a missing key — changed nothing,
+                    # so it fires nothing, like a zrem — and a
+                    # failed one wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op == "hdel" and result is not None
                         and result.get("status") == "ok"
                         and result.get("hdel", 0) > 0):
@@ -2189,6 +2221,7 @@ class RaftNode:
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
+                           "zincrby", "zpopmin", "zpopmax",
                            "xadd", "xtrim", "xdel",
                            "xgroup_create",
                            "xreadgroup", "xreadgroup_multi", "xack",
@@ -2275,7 +2308,10 @@ class RaftNode:
         removed members, or wrongtype for a zrem; the count of
         removed members in a score range, or wrongtype for a
         zremrangebyscore; the count of removed members in a rank
-        range, or wrongtype for a zremrangebyrank; the entry
+        range, or wrongtype for a zremrangebyrank; the member's new
+        score, or wrongtype / overflow for a zincrby; the popped
+        [member, score] pairs, or wrongtype for a zpopmin /
+        zpopmax; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3271,7 +3307,8 @@ class RaftNode:
                       "hscan",
                       "geoadd", "geodist",
                       "zadd", "zrem", "zremrangebyscore",
-                      "zremrangebyrank", "zrange", "zrevrange",
+                      "zremrangebyrank", "zincrby", "zpopmin",
+                      "zpopmax", "zrange", "zrevrange",
                       "zscore",
                       "zrank", "zcard", "zrangebyscore",
                       "zrevrangebyscore", "zcount",
@@ -3298,7 +3335,8 @@ class RaftNode:
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
-                             "zremrangebyrank/zrange/zrevrange/zscore/"
+                             "zremrangebyrank/zincrby/zpopmin/"
+                             "zpopmax/zrange/zrevrange/zscore/"
                              "zrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/"
@@ -4480,6 +4518,44 @@ class RaftNode:
                                  "must be integers"}
             command["start"] = start
             command["stop"] = stop
+        if op == "zincrby":
+            # Add to one member's score: the member must be a
+            # string and the increment a finite number (an int
+            # counts, a bool is not one) — a missing member
+            # starts at 0 and a missing key is created, both
+            # decided at apply time, like a CAS, not here. The
+            # increment is normalized to float here, on the
+            # leader, before the entry is logged, so every node
+            # stores the same JSON number for it — the same
+            # fix-at-log-time as a zadd score.
+            member = msg.get("member")
+            increment = msg.get("increment", 1.0)
+            if not isinstance(member, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "zincrby member must be a string"}
+            if (not isinstance(increment, (int, float))
+                    or isinstance(increment, bool)
+                    or not math.isfinite(increment)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zincrby increment must be a "
+                                 "finite number"}
+            command["member"] = member
+            command["increment"] = float(increment)
+        if op in ("zpopmin", "zpopmax"):
+            # Remove and return the lowest- / highest-scored
+            # members: the count must be a positive integer (a
+            # bool is not one), default 1 — at most that many
+            # members go, fewer when the set holds fewer, and
+            # which members those are is decided at apply time,
+            # like a CAS, not here.
+            count = msg.get("count", 1)
+            if (not isinstance(count, int) or isinstance(count, bool)
+                    or count < 1):
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} count must be a positive "
+                                 "integer"}
+            command["count"] = count
         if op == "xadd":
             # Append one entry to a stream, Redis XADD: the pairs
             # must be a non-empty list of at most XADD_MAX_FIELDS

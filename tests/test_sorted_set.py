@@ -33,7 +33,13 @@ members whose scores fall in [min, max] and answers how many it
 removed; a zremrangebyrank deletes the members from start to
 stop inclusive, in score order, with the same negative-index and
 clamping rules as a zrange — and removing the last member deletes
-the key outright, like a zrem.
+the key outright, like a zrem. A zincrby adds to one member's
+score and answers the member's new score — a missing key is
+created as an empty sorted set and a missing member starts at 0.
+A zpopmin / zpopmax removes and returns the lowest- /
+highest-scored members as [member, score] pairs, at most count
+of them — and popping the last member deletes the key outright,
+like a zrem.
 """
 
 import threading
@@ -146,6 +152,39 @@ def zremrangebyrank(addr, key="board", start=0, stop=-1,
                     client_id=None, request_id=None):
     msg = {"type": "client", "op": "zremrangebyrank", "key": key,
            "start": start, "stop": stop}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zincrby(addr, key="board", member="alice", increment=1.0,
+            client_id=None, request_id=None):
+    msg = {"type": "client", "op": "zincrby", "key": key,
+           "member": member, "increment": increment}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zpopmin(addr, key="board", count=1, client_id=None,
+            request_id=None):
+    msg = {"type": "client", "op": "zpopmin", "key": key,
+           "count": count}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zpopmax(addr, key="board", count=1, client_id=None,
+            request_id=None):
+    msg = {"type": "client", "op": "zpopmax", "key": key,
+           "count": count}
     if client_id is not None:
         msg["client_id"] = client_id
     if request_id is not None:
@@ -814,6 +853,184 @@ class TestSortedSetStore(unittest.TestCase):
         self.assertEqual(store._expiry["b"], 15)
         self.assertEqual(store.expire_up_to(15), ["b"])
         self.assertIsNone(store.zscore("b", "alice"))
+
+    def test_zincrby_adds_to_score_and_creates_member(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        resp = store.apply({"op": "zincrby", "key": "b",
+                            "member": "alice", "increment": 2.5})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zincrby"), 3.5, resp)
+        self.assertEqual(store.zscore("b", "alice"), 3.5)
+        # A missing member starts at 0, so the first zincrby
+        # creates it at the increment — and a negative increment
+        # moves the score down, like Redis.
+        resp = store.apply({"op": "zincrby", "key": "b",
+                            "member": "carol", "increment": -1.0})
+        self.assertEqual(resp.get("zincrby"), -1.0, resp)
+        self.assertEqual(store.zscore("b", "carol"), -1.0)
+        # A missing key is created as an empty sorted set.
+        resp = store.apply({"op": "zincrby", "key": "new",
+                            "member": "alice", "increment": 4.0})
+        self.assertEqual(resp.get("zincrby"), 4.0, resp)
+        self.assertEqual(store.zscore("new", "alice"), 4.0)
+        # Scores round-trip with full repr precision, like a
+        # zadd score: 0.1 + 0.2 is not 0.3.
+        store.apply({"op": "zincrby", "key": "b",
+                     "member": "bob", "increment": 0.1})
+        resp = store.apply({"op": "zincrby", "key": "b",
+                            "member": "bob", "increment": 0.2})
+        self.assertEqual(resp.get("zincrby"), 2.0 + 0.1 + 0.2, resp)
+
+    def test_zincrby_overflow_fails_and_writes_nothing(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1e308]]})
+        resp = store.apply({"op": "zincrby", "key": "b",
+                            "member": "alice", "increment": 1e308})
+        self.assertEqual(resp.get("status"), "zincrby_failed", resp)
+        self.assertEqual(resp.get("reason"), "overflow", resp)
+        self.assertEqual(store.zscore("b", "alice"), 1e308)
+        self.assertEqual(store.zcard("b"), 1)
+
+    def test_zincrby_on_plain_string_fails_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        resp = store.apply({"op": "zincrby", "key": "b",
+                            "member": "alice", "increment": 1.0})
+        self.assertEqual(resp.get("status"), "zincrby_failed", resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("b"), "plain")
+
+    def test_zincrby_rejects_bad_increment(self):
+        store = KVStore()
+        for member, increment in ((42, 1.0), ("alice", "x"),
+                                  ("alice", True), ("alice", float("inf")),
+                                  ("alice", float("nan"))):
+            with self.assertRaises(ValueError,
+                                   msg=repr((member, increment))):
+                store.apply({"op": "zincrby", "key": "b",
+                             "member": member,
+                             "increment": increment})
+
+    def test_zincrby_keeps_ttl_deadline(self):
+        # A zincrby is an update, not a fresh set: the deadline
+        # survives it, like a zadd.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]},
+                    index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        store.apply({"op": "zincrby", "key": "b",
+                     "member": "alice", "increment": 1.0}, index=6)
+        self.assertEqual(store.zscore("b", "alice"), 2.0)
+        self.assertEqual(store._expiry["b"], 15)
+        self.assertEqual(store.expire_up_to(15), ["b"])
+        self.assertIsNone(store.zscore("b", "alice"))
+
+    def test_zpopmin_removes_lowest_members(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Score order is dan 0.5, alice 1.0, bob 2.0, carol 2.0.
+        resp = store.apply({"op": "zpopmin", "key": "b", "count": 2})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zpopmin"),
+                         [["dan", 0.5], ["alice", 1.0]], resp)
+        self.assertNotIn("deleted", resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["bob", "carol"])
+        # A count larger than the set pops everything that is
+        # left, and the last member deletes the key.
+        resp = store.apply({"op": "zpopmin", "key": "b", "count": 99})
+        self.assertEqual(resp.get("zpopmin"),
+                         [["bob", 2.0], ["carol", 2.0]], resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("b"), 0)
+
+    def test_zpopmax_removes_highest_members(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Highest first, and within the 2.0 tie the member name
+        # runs in reverse lexicographic order — carol before bob.
+        resp = store.apply({"op": "zpopmax", "key": "b", "count": 2})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zpopmax"),
+                         [["carol", 2.0], ["bob", 2.0]], resp)
+        self.assertNotIn("deleted", resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan", "alice"])
+        resp = store.apply({"op": "zpopmax", "key": "b"})
+        self.assertEqual(resp.get("zpopmax"), [["alice", 1.0]],
+                         resp)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan"])
+
+    def test_zpopmin_zpopmax_missing_key_is_noop(self):
+        store = KVStore()
+        for op in ("zpopmin", "zpopmax"):
+            resp = store.apply({"op": op, "key": "nope", "count": 3})
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get(op), [], resp)
+            self.assertNotIn("deleted", resp)
+        keys, _ = store.keys("")
+        self.assertNotIn("nope", keys)
+
+    def test_zpopmin_last_member_deletes_key(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]}, index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        resp = store.apply({"op": "zpopmin", "key": "b", "count": 1},
+                           index=6)
+        self.assertEqual(resp.get("zpopmin"), [["alice", 1.0]],
+                         resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertIsNone(store.get("b"))
+        keys, _ = store.keys("")
+        self.assertNotIn("b", keys)
+        # The deadline went with the key: nothing left to expire.
+        self.assertNotIn("b", store._expiry)
+        self.assertEqual(store.expire_up_to(15), [])
+
+    def test_zpopmin_zpopmax_on_plain_string_fails_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        for op in ("zpopmin", "zpopmax"):
+            resp = store.apply({"op": op, "key": "b", "count": 1})
+            self.assertEqual(resp.get("status"), f"{op}_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("b"), "plain")
+
+    def test_zpopmin_zpopmax_reject_bad_count(self):
+        store = KVStore()
+        for count in (0, -1, 1.5, "2", True, None):
+            for op in ("zpopmin", "zpopmax"):
+                with self.assertRaises(ValueError,
+                                       msg=repr((op, count))):
+                    store.apply({"op": op, "key": "b", "count": count})
+
+    def test_zpopmin_keeps_ttl_deadline(self):
+        # A pop that leaves members behind is an update, not a
+        # fresh set: the deadline survives it, like a zrem.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]},
+                    index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        store.apply({"op": "zpopmin", "key": "b", "count": 1},
+                    index=6)
+        self.assertEqual(store.zscore("b", "bob"), 2.0)
+        self.assertEqual(store._expiry["b"], 15)
+        self.assertEqual(store.expire_up_to(15), ["b"])
+        self.assertIsNone(store.zscore("b", "bob"))
 
     def test_zrem_zrank_zrevrange_survive_snapshot_load(self):
         # The blob is a plain string in _data, so a snapshot
@@ -1708,6 +1925,324 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 zrevrange(addr).get("members"), ["carol"])
             self.assertEqual(zcard(addr).get("zcard"), 1)
+        finally:
+            cluster.stop_all()
+
+
+    def test_zincrby_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0]]).get("zadd"), 3)
+            # A zincrby fires a ``set`` watch event with the new
+            # blob value.
+            t, slot = watch_in_thread(addr, "board", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zincrby(addr, member="alice", increment=2.5)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zincrby"), 3.5, resp)
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "set")
+            self.assertTrue(
+                events[0]["value"].startswith(ZSET_PREFIX))
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "board", ["bob", "carol", "alice"]))
+                self.assertEqual(node.sm.zscore("board", "alice"), 3.5)
+            # A missing member starts at 0.
+            resp = zincrby(addr, member="dan", increment=-1.0)
+            self.assertEqual(resp.get("zincrby"), -1.0, resp)
+            self.assertEqual(zscore(addr, member="dan")
+                             .get("score"), -1.0)
+            self.assertEqual(zcard(addr).get("zcard"), 4)
+        finally:
+            cluster.stop_all()
+
+    def test_zpopmin_zpopmax_succeed_and_replicate(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            # A pop that leaves members fires a ``set`` watch
+            # event with the new blob value.
+            t, slot = watch_in_thread(addr, "board", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zpopmin(addr, count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zpopmin"),
+                             [["dan", 0.5], ["alice", 1.0]], resp)
+            self.assertNotIn("deleted", resp)
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "set")
+            self.assertTrue(
+                events[0]["value"].startswith(ZSET_PREFIX))
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "board", ["bob", "carol"]))
+            # A pop that takes the last members fires a ``del``
+            # watch event and deletes the key outright.
+            t, slot = watch_in_thread(addr, "board", timeout=5.0)
+            time.sleep(0.3)
+            resp = zpopmax(addr, count=5)
+            self.assertEqual(resp.get("zpopmax"),
+                             [["carol", 2.0], ["bob", 2.0]], resp)
+            self.assertTrue(resp.get("deleted"))
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "del")
+            self.assertIsNone(events[0]["value"])
+            self.assertEqual(zcard(addr).get("zcard"), 0)
+            self.assertEqual(zrange(addr).get("members"), [])
+            # A pop on a missing key is a no-op answering [].
+            self.assertEqual(zpopmin(addr).get("zpopmin"), [])
+            self.assertEqual(zpopmax(addr).get("zpopmax"), [])
+        finally:
+            cluster.stop_all()
+
+    def test_zincrby_zpopmin_zpopmax_on_plain_string_fails(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            resp = zincrby(addr, member="alice", increment=1.0)
+            self.assertEqual(resp.get("status"), "zincrby_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            resp = zpopmin(addr)
+            self.assertEqual(resp.get("status"), "zpopmin_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            resp = zpopmax(addr)
+            self.assertEqual(resp.get("status"), "zpopmax_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            # An overflow zincrby fails without writing anything.
+            self.assertEqual(
+                zadd(addr, key="big",
+                     pairs=[["alice", 1e308]]).get("zadd"), 1)
+            resp = zincrby(addr, key="big", member="alice",
+                           increment=1e308)
+            self.assertEqual(resp.get("status"), "zincrby_failed", resp)
+            self.assertEqual(resp.get("reason"), "overflow", resp)
+            self.assertEqual(zscore(addr, key="big")
+                             .get("score"), 1e308)
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "board",
+                                 "plain"))
+        finally:
+            cluster.stop_all()
+
+    def test_zincrby_zpopmin_zpopmax_reject_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            resp = zincrby(addr, member="alice", increment="x")
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zincrby(addr, member="alice", increment=float("inf"))
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zincrby(addr, member=42, increment=1.0)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zpopmin(addr, count=0)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zpopmin(addr, count=1.5)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = zpopmax(addr, count="2")
+            self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zincrby_zpopmin_zpopmax_retry_returns_first(self):
+        # A retry with the same session id + request id returns
+        # the first attempt's score and pairs instead of adding
+        # or popping twice.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(zadd(addr).get("zadd"), 2)
+            first = zincrby(addr, member="alice", increment=2.0,
+                            client_id="s1", request_id="r1")
+            self.assertEqual(first.get("zincrby"), 3.5, first)
+            retry = zincrby(addr, member="alice", increment=2.0,
+                            client_id="s1", request_id="r1")
+            self.assertEqual(retry.get("zincrby"), 3.5, retry)
+            self.assertEqual(zscore(addr).get("score"), 3.5)
+            first = zpopmin(addr, count=1, client_id="s2",
+                            request_id="r1")
+            self.assertEqual(first.get("zpopmin"),
+                             [["bob", 2.0]], first)
+            retry = zpopmin(addr, count=1, client_id="s2",
+                            request_id="r1")
+            self.assertEqual(retry.get("zpopmin"),
+                             [["bob", 2.0]], retry)
+            self.assertEqual(zcard(addr).get("zcard"), 1)
+            first = zpopmax(addr, count=1, client_id="s3",
+                            request_id="r1")
+            self.assertEqual(first.get("zpopmax"),
+                             [["alice", 3.5]], first)
+            self.assertTrue(first.get("deleted"))
+            retry = zpopmax(addr, count=1, client_id="s3",
+                            request_id="r1")
+            self.assertEqual(retry.get("zpopmax"),
+                             [["alice", 3.5]], retry)
+            self.assertEqual(zcard(addr).get("zcard"), 0)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zincrby_zpopmin_zpopmax(self):
+        # A Session write through the same session is visible to
+        # the reads that follow it, through the same watermark a
+        # get uses — and a failed zincrby / pop advances the write
+        # watermark too, since it still committed its entry.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0,
+                                              "dan": 0.5})
+                self.assertEqual(resp.get("zadd"), 4, resp)
+                resp = session.zincrby("board", "alice", 2.0)
+                self.assertEqual(resp.get("zincrby"), 3.0, resp)
+                self.assertEqual(
+                    session.zscore("board", "alice").get("score"),
+                    3.0)
+                self.assertEqual(
+                    session.zrange("board").get("members"),
+                    ["dan", "bob", "carol", "alice"])
+                resp = session.zpopmin("board")
+                self.assertEqual(resp.get("zpopmin"),
+                                 [["dan", 0.5]], resp)
+                resp = session.zpopmax("board", 2)
+                self.assertEqual(resp.get("zpopmax"),
+                                 [["alice", 3.0], ["carol", 2.0]],
+                                 resp)
+                self.assertEqual(
+                    session.zrange("board").get("members"), ["bob"])
+            self.assertEqual(write(addr).get("status"), "ok")
+            with Session(addr) as session:
+                before = session.last_write_index
+                resp = session.zincrby("board", "alice")
+                self.assertEqual(resp.get("status"), "zincrby_failed",
+                                 resp)
+                self.assertGreater(session.last_write_index, before)
+                before = session.last_write_index
+                resp = session.zpopmin("board")
+                self.assertEqual(resp.get("status"), "zpopmin_failed",
+                                 resp)
+                self.assertGreater(session.last_write_index, before)
+                before = session.last_write_index
+                resp = session.zpopmax("board")
+                self.assertEqual(resp.get("status"), "zpopmax_failed",
+                                 resp)
+                self.assertGreater(session.last_write_index, before)
+        finally:
+            cluster.stop_all()
+
+    def test_zincrby_zpopmin_zpopmax_pipelined(self):
+        # A pipelined zincrby / pop appends its own entry and
+        # returns its own result, aligned with the ops around it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zadd", "key": "board",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0], ["dan", 0.5]]},
+                    {"op": "zincrby", "key": "board",
+                     "member": "alice", "increment": 2.0},
+                    {"op": "zpopmin", "key": "board", "count": 1},
+                    {"op": "zpopmax", "key": "board", "count": 1},
+                ])
+            self.assertEqual(len(replies), 4)
+            self.assertEqual(replies[0].get("zadd"), 4, replies[0])
+            self.assertEqual(replies[1].get("zincrby"), 3.0,
+                             replies[1])
+            self.assertEqual(replies[2].get("zpopmin"),
+                             [["dan", 0.5]], replies[2])
+            self.assertEqual(replies[3].get("zpopmax"),
+                             [["carol", 3.0]], replies[3])
+            self.assertEqual(
+                zrange(addr).get("members"), ["bob", "alice"])
+            # A malformed pipelined zincrby / pop never goes on
+            # the wire: its position comes back an error and the
+            # ops around it still run.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zincrby", "key": "board",
+                     "member": "bob", "increment": "x"},
+                    {"op": "zpopmin", "key": "board", "count": 0},
+                    {"op": "zpopmax", "key": "board", "count": 1},
+                ])
+            self.assertEqual(replies[0].get("status"), "error",
+                             replies[0])
+            self.assertEqual(replies[1].get("status"), "error",
+                             replies[1])
+            self.assertEqual(replies[2].get("zpopmax"),
+                             [["alice", 3.0]], replies[2])
+        finally:
+            cluster.stop_all()
+
+    def test_zincrby_zpopmin_zpopmax_survive_restart(self):
+        # The blob is a plain string in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value — and the zincrby and pops read back after
+        # it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 3.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            self.assertEqual(
+                zincrby(addr, member="alice", increment=1.0)
+                .get("zincrby"), 2.0)
+            self.assertEqual(
+                zpopmin(addr, count=1).get("zpopmin"),
+                [["dan", 0.5]])
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zrange(addr).get("members"), ["alice", "bob", "carol"])
+            self.assertEqual(
+                zscore(addr, member="alice").get("score"), 2.0)
+            self.assertEqual(zcard(addr).get("zcard"), 3)
         finally:
             cluster.stop_all()
 

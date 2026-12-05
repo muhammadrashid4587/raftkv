@@ -2688,6 +2688,135 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     "zremrangebyrank": removed}
+        elif op == "zincrby":
+            # Add ``increment`` to one member's score, Redis
+            # ZINCRBY: a missing key is created as an empty
+            # sorted set and a missing member starts at 0, so
+            # the first zincrby creates the member at the
+            # increment — and the reply carries ``zincrby`` —
+            # the member's new score. The outcome is decided
+            # here, at this exact point in the log, so a retry
+            # with the same session id returns the first
+            # attempt's score from the dedup table instead of
+            # adding twice. A result that would not be finite
+            # — an increment past the float range — fails with
+            # ``zincrby_failed`` and reason ``overflow`` and
+            # writes nothing at all, like an incrbyfloat, but
+            # it still committed its entry. A key holding a
+            # plain string fails with WRONGTYPE, like a zadd.
+            # A zincrby keeps the key's TTL deadline, like a
+            # zadd: it is an update of the value, not a fresh
+            # set, so it must not resurrect a key that is
+            # about to expire. The increment was validated on
+            # the leader before the entry was logged (a finite
+            # number, a bool is not one), so by apply time it
+            # is well-formed — a hand-built log entry with a
+            # bad increment still raises rather than silently
+            # writing nonsense.
+            key = command["key"]
+            member = command.get("member")
+            increment = command.get("increment", 1.0)
+            if (not isinstance(member, str)
+                    or not isinstance(increment, (int, float))
+                    or isinstance(increment, bool)
+                    or not math.isfinite(increment)):
+                raise ValueError(
+                    "zincrby member must be a string and "
+                    "increment a finite number")
+            current = self._data.get(key)
+            if current is not None and not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zincrby_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zincrby failed: value of "
+                                 f"{key!r} is not a sorted set"}
+            members = (_zset_members(current)
+                       if current is not None else {})
+            new = members.get(member, 0.0) + float(increment)
+            if not math.isfinite(new):
+                return {"type": "client_response",
+                        "status": "zincrby_failed",
+                        "reason": "overflow",
+                        "current": current,
+                        "error": "zincrby failed: increment "
+                                 "would produce NaN or Infinity"}
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            members[member] = new
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    "zincrby": new}
+        elif op in ("zpopmin", "zpopmax"):
+            # Remove and return the lowest- / highest-scored
+            # members, Redis ZPOPMIN / ZPOPMAX: the reply
+            # carries ``zpopmin`` / ``zpopmax`` — the [member,
+            # score] pairs popped, in the order they were
+            # popped (lowest first for a zpopmin, highest first
+            # for a zpopmax — ties broken by member name,
+            # lexicographic for a zpopmin and reverse
+            # lexicographic for a zpopmax, the same order
+            # zrange / zrevrange read them in) — at most
+            # ``count`` of them (default 1), fewer when the set
+            # holds fewer. The outcome is decided here, at this
+            # exact point in the log, so a retry with the same
+            # session id returns the first attempt's pairs from
+            # the dedup table instead of popping twice. A
+            # missing key is a no-op, not an error: Redis
+            # answers an empty list there, and the entry still
+            # committed. Popping the last member deletes the key
+            # outright, like a zrem — the key leaves the sorted
+            # index and takes its deadline with it — and the
+            # reply carries ``deleted`` so the apply path fires
+            # a ``del`` watch event for it instead of a ``set``
+            # one. Popping while members remain keeps the key's
+            # TTL deadline, like a zrem. A key holding a plain
+            # string fails with WRONGTYPE, like a zrem, and
+            # writes nothing at all. The count was validated on
+            # the leader before the entry was logged (a
+            # positive integer, a bool is not one), so by apply
+            # time it is well-formed — a hand-built log entry
+            # with a bad count still raises rather than
+            # silently writing nonsense.
+            key = command["key"]
+            count = command.get("count", 1)
+            if (not isinstance(count, int) or isinstance(count, bool)
+                    or count < 1):
+                raise ValueError(
+                    "zpopmin / zpopmax count must be a positive "
+                    "integer")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        op: []}
+            if not is_zset(current):
+                return {"type": "client_response",
+                        "status": f"{op}_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": f"{op} failed: value of "
+                                 f"{key!r} is not a sorted set"}
+            members = _zset_members(current)
+            ordered = _zset_ordered(members)
+            if op == "zpopmin":
+                popped = ordered[:count]
+            else:
+                popped = list(reversed(ordered[-count:]))
+            for member, _ in popped:
+                del members[member]
+            if not members:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        op: [[m, s] for m, s in popped],
+                        "deleted": True}
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    op: [[m, s] for m, s in popped]}
         elif op == "xadd":
             # Append one entry to a stream, Redis XADD: the entry
             # is a list of [field, value] pairs, and the reply

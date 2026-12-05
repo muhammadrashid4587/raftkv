@@ -191,6 +191,8 @@ class Session:
                     "geoadd_failed", "zadd_failed", "zrem_failed",
                     "zremrangebyscore_failed",
                     "zremrangebyrank_failed",
+                    "zincrby_failed", "zpopmin_failed",
+                    "zpopmax_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -479,7 +481,9 @@ class Session:
                             "pfadd_failed", "hset_failed", "hdel_failed",
                             "geoadd_failed", "zadd_failed", "zrem_failed",
                             "zremrangebyscore_failed",
-                            "zremrangebyrank_failed")
+                            "zremrangebyrank_failed",
+                            "zincrby_failed", "zpopmin_failed",
+                            "zpopmax_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -2650,6 +2654,69 @@ class Session:
                             "key": key, "start": start,
                             "stop": stop})
 
+    def zincrby(self, key: str, member: str,
+                increment: float = 1.0) -> dict:
+        """Add ``increment`` to ``member``'s score in the sorted
+        set at ``key``, Redis ZINCRBY: the reply carries
+        ``zincrby`` — the member's new score (a missing key is
+        created as an empty sorted set and a missing member
+        starts at 0, so the first zincrby creates the member at
+        the increment). The outcome is decided at apply time, at
+        the entry's exact position in the log, so a retry with
+        the same session id returns the first attempt's score
+        instead of adding twice, and a zincrby keeps the key's
+        TTL deadline, like a zadd. A result that would not be
+        finite fails with ``zincrby_failed`` and reason
+        ``overflow`` and writes nothing, like an incrbyfloat,
+        and a plain string value fails with ``zincrby_failed``
+        and reason ``wrongtype`` instead of writing. A
+        successful zincrby advances the write watermark from the
+        reply's index, like any other write — and so does a
+        failed one, since it still committed its entry."""
+        return self._write({"type": "client", "op": "zincrby",
+                            "key": key, "member": member,
+                            "increment": increment})
+
+    def zpopmin(self, key: str, count: int = 1) -> dict:
+        """Remove and return the lowest-scored members of the
+        sorted set at ``key``, Redis ZPOPMIN: the reply carries
+        ``zpopmin`` — the [member, score] pairs popped, lowest
+        first, at most ``count`` of them (default 1), fewer when
+        the set holds fewer (an empty list when the key does not
+        exist, and popping the last member deletes the key
+        outright). The outcome is decided at apply time, at the
+        entry's exact position in the log, so a retry with the
+        same session id returns the first attempt's pairs
+        instead of popping twice, and a zpopmin that leaves
+        members behind keeps the key's TTL deadline, like a
+        zrem. A plain string value fails with ``zpopmin_failed``
+        and reason ``wrongtype`` instead of writing. A
+        successful zpopmin advances the write watermark from the
+        reply's index, like any other write — and so does a
+        failed one, since it still committed its entry."""
+        return self._write({"type": "client", "op": "zpopmin",
+                            "key": key, "count": count})
+
+    def zpopmax(self, key: str, count: int = 1) -> dict:
+        """Remove and return the highest-scored members of the
+        sorted set at ``key``, Redis ZPOPMAX: the reply carries
+        ``zpopmax`` — the [member, score] pairs popped, highest
+        first, at most ``count`` of them (default 1), fewer when
+        the set holds fewer (an empty list when the key does not
+        exist, and popping the last member deletes the key
+        outright). The outcome is decided at apply time, at the
+        entry's exact position in the log, so a retry with the
+        same session id returns the first attempt's pairs
+        instead of popping twice, and a zpopmax that leaves
+        members behind keeps the key's TTL deadline, like a
+        zrem. A plain string value fails with ``zpopmax_failed``
+        and reason ``wrongtype`` instead of writing. A
+        successful zpopmax advances the write watermark from the
+        reply's index, like any other write — and so does a
+        failed one, since it still committed its entry."""
+        return self._write({"type": "client", "op": "zpopmax",
+                            "key": key, "count": count})
+
     def zrange(self, key: str, start: int = 0, stop: int = -1,
                withscores: bool = False) -> dict:
         """Ask for the members of the sorted set at ``key`` from
@@ -3290,7 +3357,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel",
                     "zadd", "zrem", "zremrangebyscore",
-                    "zremrangebyrank",
+                    "zremrangebyrank", "zincrby", "zpopmin",
+                    "zpopmax",
                     "setex",
                     "expireat",
                     "pexpireat"):
@@ -3305,7 +3373,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
                                "hdel, zadd, zrem, zremrangebyscore, "
-                               "zremrangebyrank, setex, expireat, or "
+                               "zremrangebyrank, zincrby, zpopmin, "
+                               "zpopmax, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
     if not isinstance(key, str):
@@ -4222,6 +4291,38 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "and stop must be integers"}
         msg["start"] = start
         msg["stop"] = stop
+    if name == "zincrby":
+        # ``member`` and ``increment`` ride along with a pipelined
+        # zincrby, validated here so a malformed one never goes on
+        # the wire: a string member and a finite number for the
+        # increment (an int counts, a bool is not one) — the same
+        # shape the server enforces.
+        member = op.get("member")
+        increment = op.get("increment", 1.0)
+        if not isinstance(member, str):
+            return None, {"type": "client_response", "status": "error",
+                          "error": "pipeline zincrby member must be "
+                                   "a string"}
+        if (not isinstance(increment, (int, float))
+                or isinstance(increment, bool)
+                or not math.isfinite(increment)):
+            return None, {"type": "client_response", "status": "error",
+                          "error": "pipeline zincrby increment must "
+                                   "be a finite number"}
+        msg["member"] = member
+        msg["increment"] = increment
+    if name in ("zpopmin", "zpopmax"):
+        # ``count`` rides along with a pipelined zpopmin /
+        # zpopmax, validated here so a malformed one never goes
+        # on the wire: a positive integer (a bool is not one),
+        # default 1 — the same shape the server enforces.
+        count = op.get("count", 1)
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 1):
+            return None, {"type": "client_response", "status": "error",
+                          "error": f"pipeline {name} count must be a "
+                                   "positive integer"}
+        msg["count"] = count
     if name == "setex":
         # ``seconds`` rides along with a pipelined setex,
         # validated here so a malformed one never goes on the
@@ -6131,6 +6232,70 @@ def zremrangebyrank(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def zincrby(node_addr: tuple[str, int], key: str, member: str,
+            increment: float = 1.0, timeout: float = 12.0) -> dict:
+    """Add ``increment`` to ``member``'s score in the sorted set
+    at ``key``, following leader redirects like ``request`` —
+    Redis ZINCRBY.
+
+    One request appends the zincrby entry, so the new score it
+    returns is decided at the entry's position in the log: the
+    reply is the plain zincrby response (``status`` ``ok`` with
+    ``zincrby`` — the member's new score — or
+    ``zincrby_failed`` with reason ``wrongtype`` when the current
+    value is a plain string, or ``overflow`` when the result
+    would not be finite). A missing key is created as an empty
+    sorted set and a missing member starts at 0, so the first
+    zincrby creates the member at the increment. A successful
+    zincrby keeps the key's TTL deadline, like a zadd."""
+    return request(node_addr, {"type": "client", "op": "zincrby",
+                               "key": key, "member": member,
+                               "increment": increment},
+                   timeout=timeout)
+
+
+def zpopmin(node_addr: tuple[str, int], key: str, count: int = 1,
+            timeout: float = 12.0) -> dict:
+    """Remove and return the lowest-scored members of the sorted
+    set at ``key``, following leader redirects like ``request``
+    — Redis ZPOPMIN.
+
+    One request appends the zpopmin entry, so the pairs it
+    returns are decided at the entry's position in the log: the
+    reply is the plain zpopmin response (``status`` ``ok`` with
+    ``zpopmin`` — the [member, score] pairs popped, lowest
+    first, at most ``count`` of them — plus ``deleted`` when the
+    last member took the key with it — or ``zpopmin_failed``
+    with reason ``wrongtype`` when the current value is a plain
+    string). A missing key is a no-op answering an empty list.
+    A zpopmin that leaves members behind keeps the key's TTL
+    deadline, like a zrem."""
+    return request(node_addr, {"type": "client", "op": "zpopmin",
+                               "key": key, "count": count},
+                   timeout=timeout)
+
+
+def zpopmax(node_addr: tuple[str, int], key: str, count: int = 1,
+            timeout: float = 12.0) -> dict:
+    """Remove and return the highest-scored members of the sorted
+    set at ``key``, following leader redirects like ``request``
+    — Redis ZPOPMAX.
+
+    One request appends the zpopmax entry, so the pairs it
+    returns are decided at the entry's position in the log: the
+    reply is the plain zpopmax response (``status`` ``ok`` with
+    ``zpopmax`` — the [member, score] pairs popped, highest
+    first, at most ``count`` of them — plus ``deleted`` when the
+    last member took the key with it — or ``zpopmax_failed``
+    with reason ``wrongtype`` when the current value is a plain
+    string). A missing key is a no-op answering an empty list.
+    A zpopmax that leaves members behind keeps the key's TTL
+    deadline, like a zrem."""
+    return request(node_addr, {"type": "client", "op": "zpopmax",
+                               "key": key, "count": count},
+                   timeout=timeout)
+
+
 def zrange(node_addr: tuple[str, int], key: str, start: int = 0,
            stop: int = -1, withscores: bool = False,
            timeout: float = 12.0) -> dict:
@@ -7862,6 +8027,57 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_zremrangebyrank.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_zincrby = sub.add_parser(
+        "zincrby",
+        help="add INCREMENT (default 1.0) to MEMBER's score in the "
+             "sorted set at key and print the member's new score; "
+             "a missing key is created as an empty sorted set and "
+             "a missing member starts at 0")
+    p_zincrby.add_argument("key")
+    p_zincrby.add_argument("member")
+    p_zincrby.add_argument("increment", type=float, nargs="?",
+                           default=1.0,
+                           help="amount to add to the member's score "
+                                "(default 1.0)")
+    p_zincrby.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zincrby.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_zpopmin = sub.add_parser(
+        "zpopmin",
+        help="remove and return the lowest-scored members of the "
+             "sorted set at key as [member, score] pairs (at most "
+             "COUNT of them, default 1); popping the last member "
+             "deletes the key")
+    p_zpopmin.add_argument("key")
+    p_zpopmin.add_argument("count", type=int, nargs="?", default=1,
+                           help="how many members to pop (default 1)")
+    p_zpopmin.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zpopmin.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_zpopmax = sub.add_parser(
+        "zpopmax",
+        help="remove and return the highest-scored members of the "
+             "sorted set at key as [member, score] pairs (at most "
+             "COUNT of them, default 1); popping the last member "
+             "deletes the key")
+    p_zpopmax.add_argument("key")
+    p_zpopmax.add_argument("count", type=int, nargs="?", default=1,
+                           help="how many members to pop (default 1)")
+    p_zpopmax.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zpopmax.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_add = sub.add_parser("add-server",
                            help="add a server to the cluster (Raft §6)")
     p_add.add_argument("server_id")
@@ -7979,6 +8195,7 @@ def main(argv: list[str] | None = None) -> int:
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
+              "zincrby", "zpopmin", "zpopmax",
               "zrange", "zrevrange", "zscore",
               "zrank", "zcard", "zrangebyscore",
               "zrevrangebyscore", "zcount",
@@ -8359,11 +8576,17 @@ def main(argv: list[str] | None = None) -> int:
     if op == "zremrangebyrank":
         msg["start"] = args.start
         msg["stop"] = args.stop
+    if op == "zincrby":
+        msg["member"] = args.member
+        msg["increment"] = args.increment
+    if op in ("zpopmin", "zpopmax"):
+        msg["count"] = args.count
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
+              "zincrby", "zpopmin", "zpopmax",
               "setex",
               "expireat",
               "pexpireat", "xadd", "xtrim", "xdel", "xgroup_create",
@@ -8566,6 +8789,12 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zremrangebyscore"))
         elif op == "zremrangebyrank":
             print(resp.get("zremrangebyrank"))
+        elif op == "zincrby":
+            print(resp.get("zincrby"))
+        elif op == "zpopmin":
+            print(json.dumps(resp.get("zpopmin")))
+        elif op == "zpopmax":
+            print(json.dumps(resp.get("zpopmax")))
         elif op == "zrange":
             print(json.dumps(resp.get("members")))
         elif op == "zrevrange":

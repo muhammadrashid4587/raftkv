@@ -5587,6 +5587,42 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the first attempt's count, read-your-writes through a Session,
   the TTL deadline surviving a removal, a pipelined removal, and
   a restart keeping the set.
-  The next real thing on this surface is ZINCRBY, to add to a
-  member's score, and ZPOPMIN / ZPOPMAX, to remove and return the
-  lowest- and highest-scored members.
+  Since v0.99.0 the surface has it: `zincrby key member
+  [increment]` (`zincrby` on the CLI, or the `zincrby` client op
+  on the wire) adds `increment` (default 1.0) to a member's score
+  and answers the member's new score — a missing key is created
+  as an empty sorted set and a missing member starts at 0, so the
+  first zincrby creates the member at the increment — and
+  `zpopmin key [count]` / `zpopmax key [count]` (`zpopmin` /
+  `zpopmax` on the CLI, or the `zpopmin` / `zpopmax` client ops
+  on the wire) remove and return the lowest- / highest-scored
+  members as [member, score] pairs, lowest first for a zpopmin
+  and highest first for a zpopmax — ties broken by member name,
+  lexicographic for a zpopmin and reverse lexicographic for a
+  zpopmax, the same order zrange / zrevrange read them in — at
+  most `count` of them (default 1), fewer when the set holds
+  fewer, an empty list when the key does not exist. A result that
+  would not be finite — an increment past the float range — fails
+  with `zincrby_failed` and reason `overflow` and writes nothing,
+  like an incrbyfloat, and a plain string value fails any of the
+  three with WRONGTYPE instead of writing. Popping the last member
+  deletes the key outright, like a zrem, with `deleted` in the
+  reply so the apply path fires a `del` watch event instead of a
+  `set` one; a pop that leaves members behind — and a zincrby —
+  keeps the key's TTL deadline, like a zrem and a zadd, and a pop
+  that takes nothing fires nothing. All three are pipeline ops
+  too, `{"op": "zincrby", "key": k, "member": m, "increment":
+  x}` and `{"op": "zpopmin", "key": k, "count": n}` /
+  `{"op": "zpopmax", "key": k, "count": n}`. `tests/
+  test_sorted_set.py` proves it: the score update and the
+  create-on-missing rule, the overflow failure, the pop order
+  with ties and the count larger than the set, the
+  last-member-deletes-the-key rule with its watch event, WRONGTYPE
+  on a string key at the wire and in the store, bad increments
+  and bad counts rejected, the dedup retry returning the first
+  attempt's score and pairs, read-your-writes through a Session,
+  the TTL deadline surviving a zincrby and a pop, a pipelined
+  zincrby and pop, and a restart keeping the set.
+  The next real thing on this surface is ZMSCORE, to read several
+  members' scores in one call, and ZRANGEBYLEX, to read members
+  by name range.
