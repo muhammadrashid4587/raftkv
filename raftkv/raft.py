@@ -3340,6 +3340,7 @@ class RaftNode:
                       "zrevrangebyscore", "zcount",
                       "zmscore", "zrangebylex",
                       "zrevrangebylex", "zlexcount",
+                      "zrandmember",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3368,7 +3369,7 @@ class RaftNode:
                              "zrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/zmscore/zrangebylex/"
-                             "zrevrangebylex/zlexcount/"
+                             "zrevrangebylex/zlexcount/zrandmember/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -4269,6 +4270,55 @@ class RaftNode:
             return self._serve_read(zlexcount_key=key,
                                     zlexcount_min=low,
                                     zlexcount_max=high,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zrandmember":
+            # Random member(s) of a sorted set: one member with
+            # no count — None when the key does not exist or the
+            # set is empty, Redis ZRANDMEMBER — or a list with
+            # one: a positive count draws distinct members, at
+            # most the size of the set, a negative count draws
+            # with replacement, and 0 draws []; WITHSCORES
+            # rides each drawn member along with its score as a
+            # [member, score] pair. It rides the same
+            # ReadIndex/lease path as a ``get`` — one leadership
+            # confirmation, one apply wait — so the draw reflects
+            # the committed state as of the read index it names,
+            # exactly as linearizable, and a session read carries
+            # the same watermark a get would. The draw itself
+            # happens at serve time, so two identical calls may
+            # answer different members, exactly as in Redis —
+            # the randomness is in the read, not in the log, so
+            # no entry is appended and replicas never diverge.
+            # A string key is a client error, not a member: the
+            # payload carries its own "status": "error" (see
+            # _serve_read), like zlexcount's wrongtype. The
+            # count must be an integer when one is given, and
+            # withscores needs a count, so a malformed draw is a
+            # client error, not a member of nonsense; the store
+            # validates the same way, so a hand-built request is
+            # an error there as well.
+            count = msg.get("count")
+            withscores = bool(msg.get("withscores", False))
+            if (count is not None
+                    and (not isinstance(count, int)
+                         or isinstance(count, bool))):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "zrandmember count must be an "
+                                 "integer"}
+            if withscores and count is None:
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "zrandmember withscores needs a "
+                                 "count"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zrandmember_key=key,
+                                    zrandmember_count=count,
+                                    zrandmember_withscores=withscores,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -7118,6 +7168,9 @@ class RaftNode:
                     zlexcount_key: str | None = None,
                     zlexcount_min: str = "-",
                     zlexcount_max: str = "+",
+                    zrandmember_key: str | None = None,
+                    zrandmember_count: int | None = None,
+                    zrandmember_withscores: bool = False,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -7371,6 +7424,22 @@ class RaftNode:
         linearizable as a ``get``; a plain string value is a
         client error, not a count, and a bad bound is one too.
         The reply carries ``zlexcount`` — the count.
+        ``zrandmember_key`` serves random member(s) of a sorted
+        set instead — one member with no count, None when the
+        key does not exist or the set is empty, or a list with
+        one: a positive ``zrandmember_count`` draws distinct
+        members, at most the size of the set, a negative one
+        draws with replacement, and 0 draws [], Redis
+        ZRANDMEMBER — read off the applied state machine the
+        same way, so it is exactly as linearizable as a ``get``;
+        a plain string value is a client error, not a member,
+        and a bad count — or withscores without a count — is
+        one too. With ``zrandmember_withscores`` each drawn
+        member rides along with its score as a [member, score]
+        pair. The reply carries ``member`` for the single draw
+        and ``members`` for the count form. The draw happens at
+        serve time, so two identical calls may answer different
+        members, exactly as in Redis.
         ``xlen_key`` serves the size of a stream instead — the
         number of entries at that key, 0 for a missing key,
         Redis XLEN — read off the applied state machine the same
@@ -7960,6 +8029,31 @@ class RaftNode:
                     return {"zlexcount": self.sm.zlexcount(
                         zlexcount_key, zlexcount_min,
                         zlexcount_max)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zrandmember_key is not None:
+                # Random member(s) of a sorted set: one member
+                # with no count — None when the key does not
+                # exist or the set is empty — or a list with
+                # one, distinct for a positive count, with
+                # replacement for a negative one, Redis
+                # ZRANDMEMBER — with the same wrongtype rule as
+                # zlexcount: a plain string value is a client
+                # error, not a member, carried the same way,
+                # overriding the "ok" in the response literal.
+                # A bad count, or withscores without a count, is
+                # the same kind of error, from the store's own
+                # validation. The draw happens here, at serve
+                # time, off the applied state — so the answer is
+                # one draw from one read index, and a retry of
+                # the read may draw differently.
+                try:
+                    drawn = self.sm.zrandmember(
+                        zrandmember_key, zrandmember_count,
+                        zrandmember_withscores)
+                    if zrandmember_count is None:
+                        return {"member": drawn}
+                    return {"members": drawn}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if xlen_key is not None:

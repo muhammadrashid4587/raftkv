@@ -43,7 +43,12 @@ the key outright, like a zrem. A zremrangebylex deletes the
 members whose names fall in [min, max] — "-" / "+" for the ends,
 "[name" for an inclusive bound, "(name" for an exclusive one —
 and answers how many it removed, with the same
-last-member-deletes-the-key rule. A zincrby adds to one member's
+last-member-deletes-the-key rule. A zrandmember draws random
+member(s) of the set — one member with no count, or a list with
+one: a positive count draws distinct members, at most the size
+of the set, a negative count draws with replacement, and 0
+draws [] — with withscores riding each drawn member with its
+score as a [member, score] pair. A zincrby adds to one member's
 score and answers the member's new score — a missing key is
 created as an empty sorted set and a missing member starts at 0.
 A zpopmin / zpopmax removes and returns the lowest- /
@@ -180,6 +185,15 @@ def zlexcount(addr, key="board", min_name="-", max_name="+"):
                                  "op": "zlexcount", "key": key,
                                  "min": min_name,
                                  "max": max_name})
+
+
+def zrandmember(addr, key="board", count=None, withscores=False):
+    msg = {"type": "client", "op": "zrandmember", "key": key}
+    if count is not None:
+        msg["count"] = count
+    if withscores:
+        msg["withscores"] = True
+    return client_request(addr, msg)
 
 
 def zremrangebyscore(addr, key="board", min_score="-inf",
@@ -371,6 +385,60 @@ class TestSortedSetStore(unittest.TestCase):
         for start, stop in ((0.5, -1), (0, "x"), (True, -1)):
             with self.assertRaises(ValueError):
                 store.zrange("b", start, stop)
+
+    def test_zrandmember_draws_from_the_set(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0]]})
+        # One draw is a member of the set; enough draws cover
+        # every member — (2/3)^100 is ~1e-18, so a member missing
+        # after 100 draws would mean the draw is broken, not
+        # unlucky.
+        seen = {store.zrandmember("b") for _ in range(100)}
+        self.assertEqual(seen, {"alice", "bob", "carol"})
+        # A positive count draws distinct members, at most the
+        # size of the set.
+        drawn = store.zrandmember("b", 2)
+        self.assertEqual(len(drawn), 2)
+        self.assertEqual(len(set(drawn)), 2)
+        self.assertTrue(all(m in ("alice", "bob", "carol")
+                            for m in drawn))
+        self.assertEqual(sorted(store.zrandmember("b", 10)),
+                         ["alice", "bob", "carol"])
+        self.assertEqual(store.zrandmember("b", 0), [])
+        # A negative count draws with replacement: 10 draws from
+        # a 3-member set must repeat a member (pigeonhole).
+        drawn = store.zrandmember("b", -10)
+        self.assertEqual(len(drawn), 10)
+        self.assertLess(len(set(drawn)), 10)
+        self.assertTrue(all(m in ("alice", "bob", "carol")
+                            for m in drawn))
+        # Withscores rides each drawn member with its score.
+        pairs = store.zrandmember("b", 3, withscores=True)
+        self.assertEqual(sorted(pairs),
+                         [["alice", 1.0], ["bob", 2.0],
+                          ["carol", 3.0]])
+
+    def test_zrandmember_missing_key_and_wrongtype(self):
+        store = KVStore()
+        self.assertIsNone(store.zrandmember("nope"))
+        self.assertEqual(store.zrandmember("nope", 3), [])
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        with self.assertRaises(TypeError):
+            store.zrandmember("b")
+        with self.assertRaises(TypeError):
+            store.zrandmember("b", 2)
+
+    def test_zrandmember_rejects_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        for bad in (0.5, "two", True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                store.zrandmember("b", bad)
+        with self.assertRaises(ValueError):
+            store.zrandmember("b", withscores=True)
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -2918,6 +2986,167 @@ class TestSortedSetCluster(unittest.TestCase):
         finally:
             cluster.stop_all()
 
+
+    def test_zrandmember_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 3.0]]).get("zadd"), 3)
+            # One draw is a member of the set.
+            resp = zrandmember(addr)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIn(resp.get("member"),
+                          ["alice", "bob", "carol"])
+            # A positive count draws distinct members, at most
+            # the size of the set.
+            resp = zrandmember(addr, count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            drawn = resp.get("members")
+            self.assertEqual(len(drawn), 2)
+            self.assertEqual(len(set(drawn)), 2)
+            self.assertTrue(all(m in ("alice", "bob", "carol")
+                                for m in drawn))
+            self.assertEqual(sorted(zrandmember(addr, count=10)
+                                    .get("members")),
+                             ["alice", "bob", "carol"])
+            self.assertEqual(zrandmember(addr, count=0)
+                             .get("members"), [])
+            # A negative count draws with replacement: 10 draws
+            # from a 3-member set must repeat a member.
+            drawn = zrandmember(addr, count=-10).get("members")
+            self.assertEqual(len(drawn), 10)
+            self.assertLess(len(set(drawn)), 10)
+            # Withscores rides each drawn member with its score.
+            pairs = zrandmember(addr, count=3,
+                                withscores=True).get("members")
+            self.assertEqual(sorted(pairs),
+                             [["alice", 1.0], ["bob", 2.0],
+                              ["carol", 3.0]])
+            # A missing key draws nothing.
+            self.assertIsNone(zrandmember(addr, key="nope")
+                              .get("member"))
+            self.assertEqual(zrandmember(addr, key="nope", count=3)
+                             .get("members"), [])
+            # Every follower holds the same set: the draw comes
+            # from the replicated blob, not the leader alone.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "board", ["alice", "bob", "carol"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zrandmember_on_plain_string_is_client_error(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            for resp in (zrandmember(addr),
+                         zrandmember(addr, count=2)):
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrandmember_reject_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zrandmember(addr, count=0.5),
+                         zrandmember(addr, count="two"),
+                         zrandmember(addr, withscores=True)):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zrandmember_read_your_writes(self):
+        # A Session draw after its own write draws from the
+        # members that write added, through the same watermark a
+        # get uses.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0})
+                self.assertEqual(resp.get("zadd"), 3, resp)
+                self.assertIn(session.zrandmember("board")
+                              .get("member"),
+                              ["alice", "bob", "carol"])
+                self.assertEqual(
+                    sorted(session.zrandmember("board", count=10)
+                           .get("members")),
+                    ["alice", "bob", "carol"])
+                self.assertEqual(
+                    sorted(session.zrandmember("board", count=3,
+                                               withscores=True)
+                           .get("members")),
+                    [["alice", 1.0], ["bob", 2.0], ["carol", 2.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrandmember_cli(self):
+        # The ``zrandmember`` CLI subcommand prints one member
+        # bare, or the drawn members as JSON with a count, and
+        # [member, score] pairs with --withscores.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0]]).get("zadd"), 3)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrandmember",
+                 "board"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn(out.stdout.strip(),
+                          ["alice", "bob", "carol"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrandmember",
+                 "board", "10"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(sorted(json.loads(out.stdout)),
+                             ["alice", "bob", "carol"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrandmember",
+                 "board", "3", "--withscores"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(sorted(json.loads(out.stdout)),
+                             [["alice", 1.0], ["bob", 2.0],
+                              ["carol", 2.0]])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrandmember",
+                 "nope"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "(nil)")
+        finally:
+            cluster.stop_all()
 
     def test_zincrby_succeeds_and_replicates(self):
         cluster = Cluster(3)

@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import json
 import math
+import random
 import re
 
 # Signed 64-bit bounds, the range Redis's INCR/INCRBY works in: a
@@ -6575,6 +6576,60 @@ class KVStore:
         return len(_zset_in_lex_range(
             sorted(_zset_members(value)),
             low, low_exclusive, high, high_exclusive))
+
+    def zrandmember(self, key: str, count: int | None = None,
+                    withscores: bool = False):
+        """Random member(s) of the sorted set at ``key``, Redis
+        ZRANDMEMBER. With no ``count`` one member is drawn at
+        random — None when the key does not exist or the set is
+        empty, like Redis answering nil. With a ``count`` a list
+        is drawn: a positive count draws distinct members, at
+        most the size of the set, so a count larger than the set
+        returns every member once; a negative count draws
+        ``-count`` members with replacement, so a member may
+        appear more than once; 0 draws []. With ``withscores``
+        each drawn member rides along with its score as a
+        [member, score] pair, like zrange's WITHSCORES — and
+        withscores needs a count, like Redis, so the pair form
+        without one is a ValueError. A non-integer count (a
+        bool is not one) is a ValueError too, checked before the
+        key is looked up, so a bad count is an error even on a
+        missing key. Raises TypeError when the value is not a
+        sorted set, like zcard on a plain string. Pure read: no
+        log entry, no state change — the draw happens at serve
+        time off the applied state, so two identical calls may
+        answer different members, exactly as in Redis, and a
+        stale read served from a follower lease draws from the
+        same committed state a get would have read."""
+        if count is not None and (not isinstance(count, int)
+                                  or isinstance(count, bool)):
+            raise ValueError(
+                "zrandmember count must be an integer")
+        if withscores and count is None:
+            raise ValueError(
+                "zrandmember withscores needs a count")
+        value = self._data.get(key)
+        if value is None:
+            return None if count is None else []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrandmember failed: value of {key!r} is not a "
+                "sorted set")
+        members = _zset_members(value)
+        if count is None:
+            if not members:
+                return None
+            return random.choice(list(members))
+        if count == 0 or not members:
+            return []
+        names = list(members)
+        if count > 0:
+            drawn = random.sample(names, min(count, len(names)))
+        else:
+            drawn = random.choices(names, k=-count)
+        if withscores:
+            return [[name, members[name]] for name in drawn]
+        return drawn
 
     def strlen(self, key: str) -> int:
         """Length of the string value at ``key`` — 0 when the key

@@ -3179,6 +3179,48 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def zrandmember(self, key: str, count: int | None = None,
+                    withscores: bool = False) -> dict:
+        """Draw random member(s) of the sorted set at ``key`` —
+        Redis ZRANDMEMBER: one member with no ``count`` (None
+        when the key does not exist or the set is empty), or a
+        list with one — a positive count draws distinct members,
+        at most the size of the set, a negative count draws with
+        replacement, and 0 draws []; with ``withscores`` each
+        drawn member rides along with its score as a [member,
+        score] pair. A plain string value is a client error, not
+        a member. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly the
+        same way: a draw after your own write draws from the
+        members that write added, and a later read never goes
+        backwards past it. The draw happens at serve time, so
+        two identical calls may answer different members,
+        exactly as in Redis."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zrandmember",
+                     "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if count is not None:
+            msg["count"] = count
+        if withscores:
+            msg["withscores"] = True
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -6819,6 +6861,38 @@ def zlexcount(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def zrandmember(node_addr: tuple[str, int], key: str,
+                count: int | None = None,
+                withscores: bool = False,
+                timeout: float = 12.0) -> dict:
+    """Draw random member(s) of the sorted set at ``key``,
+    following leader redirects like ``request`` — Redis
+    ZRANDMEMBER.
+
+    One request serves the draw through the leader's ReadIndex
+    path, so it reflects the committed state as of one read
+    index, exactly as linearizable as a ``get``. With no count
+    the reply is the plain zrandmember response (``status``
+    ``ok`` with ``member`` — one member, None when the key does
+    not exist or the set is empty — plus the ``read_index`` /
+    ``read_term`` it was measured at); with a count it carries
+    ``members`` instead — a positive count draws distinct
+    members, at most the size of the set, a negative count draws
+    with replacement, 0 draws [], and withscores rides each
+    drawn member along with its score as a [member, score] pair.
+    A plain string value is a client error, not a member, and
+    withscores without a count is one too. The draw happens at
+    serve time, so two identical calls may answer different
+    members, exactly as in Redis."""
+    msg: dict = {"type": "client", "op": "zrandmember",
+                 "key": key}
+    if count is not None:
+        msg["count"] = count
+    if withscores:
+        msg["withscores"] = True
+    return request(node_addr, msg, timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -8385,6 +8459,22 @@ def main(argv: list[str] | None = None) -> int:
                              help="highest name, \"+\" for the "
                                   "highest there is; \"[name\" "
                                   "includes it, \"(name\" excludes it")
+    p_zrandmember = sub.add_parser(
+        "zrandmember",
+        help="print a random member of the sorted set at key, or "
+             "with a count a list of random members (a positive "
+             "count draws distinct members, a negative count "
+             "draws with replacement); --withscores prints "
+             "[member, score] pairs")
+    p_zrandmember.add_argument("key")
+    p_zrandmember.add_argument("count", nargs="?", type=int,
+                               default=None,
+                               help="how many members to draw "
+                                    "(default: one member, printed "
+                                    "bare)")
+    p_zrandmember.add_argument("--withscores", action="store_true",
+                               help="print each drawn member with "
+                                    "its score (needs a count)")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -8628,6 +8718,7 @@ def main(argv: list[str] | None = None) -> int:
               "zrevrangebyscore", "zcount",
               "zmscore", "zrangebylex",
               "zrevrangebylex", "zlexcount",
+              "zrandmember",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -9012,6 +9103,11 @@ def main(argv: list[str] | None = None) -> int:
     if op == "zlexcount":
         msg["min"] = args.min
         msg["max"] = args.max
+    if op == "zrandmember":
+        if args.count is not None:
+            msg["count"] = args.count
+        if args.withscores:
+            msg["withscores"] = True
     if op == "zrem":
         msg["members"] = args.members
     if op == "zremrangebyscore":
@@ -9271,6 +9367,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("members")))
         elif op == "zlexcount":
             print(resp.get("zlexcount"))
+        elif op == "zrandmember":
+            if "members" in resp:
+                print(json.dumps(resp.get("members")))
+            else:
+                member = resp.get("member")
+                print(member if member is not None else "(nil)")
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

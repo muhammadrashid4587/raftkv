@@ -5699,7 +5699,36 @@ entries left in `log.jsonl` are dropped by their index on reload.
   and in the store, bad bounds rejected, the TTL deadline
   surviving a partial removal, read-your-writes through a
   Session, a pipelined zremrangebylex, the CLI printing the
-  count, and a restart keeping the set. The roadmap is
-  exhausted again, so the next real thing is a new roadmap item
-  grounded in this project's purpose, proposed by the next run
-  — candidates: ZRANDMEMBER, or ZSCAN.
+  count, and a restart keeping the set.
+  Since v0.103.0 the surface has it: `zrandmember key [count
+  [WITHSCORES]]` (`zrandmember` on the CLI, or the `zrandmember`
+  client op on the wire) draws random member(s) of the sorted
+  set at a key — Redis ZRANDMEMBER. With no count it answers
+  one member, None when the key does not exist or the set is
+  empty; with a count it answers a list — a positive count
+  draws distinct members, at most the size of the set, so a
+  count larger than the set returns every member once, a
+  negative count draws with replacement, so a member may appear
+  more than once, and 0 draws []. With WITHSCORES each drawn
+  member rides along with its score as a [member, score] pair,
+  like zrange's WITHSCORES, and withscores needs a count, like
+  Redis. The draw is a pure read through the same ReadIndex
+  path as a get, so it is exactly as linearizable — a session
+  draw after its own write draws from the members that write
+  added — and a plain string value is a client error, not a
+  member. `tests/test_sorted_set.py` proves it: the single draw
+  and the distinct / with-replacement counts with the
+  larger-than-the-set and zero cases, the WITHSCORES pairs, the
+  missing key and WRONGTYPE on a string key at the wire and in
+  the store, bad counts and withscores without a count rejected,
+  read-your-writes through a Session, and the CLI printing one
+  member bare, the drawn members as JSON, and the pairs. The
+  honest limit is the draw itself: it happens at serve time off
+  the applied state, so two identical calls may answer different
+  members, exactly as in Redis — the randomness lives in the
+  read, not in the log, so no entry is appended and replicas
+  never diverge, but a retry of the read is a new draw, not the
+  first attempt's member. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run — candidates:
+  ZSCAN.
