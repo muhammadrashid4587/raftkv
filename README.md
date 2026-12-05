@@ -5675,5 +5675,31 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the store, bad bounds and bad limits rejected,
   read-your-writes through a Session, the CLI printing the
   members as JSON and the count, and a restart keeping the set.
-  The next real thing on this surface is ZREMRANGEBYLEX, to
-  delete members by name range.
+  Since v0.102.0 the surface has it: `zremrangebylex key [min]
+  [max]` (`zremrangebylex` on the CLI, or the `zremrangebylex`
+  client op on the wire) deletes the members whose names fall
+  in [min, max] and answers the number actually removed — 0
+  when the key does not exist or the range matches nothing, and
+  the key itself deleted when the last member goes, like a
+  zrem. The bounds are the same Redis bound strings as
+  zrangebylex's: "-" / "+" for the ends, "[name" for an
+  inclusive bound at that member, "(name" for an exclusive
+  bound just past it, so a range with min past max — including
+  the ends crossed, "+" to "-" — removes nothing rather than
+  erroring. The outcome is decided at apply time, at the
+  entry's position in the log, so a retry with the same session
+  id returns the first attempt's count instead of deleting
+  twice, and a removal that leaves members behind keeps the
+  key's TTL deadline, like a zrem. A plain string value fails
+  with WRONGTYPE instead of writing, and bad bounds are a
+  client error before anything is logged. `tests/test_sorted_set.py`
+  proves it: the removal with inclusive and exclusive bounds
+  and the crossed ends, the last-member-deletes-the-key rule
+  with its watch event, WRONGTYPE on a string key at the wire
+  and in the store, bad bounds rejected, the TTL deadline
+  surviving a partial removal, read-your-writes through a
+  Session, a pipelined zremrangebylex, the CLI printing the
+  count, and a restart keeping the set. The roadmap is
+  exhausted again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the next run
+  — candidates: ZRANDMEMBER, or ZSCAN.

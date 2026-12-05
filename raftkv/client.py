@@ -25,7 +25,7 @@ import math
 import sys
 import uuid
 
-from .store import _parse_zscore_bound
+from .store import _parse_zlex_bound, _parse_zscore_bound
 from .transport import ConnectionPool, PipelinedConnection, send_rpc
 
 MAX_REDIRECTS = 10
@@ -191,6 +191,7 @@ class Session:
                     "geoadd_failed", "zadd_failed", "zrem_failed",
                     "zremrangebyscore_failed",
                     "zremrangebyrank_failed",
+                    "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
                     "zpopmax_failed",
                     "xadd_failed", "xtrim_failed",
@@ -482,6 +483,7 @@ class Session:
                             "geoadd_failed", "zadd_failed", "zrem_failed",
                             "zremrangebyscore_failed",
                             "zremrangebyrank_failed",
+                            "zremrangebylex_failed",
                             "zincrby_failed", "zpopmin_failed",
                             "zpopmax_failed")
                         and resp.get("index") is not None):
@@ -2654,6 +2656,32 @@ class Session:
                             "key": key, "start": start,
                             "stop": stop})
 
+    def zremrangebylex(self, key: str, min_name: str = "-",
+                       max_name: str = "+") -> dict:
+        """Delete the members of the sorted set at ``key`` whose
+        names fall in [``min_name``, ``max_name``], Redis
+        ZREMRANGEBYLEX: the reply carries ``zremrangebylex`` —
+        the number of members actually removed (a missing key or
+        a range matching nothing counts 0, and removing the last
+        member deletes the key outright). The bounds are Redis
+        bound strings: "-" / "+" for the ends, "[name" for an
+        inclusive bound at that member, "(name" for an exclusive
+        bound just past it. The outcome is decided at apply
+        time, at the entry's position in the log, so a retry with
+        the same session id returns the first attempt's count
+        instead of deleting twice, and a zremrangebylex that
+        leaves members behind keeps the key's TTL deadline,
+        like a zrem. A plain string value fails with
+        ``zremrangebylex_failed`` and reason ``wrongtype``
+        instead of writing. A successful zremrangebylex advances
+        the write watermark from the reply's index, like any
+        other write — and so does a failed one, since it still
+        committed its entry."""
+        return self._write({"type": "client",
+                            "op": "zremrangebylex",
+                            "key": key, "min": min_name,
+                            "max": max_name})
+
     def zincrby(self, key: str, member: str,
                 increment: float = 1.0) -> dict:
         """Add ``increment`` to ``member``'s score in the sorted
@@ -3506,7 +3534,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel",
                     "zadd", "zrem", "zremrangebyscore",
-                    "zremrangebyrank", "zincrby", "zpopmin",
+                    "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax",
                     "setex",
                     "expireat",
@@ -3522,7 +3550,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
                                "hdel, zadd, zrem, zremrangebyscore, "
-                               "zremrangebyrank, zincrby, zpopmin, "
+                               "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
@@ -4440,6 +4468,34 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "and stop must be integers"}
         msg["start"] = start
         msg["stop"] = stop
+    if name == "zremrangebylex":
+        # ``min`` / ``max`` ride along with a pipelined
+        # zremrangebylex, validated here so a malformed one
+        # never goes on the wire: Redis bound strings ("-" /
+        # "+" for the ends, "[name" for an inclusive bound,
+        # "(name" for an exclusive bound just past it) — the
+        # same shape the server enforces, parsed with the
+        # store's own parser, so a bound that does not parse
+        # is a client error here, not a log entry.
+        low = op.get("min", "-")
+        high = op.get("max", "+")
+        for field, bound in (("min", low), ("max", high)):
+            if not isinstance(bound, str):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline zremrangebylex "
+                                       f"{field} must be a bound "
+                                       "string"}
+            try:
+                _parse_zlex_bound(bound)
+            except ValueError:
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline zremrangebylex "
+                                       f"{field} is not a bound "
+                                       "string"}
+        msg["min"] = low
+        msg["max"] = high
     if name == "zincrby":
         # ``member`` and ``increment`` ride along with a pipelined
         # zincrby, validated here so a malformed one never goes on
@@ -6378,6 +6434,33 @@ def zremrangebyrank(node_addr: tuple[str, int], key: str,
                                "op": "zremrangebyrank",
                                "key": key, "start": start,
                                "stop": stop},
+                   timeout=timeout)
+
+
+def zremrangebylex(node_addr: tuple[str, int], key: str,
+                   min_name: str = "-", max_name: str = "+",
+                   timeout: float = 12.0) -> dict:
+    """Delete the members of the sorted set at ``key`` whose
+    names fall in [``min_name``, ``max_name``], following
+    leader redirects like ``request`` — Redis ZREMRANGEBYLEX.
+
+    One request appends the zremrangebylex entry, so the count
+    it returns is decided at the entry's position in the log: the
+    reply is the plain zremrangebylex response (``status``
+    ``ok`` with ``zremrangebylex`` — the number of members
+    actually removed — plus ``deleted`` when the last member took
+    the key with it — or ``zremrangebylex_failed`` with reason
+    ``wrongtype`` when the current value is a plain string). A
+    missing key or a range matching nothing is a no-op answering
+    0. The bounds are Redis bound strings: "-" / "+" for the
+    ends, "[name" for an inclusive bound at that member, "(name"
+    for an exclusive bound just past it. A zremrangebylex that
+    leaves members behind keeps the key's TTL deadline, like a
+    zrem."""
+    return request(node_addr, {"type": "client",
+                               "op": "zremrangebylex",
+                               "key": key, "min": min_name,
+                               "max": max_name},
                    timeout=timeout)
 
 
@@ -8346,6 +8429,30 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_zremrangebyrank.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_zremrangebylex = sub.add_parser(
+        "zremrangebylex",
+        help="delete the members of the sorted set at key whose "
+             "names fall in [min, max] and print the number of "
+             "members actually removed; removing the last member "
+             "deletes the key")
+    p_zremrangebylex.add_argument("key")
+    p_zremrangebylex.add_argument("min", nargs="?", default="-",
+                                  help="lowest member name, a bound "
+                                       "string: \"-\" for the lowest, "
+                                       "\"[name\" includes name, "
+                                       "\"(name\" excludes it")
+    p_zremrangebylex.add_argument("max", nargs="?", default="+",
+                                  help="highest member name, a bound "
+                                       "string: \"+\" for the highest, "
+                                       "\"[name\" includes name, "
+                                       "\"(name\" excludes it")
+    p_zremrangebylex.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zremrangebylex.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_zincrby = sub.add_parser(
         "zincrby",
         help="add INCREMENT (default 1.0) to MEMBER's score in the "
@@ -8514,6 +8621,7 @@ def main(argv: list[str] | None = None) -> int:
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
+              "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax",
               "zrange", "zrevrange", "zscore",
               "zrank", "zcard", "zrangebyscore",
@@ -8912,6 +9020,9 @@ def main(argv: list[str] | None = None) -> int:
     if op == "zremrangebyrank":
         msg["start"] = args.start
         msg["stop"] = args.stop
+    if op == "zremrangebylex":
+        msg["min"] = args.min
+        msg["max"] = args.max
     if op == "zincrby":
         msg["member"] = args.member
         msg["increment"] = args.increment
@@ -8922,6 +9033,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
+              "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax",
               "setex",
               "expireat",
@@ -9125,6 +9237,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zremrangebyscore"))
         elif op == "zremrangebyrank":
             print(resp.get("zremrangebyrank"))
+        elif op == "zremrangebylex":
+            print(resp.get("zremrangebylex"))
         elif op == "zincrby":
             print(resp.get("zincrby"))
         elif op == "zpopmin":

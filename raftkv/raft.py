@@ -48,7 +48,8 @@ import threading
 import time
 from pathlib import Path
 
-from .store import _parse_zscore_bound, ZMSCORE_MAX_MEMBERS
+from .store import (_parse_zlex_bound, _parse_zscore_bound,
+                    ZMSCORE_MAX_MEMBERS)
 from .transport import send_rpc, serve_in_background
 from .watch import WatchManager
 
@@ -1668,7 +1669,7 @@ class RaftNode:
                 # expireat, pexpireat, incr, incrbyfloat, setnx,
                 # getset, append, getdel, setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
-                # zremrangebyscore, zremrangebyrank,
+                # zremrangebyscore, zremrangebyrank, zremrangebylex,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -1927,6 +1928,28 @@ class RaftNode:
                     # past the end — changed nothing, so it fires
                     # nothing, like a zrem — and a failed one
                     # wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
+                elif (op == "zremrangebylex" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("zremrangebylex", 0) > 0):
+                    # A zremrangebylex that removed members
+                    # fires like the change it made: a ``del``
+                    # when the last member took the key with it,
+                    # a ``set`` with the new (sorted-set blob)
+                    # value while members remain. One that
+                    # removed nothing — a missing key or a range
+                    # matching nothing — changed nothing, so it
+                    # fires nothing, like a zrem — and a failed
+                    # one wrote nothing either.
                     if result.get("deleted"):
                         self.watch.notify(entry["command"]["key"],
                                           None, "del",
@@ -2221,6 +2244,7 @@ class RaftNode:
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
+                           "zremrangebylex",
                            "zincrby", "zpopmin", "zpopmax",
                            "xadd", "xtrim", "xdel",
                            "xgroup_create",
@@ -2308,7 +2332,9 @@ class RaftNode:
         removed members, or wrongtype for a zrem; the count of
         removed members in a score range, or wrongtype for a
         zremrangebyscore; the count of removed members in a rank
-        range, or wrongtype for a zremrangebyrank; the member's new
+        range, or wrongtype for a zremrangebyrank; the count of
+        removed members in a lex range, or wrongtype for a
+        zremrangebylex; the member's new
         score, or wrongtype / overflow for a zincrby; the popped
         [member, score] pairs, or wrongtype for a zpopmin /
         zpopmax; the entry
@@ -3307,7 +3333,7 @@ class RaftNode:
                       "hscan",
                       "geoadd", "geodist",
                       "zadd", "zrem", "zremrangebyscore",
-                      "zremrangebyrank", "zincrby", "zpopmin",
+                      "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                       "zpopmax", "zrange", "zrevrange",
                       "zscore",
                       "zrank", "zcard", "zrangebyscore",
@@ -3337,7 +3363,7 @@ class RaftNode:
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
-                             "zremrangebyrank/zincrby/zpopmin/"
+                             "zremrangebyrank/zremrangebylex/zincrby/zpopmin/"
                              "zpopmax/zrange/zrevrange/zscore/"
                              "zrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
@@ -4697,6 +4723,37 @@ class RaftNode:
                                  "must be integers"}
             command["start"] = start
             command["stop"] = stop
+        if op == "zremrangebylex":
+            # Delete the members of a sorted set whose names fall
+            # in [min, max]: the bounds must be Redis bound
+            # strings ("-" / "+" for the ends, "[name" for an
+            # inclusive bound, "(name" for an exclusive bound
+            # just past it) — the store parses them itself at
+            # apply time, so they are parsed here too, on the
+            # leader, before the entry is logged: a bound that
+            # does not parse is a client error, not a log entry
+            # that would raise at apply time. Whether the key
+            # holds a sorted set (and how many members are
+            # actually removed, and whether the last one deletes
+            # the key) is decided at apply time, like a CAS,
+            # not here.
+            low = msg.get("min", "-")
+            high = msg.get("max", "+")
+            for field, bound in (("min", low), ("max", high)):
+                if not isinstance(bound, str):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"zremrangebylex {field} must "
+                                     "be a bound string"}
+                try:
+                    _parse_zlex_bound(bound)
+                except ValueError:
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"zremrangebylex {field} is "
+                                     "not a bound string"}
+            command["min"] = low
+            command["max"] = high
         if op == "zincrby":
             # Add to one member's score: the member must be a
             # string and the increment a finite number (an int

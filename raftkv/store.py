@@ -1423,7 +1423,7 @@ class KVStore:
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
-        "zremrangebyrank", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
+        "zremrangebyrank", "zremrangebylex", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", and "xgroup_createconsumer" —
@@ -2748,6 +2748,75 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     "zremrangebyrank": removed}
+        elif op == "zremrangebylex":
+            # Delete the members of a sorted set whose names fall
+            # in [min, max], Redis ZREMRANGEBYLEX: the bounds are
+            # the same Redis bound strings as zrangebylex's —
+            # "-" / "+" for the ends, "[name" for an inclusive
+            # bound at that member, "(name" for an exclusive bound
+            # just past it — and the reply carries
+            # ``zremrangebylex`` — the number of members actually
+            # removed. The outcome is decided here, at this exact
+            # point in the log, so a retry with the same session
+            # id returns the first attempt's count from the dedup
+            # table instead of deleting twice. A missing key is a
+            # no-op, not an error: Redis answers 0 there, and the
+            # entry still committed (the outcome is the entry's
+            # result, not a client error). Removing the last
+            # member deletes the key outright, like a zrem — the
+            # key leaves the sorted index and takes its deadline
+            # with it, so there is nothing left to expire — and
+            # the reply carries ``deleted`` so the apply path
+            # fires a ``del`` watch event for it instead of a
+            # ``set`` one. Removing members while some remain
+            # keeps the key's deadline, like a zrem: it is an
+            # update of the value, not a fresh set, so it must
+            # not resurrect a key that is about to expire. A key
+            # holding a plain string fails with WRONGTYPE, like
+            # a zrem — a zremrangebylex must not parse bytes as
+            # member names — and writes nothing at all, like a
+            # failed zrem. The bounds were validated on the
+            # leader before the entry was logged, so by apply
+            # time they are well-formed — a hand-built log entry
+            # with bad bounds still raises rather than silently
+            # writing nonsense.
+            key = command["key"]
+            low, low_exclusive = _parse_zlex_bound(
+                command.get("min", "-"))
+            high, high_exclusive = _parse_zlex_bound(
+                command.get("max", "+"))
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "zremrangebylex": 0}
+            if not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zremrangebylex_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zremrangebylex failed: value "
+                                 f"of {key!r} is not a sorted set"}
+            members = _zset_members(current)
+            in_range = _zset_in_lex_range(
+                sorted(members),
+                low, low_exclusive, high, high_exclusive)
+            removed = 0
+            for member in in_range:
+                del members[member]
+                removed += 1
+            if not members:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "zremrangebylex": removed,
+                        "deleted": True}
+            self._data[key] = _zset_value(members)
+            return {"type": "client_response", "status": "ok",
+                    "zremrangebylex": removed}
         elif op == "zincrby":
             # Add ``increment`` to one member's score, Redis
             # ZINCRBY: a missing key is created as an empty
