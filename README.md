@@ -5623,6 +5623,34 @@ entries left in `log.jsonl` are dropped by their index on reload.
   attempt's score and pairs, read-your-writes through a Session,
   the TTL deadline surviving a zincrby and a pop, a pipelined
   zincrby and pop, and a restart keeping the set.
-  The next real thing on this surface is ZMSCORE, to read several
-  members' scores in one call, and ZRANGEBYLEX, to read members
-  by name range.
+  Since v0.100.0 the surface has it: `zmscore key member
+  [member ...]` (`zmscore` on the CLI, or the `zmscore` client op
+  on the wire) reads several members' scores in one call and
+  answers one score per requested member, aligned with the
+  request — None where a member is not in the set, and None in
+  every position when the key does not exist — and `zrangebylex
+  key [min] [max]` (`zrangebylex` on the CLI, or the
+  `zrangebylex` client op on the wire) reads the members whose
+  names fall in [min, max] in lexicographic order. The bounds
+  are Redis bound strings: "-" / "+" for the ends, "[name" for
+  an inclusive bound at that member, "(name" for an exclusive
+  bound just past it, so a range with min past max — including
+  the ends crossed, "+" to "-" — is [] rather than an error,
+  and the LIMIT counts into the matching members — a negative
+  offset counts as 0, a negative count means no cap. A member
+  repeated in one zmscore is answered once per occurrence, at
+  its score each time, like an hmget, and the member list is
+  capped at 1,000, the same scale as a zadd. Both reads ride
+  the same ReadIndex path as a get, so they are exactly as
+  linearizable, and a plain string value is a client error, not
+  a list. `tests/test_sorted_set.py` proves it: the scores in
+  request order with misses and repeats, the inclusive and
+  exclusive lex bounds with - / + and the crossed ends, the
+  LIMIT, WRONGTYPE on a string key at the wire and in the
+  store, bad member lists and bad bounds and bad limits
+  rejected, read-your-writes through a Session, the CLI
+  printing the scores and the members as JSON, and a restart
+  keeping the set.
+  The next real thing on this surface is ZREVRANGEBYLEX, to
+  read members by name range highest first, and ZLEXCOUNT, to
+  count them.

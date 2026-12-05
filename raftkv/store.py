@@ -240,6 +240,12 @@ ZADD_MAX_MEMBERS = 1000
 # cap, for the same reason.
 ZREM_MAX_MEMBERS = 1000
 
+# Largest number of members one ``zmscore`` may carry. The
+# members ride in one request and one reply, so an unbounded
+# list would let one call grow without limit — the same scale
+# as the zadd cap, for the same reason.
+ZMSCORE_MAX_MEMBERS = 1000
+
 
 def is_zset(value) -> bool:
     """Whether ``value`` is a sorted-set blob: a string carrying
@@ -340,6 +346,60 @@ def _zset_in_score_range(
         if score > high or (score == high and high_exclusive):
             continue
         out.append((member, score))
+    return out
+
+
+def _parse_zlex_bound(value) -> tuple[tuple[int, str], bool]:
+    """One ZRANGEBYLEX bound as ((rank, text), exclusive): a
+    string parsed the way Redis parses it — \"-\" for the lowest
+    member there is, \"+\" for the highest, \"[name\" for an
+    inclusive bound at that member name, \"(name\" for an
+    exclusive bound just past it. The rank orders the ends
+    against real names — 0 for \"-\", 1 for a member name, 2 for
+    \"+\" — so a bound of \"+\" as the low end sits past every
+    member and matches nothing, the way Redis answers an empty
+    list instead of an error, and a bound of \"-\" as the high
+    end sits before every member the same way. Anything else —
+    a non-string, or a string starting with anything but \"-\",
+    \"+\", \"[\", \"(\" — is a ValueError, like a bad zrangebyscore
+    bound. A pure function of the bound."""
+    if not isinstance(value, str):
+        raise ValueError(
+            "zrangebylex bounds must be strings")
+    if value == "-":
+        return (0, ""), False
+    if value == "+":
+        return (2, ""), False
+    exclusive = value.startswith("(")
+    if value.startswith("[") or exclusive:
+        return (1, value[1:]), exclusive
+    raise ValueError(
+        f"zrangebylex bound {value!r} must be \"-\", \"+\", "
+        "\"[name\", or \"(name\"")
+
+
+def _zset_in_lex_range(
+        names: list[str], low: tuple[int, str],
+        low_exclusive: bool, high: tuple[int, str],
+        high_exclusive: bool) -> list[str]:
+    """The member names of ``names`` — already in lexicographic
+    order — that fall in the range: at least ``low`` (strictly
+    past it when ``low_exclusive``) and at most ``high``
+    (strictly below it when ``high_exclusive``). The bounds ride
+    as (rank, text) pairs from ``_parse_zlex_bound``, and a
+    member name rides as (1, name), so the ends order against
+    real names — a low of \"+\" sits past every member and a high
+    of \"-\" before every member, and either makes the range
+    match nothing, like Redis answering an empty list instead
+    of an error. A pure function of the list and the bounds."""
+    out = []
+    for name in names:
+        key = (1, name)
+        if key < low or (key == low and low_exclusive):
+            continue
+        if key > high or (key == high and high_exclusive):
+            continue
+        out.append(name)
     return out
 
 
@@ -6293,6 +6353,84 @@ class KVStore:
         return len(_zset_in_score_range(
             _zset_ordered(_zset_members(value)),
             low, low_exclusive, high, high_exclusive))
+
+    def zmscore(self, key: str, members: list[str]
+                ) -> list[float | None]:
+        """The scores of ``members`` in the sorted set at ``key``,
+        aligned with the requested order — None in a position
+        whose member is not in the set, and None in every
+        position when the key does not exist, Redis ZMSCORE. A
+        member repeated in one call is answered once per
+        occurrence, at its score each time — the reply never
+        shifts after a miss or a repeat, like an hmget. Raises
+        TypeError when the value is not a sorted set, like
+        zscore on a plain string, and ValueError for a bad
+        member list — not a list, empty, longer than
+        ZMSCORE_MAX_MEMBERS, or holding a non-string — checked
+        before the key is looked up, so a bad list is an error
+        even on a missing key, like zrangebyscore. Pure read:
+        no log entry, no state change."""
+        if (not isinstance(members, list) or not members
+                or len(members) > ZMSCORE_MAX_MEMBERS
+                or any(not isinstance(m, str) for m in members)):
+            raise ValueError(
+                "zmscore members must be a list of 1 to "
+                f"{ZMSCORE_MAX_MEMBERS} strings")
+        value = self._data.get(key)
+        if value is None:
+            return [None] * len(members)
+        if not is_zset(value):
+            raise TypeError(
+                f"zmscore failed: value of {key!r} is not a "
+                "sorted set")
+        stored = _zset_members(value)
+        return [stored.get(m) for m in members]
+
+    def zrangebylex(self, key: str, min_name, max_name,
+                    offset: int = 0,
+                    count: int | None = None) -> list:
+        """The members of the sorted set at ``key`` whose names
+        fall in [``min_name``, ``max_name``], in lexicographic
+        order, Redis ZRANGEBYLEX. The bounds are Redis bound
+        strings: \"-\" / \"+\" for the ends, \"[name\" for an
+        inclusive bound at that member, \"(name\" for an
+        exclusive bound just past it. The LIMIT rides as
+        ``offset`` / ``count``: ``offset`` counts into the
+        matching members, a negative one counts as 0, and a
+        negative ``count`` means no cap, like Redis — a missing
+        key holds no members, so any range of it is []. Raises
+        TypeError when the value is not a sorted set, like
+        zrange on a plain string, and ValueError for a bad
+        bound or a bad limit — all checked before the key is
+        looked up, so a bad bound is an error even on a missing
+        key, like zrangebyscore. Pure read: no log entry, no
+        state change."""
+        low, low_exclusive = _parse_zlex_bound(min_name)
+        high, high_exclusive = _parse_zlex_bound(max_name)
+        if (not isinstance(offset, int) or isinstance(offset, bool)):
+            raise ValueError(
+                "zrangebylex offset must be an integer")
+        if (count is not None
+                and (not isinstance(count, int)
+                     or isinstance(count, bool))):
+            raise ValueError(
+                "zrangebylex count must be an integer")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrangebylex failed: value of {key!r} is not a "
+                "sorted set")
+        in_range = _zset_in_lex_range(
+            sorted(_zset_members(value)),
+            low, low_exclusive, high, high_exclusive)
+        if offset < 0:
+            offset = 0
+        if count is not None and count < 0:
+            count = None
+        return (in_range[offset:] if count is None
+                else in_range[offset:offset + count])
 
     def strlen(self, key: str) -> int:
         """Length of the string value at ``key`` — 0 when the key

@@ -1,6 +1,6 @@
 """Tests for raftkv sorted sets (zadd / zrange / zscore / zcard /
 zrem / zrevrange / zrank / zrangebyscore / zrevrangebyscore /
-zcount).
+zcount / zmscore / zrangebylex).
 
 A zadd is a write replicated through the Raft log like any
 other: {"op": "zadd", "key": k, "pairs": [[m, s], ...]} adds
@@ -28,7 +28,13 @@ zrangebyscore reads the members whose scores fall in [min, max]
 — "-inf" / "+inf" for the ends, "(N" for an exclusive bound —
 with a LIMIT riding as offset / count; a zrevrangebyscore reads
 the same members highest-scored first, with the bounds riding
-max first; a zcount counts them. A zremrangebyscore deletes the
+max first; a zcount counts them. A zmscore reads several
+members' scores in one call — one score per requested member,
+None where a member is not in the set. A zrangebylex reads the
+members whose names fall in [min, max] — "-" / "+" for the ends,
+"[name" for an inclusive bound, "(name" for an exclusive one —
+in lexicographic order, with a LIMIT riding as offset / count.
+A zremrangebyscore deletes the
 members whose scores fall in [min, max] and answers how many it
 removed; a zremrangebyrank deletes the members from start to
 stop inclusive, in score order, with the same negative-index and
@@ -134,6 +140,24 @@ def zcount(addr, key="board", min_score="-inf", max_score="+inf"):
     return client_request(addr, {"type": "client", "op": "zcount",
                                  "key": key, "min": min_score,
                                  "max": max_score})
+
+
+def zmscore(addr, key="board", members=None):
+    return client_request(addr, {"type": "client", "op": "zmscore",
+                                 "key": key,
+                                 "members": members if members
+                                 is not None else ["alice"]})
+
+
+def zrangebylex(addr, key="board", min_name="-", max_name="+",
+                offset=None, count=None):
+    msg = {"type": "client", "op": "zrangebylex", "key": key,
+           "min": min_name, "max": max_name}
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    return client_request(addr, msg)
 
 
 def zremrangebyscore(addr, key="board", min_score="-inf",
@@ -634,6 +658,99 @@ class TestSortedSetStore(unittest.TestCase):
         # A bad bound is an error even on a missing key.
         with self.assertRaises(ValueError):
             store.zcount("nope", "nope", "+inf")
+
+    def test_zmscore_reads_several_scores_in_request_order(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        self.assertEqual(store.zmscore("b", ["alice", "bob"]),
+                         [1.0, 2.0])
+        # A missing member is None in its own position, and a
+        # repeat is answered once per occurrence.
+        self.assertEqual(
+            store.zmscore("b", ["bob", "nope", "alice", "bob"]),
+            [2.0, None, 1.0, 2.0])
+        self.assertEqual(store.zmscore("b", ["nope"]), [None])
+        # A missing key is None in every position.
+        self.assertEqual(store.zmscore("nope", ["alice", "bob"]),
+                         [None, None])
+
+    def test_zmscore_rejects_bad_member_lists(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        for members in ([], "alice", [1], ["alice", None],
+                        ["alice"] * 1001):
+            with self.assertRaises(ValueError):
+                store.zmscore("b", members)
+        # A bad list is an error even on a missing key.
+        with self.assertRaises(ValueError):
+            store.zmscore("nope", [])
+
+    def test_zrangebylex_reads_members_by_name_range(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Lexicographic order, not score order: alice, bob,
+        # carol, dan.
+        self.assertEqual(store.zrangebylex("b", "-", "+"),
+                         ["alice", "bob", "carol", "dan"])
+        self.assertEqual(store.zrangebylex("b", "[bob", "[carol"),
+                         ["bob", "carol"])
+        self.assertEqual(store.zrangebylex("b", "(bob", "[carol"),
+                         ["carol"])
+        self.assertEqual(store.zrangebylex("b", "[bob", "(carol"),
+                         ["bob"])
+        self.assertEqual(store.zrangebylex("b", "(bob", "(carol"),
+                         [])
+        self.assertEqual(store.zrangebylex("b", "[dan", "+"),
+                         ["dan"])
+        self.assertEqual(store.zrangebylex("b", "-", "[alice"),
+                         ["alice"])
+        # The LIMIT counts into the matching members, like
+        # zrangebyscore's.
+        self.assertEqual(store.zrangebylex("b", "-", "+",
+                                          offset=1, count=2),
+                         ["bob", "carol"])
+        self.assertEqual(store.zrangebylex("b", "-", "+",
+                                          offset=-1, count=-1),
+                         ["alice", "bob", "carol", "dan"])
+        self.assertEqual(store.zrangebylex("b", "-", "+",
+                                          count=0), [])
+        # A range past the end, or with min past max, is []
+        # rather than an error — including the ends crossed.
+        self.assertEqual(store.zrangebylex("b", "[carol", "[bob"),
+                         [])
+        self.assertEqual(store.zrangebylex("b", "+", "-"), [])
+        self.assertEqual(store.zrangebylex("b", "[zzz", "+"), [])
+        self.assertEqual(store.zrangebylex("nope", "-", "+"), [])
+
+    def test_zmscore_zrangebylex_on_plain_string_raise(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        with self.assertRaises(TypeError):
+            store.zmscore("b", ["alice"])
+        with self.assertRaises(TypeError):
+            store.zrangebylex("b", "-", "+")
+
+    def test_zrangebylex_rejects_bad_bounds_and_limit(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        for low, high in (("alice", "+"), ("-", 1.0),
+                          (True, "+"), ("-", None),
+                          ("", "+"), ("[", "]")):
+            with self.assertRaises(ValueError):
+                store.zrangebylex("b", low, high)
+        with self.assertRaises(ValueError):
+            store.zrangebylex("b", "-", "+", offset=0.5)
+        with self.assertRaises(ValueError):
+            store.zrangebylex("b", "-", "+", count=True)
+        # A bad bound is an error even on a missing key.
+        with self.assertRaises(ValueError):
+            store.zrangebylex("nope", "nope", "+")
 
     def test_zremrangebyscore_removes_members_in_score_range(self):
         store = KVStore()
@@ -1646,6 +1763,204 @@ class TestSortedSetCluster(unittest.TestCase):
         finally:
             cluster.stop_all()
 
+    def test_zmscore_zrangebylex_reads(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            self.assertEqual(
+                zmscore(addr, members=["alice", "bob"])
+                .get("scores"),
+                [1.0, 2.0])
+            self.assertEqual(
+                zmscore(addr, members=["bob", "nope", "alice"])
+                .get("scores"),
+                [2.0, None, 1.0])
+            self.assertEqual(
+                zmscore(addr, key="nope",
+                        members=["alice", "bob"]).get("scores"),
+                [None, None])
+            self.assertEqual(
+                zrangebylex(addr).get("members"),
+                ["alice", "bob", "carol", "dan"])
+            self.assertEqual(
+                zrangebylex(addr, min_name="[bob",
+                            max_name="[carol").get("members"),
+                ["bob", "carol"])
+            self.assertEqual(
+                zrangebylex(addr, min_name="(bob",
+                            max_name="[carol").get("members"),
+                ["carol"])
+            self.assertEqual(
+                zrangebylex(addr, min_name="[bob",
+                            max_name="(carol").get("members"),
+                ["bob"])
+            self.assertEqual(
+                zrangebylex(addr, min_name="(bob",
+                            max_name="(carol").get("members"),
+                [])
+            self.assertEqual(
+                zrangebylex(addr, offset=1, count=2).get("members"),
+                ["bob", "carol"])
+            self.assertEqual(
+                zrangebylex(addr, min_name="[carol",
+                            max_name="[bob").get("members"), [])
+            self.assertEqual(
+                zrangebylex(addr, min_name="+",
+                            max_name="-").get("members"), [])
+            self.assertEqual(
+                zrangebylex(addr, key="nope").get("members"), [])
+        finally:
+            cluster.stop_all()
+
+    def test_zmscore_zrangebylex_on_plain_string_is_client_error(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            for resp in (zmscore(addr, members=["alice"]),
+                         zrangebylex(addr)):
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zmscore_zrangebylex_reject_bad_members_bounds_and_limit(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zmscore(addr, members=[]),
+                         zmscore(addr, members=["alice"] * 1001),
+                         zmscore(addr, members=[1]),
+                         zrangebylex(addr, min_name="alice"),
+                         zrangebylex(addr, min_name="-",
+                                     max_name=1.0),
+                         zrangebylex(addr, offset=0.5),
+                         zrangebylex(addr, count="two")):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zmscore_zrangebylex_read_your_writes(self):
+        # A Session read after its own write sees the scores and
+        # members that write added — and a zrem through the same
+        # session is visible to the lex reads that follow it,
+        # through the same watermark a get uses.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0})
+                self.assertEqual(resp.get("zadd"), 3, resp)
+                self.assertEqual(
+                    session.zmscore("board", ["alice", "bob",
+                                              "nope"])
+                    .get("scores"),
+                    [1.0, 2.0, None])
+                self.assertEqual(
+                    session.zrangebylex("board", "-", "+")
+                    .get("members"),
+                    ["alice", "bob", "carol"])
+                self.assertEqual(
+                    session.zrangebylex("board", "[bob", "[carol")
+                    .get("members"),
+                    ["bob", "carol"])
+                resp = session.zrem("board", "bob")
+                self.assertEqual(resp.get("zrem"), 1, resp)
+                self.assertEqual(
+                    session.zmscore("board", ["bob"]).get("scores"),
+                    [None])
+                self.assertEqual(
+                    session.zrangebylex("board", "-", "+")
+                    .get("members"),
+                    ["alice", "carol"])
+        finally:
+            cluster.stop_all()
+
+    def test_zmscore_zrangebylex_survive_restart(self):
+        # The blob is a plain string in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value — and the multi-score and lex reads come
+        # back after it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 3.0]]).get("zadd"), 3)
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zmscore(addr, members=["alice", "bob", "nope"])
+                .get("scores"),
+                [1.0, 2.0, None])
+            self.assertEqual(
+                zrangebylex(addr, min_name="[bob",
+                            max_name="+").get("members"),
+                ["bob", "carol"])
+        finally:
+            cluster.stop_all()
+
+    def test_zmscore_zrangebylex_cli(self):
+        # The ``zmscore`` and ``zrangebylex`` CLI subcommands
+        # print the scores and the members as JSON.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0]]).get("zadd"), 3)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zmscore",
+                 "board", "alice", "bob", "nope"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             [1.0, 2.0, None])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrangebylex",
+                 "board", "[bob", "+"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             ["bob", "carol"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrangebylex",
+                 "board", "-", "+", "--limit", "1", "1"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout), ["bob"])
+        finally:
+            cluster.stop_all()
 
     def test_zremrangebyscore_succeeds_and_replicates(self):
         cluster = Cluster(3)

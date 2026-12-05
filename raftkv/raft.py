@@ -48,7 +48,7 @@ import threading
 import time
 from pathlib import Path
 
-from .store import _parse_zscore_bound
+from .store import _parse_zscore_bound, ZMSCORE_MAX_MEMBERS
 from .transport import send_rpc, serve_in_background
 from .watch import WatchManager
 
@@ -3312,6 +3312,7 @@ class RaftNode:
                       "zscore",
                       "zrank", "zcard", "zrangebyscore",
                       "zrevrangebyscore", "zcount",
+                      "zmscore", "zrangebylex",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3339,7 +3340,7 @@ class RaftNode:
                              "zpopmax/zrange/zrevrange/zscore/"
                              "zrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
-                             "zcount/"
+                             "zcount/zmscore/zrangebylex/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -4064,6 +4065,93 @@ class RaftNode:
             return self._serve_read(zcount_key=key,
                                     zcount_min=low,
                                     zcount_max=high,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zmscore":
+            # The scores of several members of a sorted set, in
+            # one call — one score per requested member, aligned
+            # with the request, None where a member is not in
+            # the set and None everywhere when the key does not
+            # exist, Redis ZMSCORE. It rides the same
+            # ReadIndex/lease path as a ``get`` — one leadership
+            # confirmation, one apply wait — so the scores
+            # reflect the committed state as of the read index
+            # it names, exactly as linearizable, and a session
+            # read carries the same watermark a get would. A
+            # string key is a client error, not a list: the
+            # payload carries its own "status": "error" (see
+            # _serve_read), like zscore's wrongtype. The members
+            # must be a non-empty list of at most
+            # ZMSCORE_MAX_MEMBERS strings — an empty list names
+            # nothing to read, and a longer one would ride in
+            # one frame without bound — the same cap rationale
+            # as hmget's.
+            members = msg.get("members")
+            if (not isinstance(members, list) or not members
+                    or len(members) > ZMSCORE_MAX_MEMBERS
+                    or any(not isinstance(m, str)
+                           for m in members)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zmscore members must be a list of 1 "
+                                 f"to {ZMSCORE_MAX_MEMBERS} strings"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zmscore_key=key,
+                                    zmscore_members=list(members),
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zrangebylex":
+            # The members of a sorted set whose names fall in a
+            # lex range: the members from ``min`` to ``max`` in
+            # lexicographic order — "-" / "+" for the ends,
+            # "[name" for an inclusive bound, "(name" for an
+            # exclusive bound just past it — Redis ZRANGEBYLEX.
+            # It rides the same ReadIndex/lease path as a ``get``
+            # — one leadership confirmation, one apply wait —
+            # so the members reflect the committed state as of
+            # the read index it names, exactly as linearizable,
+            # and a session read carries the same watermark a
+            # get would. A string key is a client error, not a
+            # list: the payload carries its own "status":
+            # "error" (see _serve_read), like zrange's
+            # wrongtype. The bounds must be strings and the
+            # LIMIT an integer offset and an integer-or-absent
+            # count — so a malformed range is a client error,
+            # not a list of nonsense; the store parses the
+            # bounds itself too, so a hand-built request is an
+            # error there as well.
+            low = msg.get("min", "-")
+            high = msg.get("max", "+")
+            offset = msg.get("offset", 0)
+            count = msg.get("count")
+            for field, bound in (("min", low), ("max", high)):
+                if not isinstance(bound, str):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"zrangebylex {field} must be "
+                                     "a bound string"}
+            if (not isinstance(offset, int)
+                    or isinstance(offset, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangebylex offset must be an "
+                                 "integer"}
+            if (count is not None
+                    and (not isinstance(count, int)
+                         or isinstance(count, bool))):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangebylex count must be an "
+                                 "integer"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zrangebylex_key=key,
+                                    zrangebylex_min=low,
+                                    zrangebylex_max=high,
+                                    zrangebylex_offset=offset,
+                                    zrangebylex_count=count,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -6867,6 +6955,13 @@ class RaftNode:
                     zcount_key: str | None = None,
                     zcount_min: str | int | float = "-inf",
                     zcount_max: str | int | float = "+inf",
+                    zmscore_key: str | None = None,
+                    zmscore_members: list[str] | None = None,
+                    zrangebylex_key: str | None = None,
+                    zrangebylex_min: str = "-",
+                    zrangebylex_max: str = "+",
+                    zrangebylex_offset: int = 0,
+                    zrangebylex_count: int | None = None,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -7076,6 +7171,29 @@ class RaftNode:
         same way, so it is exactly as linearizable as a ``get``;
         a plain string value is a client error, not a count, and
         a bad bound is one too.
+        ``zmscore_key`` serves the scores of several members of
+        a sorted set in one call instead — one score per
+        requested member, aligned with the request, None where
+        a member is not in the set and None everywhere when the
+        key does not exist, Redis ZMSCORE — read off the applied
+        state machine the same way, so it is exactly as
+        linearizable as a ``get``; a plain string value is a
+        client error, not a list, and a bad member list is one
+        too. The reply carries ``scores`` — the scores in
+        request order.
+        ``zrangebylex_key`` serves the members of a sorted set
+        in a name range instead — the members whose names fall
+        in [``zrangebylex_min``, ``zrangebylex_max``], in
+        lexicographic order, Redis ZRANGEBYLEX — read off the
+        applied state machine the same way, so it is exactly as
+        linearizable as a ``get``; a plain string value is a
+        client error, not a list, and a bad bound or limit is
+        one too. The bounds are Redis bound strings — \"-\" /
+        \"+\" for the ends, \"[name\" for an inclusive bound,
+        \"(name\" for an exclusive bound just past it — and
+        ``zrangebylex_offset`` / ``zrangebylex_count`` cap the
+        page like Redis's LIMIT. The reply carries ``members``
+        — the member names in lexicographic order.
         ``xlen_key`` serves the size of a stream instead — the
         number of entries at that key, 0 for a missing key,
         Redis XLEN — read off the applied state machine the same
@@ -7595,6 +7713,41 @@ class RaftNode:
                 try:
                     return {"zcount": self.sm.zcount(
                         zcount_key, zcount_min, zcount_max)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zmscore_key is not None:
+                # The scores of several members of a sorted set
+                # in one call: one score per requested member,
+                # aligned with the request — None where a member
+                # is not in the set, None everywhere when the key
+                # does not exist, Redis ZMSCORE — with the same
+                # wrongtype rule as zscore: a plain string value
+                # is a client error, not a list, carried the same
+                # way, overriding the "ok" in the response
+                # literal. A bad member list is the same kind of
+                # error, from the store's own validation.
+                try:
+                    return {"scores": self.sm.zmscore(
+                        zmscore_key, zmscore_members)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zrangebylex_key is not None:
+                # The members of a sorted set in a name range:
+                # the members whose names fall in [min, max], in
+                # lexicographic order — "-" / "+" for the ends,
+                # "[name" for an inclusive bound, "(name" for an
+                # exclusive bound just past it, Redis ZRANGEBYLEX
+                # — with the same wrongtype rule as zrange: a
+                # plain string value is a client error, not a
+                # list, carried the same way, overriding the "ok"
+                # in the response literal. A bad bound or limit
+                # is the same kind of error, from the store's own
+                # validation.
+                try:
+                    return {"members": self.sm.zrangebylex(
+                        zrangebylex_key, zrangebylex_min,
+                        zrangebylex_max, zrangebylex_offset,
+                        zrangebylex_count)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if xlen_key is not None:
