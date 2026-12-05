@@ -3075,6 +3075,82 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def zrevrangebylex(self, key: str, max_name: str = "+",
+                       min_name: str = "-", offset: int = 0,
+                       count: int | None = None) -> dict:
+        """Ask for the members of the sorted set at ``key`` whose
+        names fall in [``min_name``, ``max_name``], in reverse
+        lexicographic order — Redis ZREVRANGEBYLEX, the bounds
+        riding max first like Redis: an empty list when the key
+        does not exist or the range matches nothing, and a
+        client error — not a list — when the key holds a plain
+        string. The bounds are Redis bound strings: "-"
+        / "+" for the ends, "[name" for an inclusive bound at
+        that member, "(name" for an exclusive bound just past
+        it. ``offset`` / ``count`` cap the page from the
+        highest end, like Redis's LIMIT. It rides the same
+        ReadIndex path as ``get``, so it carries the same
+        session watermark and advances the read watermark from
+        the reply's ``read_index`` exactly the same way:
+        members queried after your own write show the members
+        that write added, and a later read never goes backwards
+        past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zrevrangebylex",
+                     "key": key, "max": max_name, "min": min_name,
+                     "offset": offset, "count": count,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def zlexcount(self, key: str, min_name: str = "-",
+                  max_name: str = "+") -> dict:
+        """Ask how many members of the sorted set at ``key``
+        fall in [``min_name``, ``max_name``] — Redis ZLEXCOUNT:
+        0 when the key does not exist or the range matches
+        nothing, and a client error — not a count — when the
+        key holds a plain string. The bounds are Redis bound
+        strings: "-" / "+" for the ends, "[name" for an
+        inclusive bound, "(name" for an exclusive bound just
+        past it. It rides the same ReadIndex path as ``get``,
+        so it carries the same session watermark and advances
+        the read watermark from the reply's ``read_index``
+        exactly the same way: a count queried after your own
+        write counts the members that write added, and a later
+        read never goes backwards past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zlexcount",
+                     "key": key, "min": min_name, "max": max_name,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -6605,6 +6681,61 @@ def zrangebylex(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def zrevrangebylex(node_addr: tuple[str, int], key: str,
+                   max_name: str = "+", min_name: str = "-",
+                   offset: int = 0, count: int | None = None,
+                   timeout: float = 12.0) -> dict:
+    """Ask for the members of the sorted set at ``key`` whose
+    names fall in [``min_name``, ``max_name``], in reverse
+    lexicographic order, following leader redirects like
+    ``request`` — Redis ZREVRANGEBYLEX, the bounds riding max
+    first like Redis.
+
+    One request serves the members through the leader's ReadIndex
+    path, so they reflect the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is
+    the plain zrevrangebylex response (``status`` ``ok`` with
+    ``members`` — the member names in reverse lexicographic
+    order, an empty list when the key does not exist or the
+    range matches nothing — plus the ``read_index`` /
+    ``read_term`` it was measured at). The bounds are Redis
+    bound strings: "-" / "+" for the ends, "[name" for an
+    inclusive bound at that member, "(name" for an exclusive
+    bound just past it. ``offset`` / ``count`` cap the page
+    from the highest end, like Redis's LIMIT. A plain string
+    value is a client error, not a list."""
+    return request(node_addr, {"type": "client",
+                               "op": "zrevrangebylex",
+                               "key": key, "max": max_name,
+                               "min": min_name,
+                               "offset": offset, "count": count},
+                   timeout=timeout)
+
+
+def zlexcount(node_addr: tuple[str, int], key: str,
+              min_name: str = "-", max_name: str = "+",
+              timeout: float = 12.0) -> dict:
+    """Ask how many members of the sorted set at ``key`` fall in
+    [``min_name``, ``max_name``], following leader redirects
+    like ``request`` — Redis ZLEXCOUNT.
+
+    One request serves the count through the leader's ReadIndex
+    path, so it reflects the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is
+    the plain zlexcount response (``status`` ``ok`` with
+    ``zlexcount`` — the count, 0 when the key does not exist
+    or the range matches nothing — plus the ``read_index`` /
+    ``read_term`` it was measured at). The bounds are Redis
+    bound strings: "-" / "+" for the ends, "[name" for an
+    inclusive bound, "(name" for an exclusive bound just past
+    it. A plain string value is a client error, not a count."""
+    return request(node_addr, {"type": "client",
+                               "op": "zlexcount",
+                               "key": key, "min": min_name,
+                               "max": max_name},
+                   timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -8134,6 +8265,43 @@ def main(argv: list[str] | None = None) -> int:
                                help="return at most COUNT members "
                                     "starting at OFFSET (a negative "
                                     "COUNT means no cap)")
+    p_zrevrangebylex = sub.add_parser(
+        "zrevrangebylex",
+        help="print the members of the sorted set at key whose "
+             "names fall in [min, max], in reverse lexicographic "
+             "order, as JSON ([] when the key does not exist or "
+             "the range matches nothing)")
+    p_zrevrangebylex.add_argument("key")
+    p_zrevrangebylex.add_argument("max",
+                                  help="highest name, \"+\" for the "
+                                       "highest there is; \"[name\" "
+                                       "includes it, \"(name\" "
+                                       "excludes it")
+    p_zrevrangebylex.add_argument("min",
+                                  help="lowest name, \"-\" for the "
+                                       "lowest there is; \"[name\" "
+                                       "includes it, \"(name\" "
+                                       "excludes it")
+    p_zrevrangebylex.add_argument("--limit", nargs=2, type=int,
+                                  metavar=("OFFSET", "COUNT"),
+                                  help="return at most COUNT members "
+                                       "starting at OFFSET from the "
+                                       "highest end (a negative "
+                                       "COUNT means no cap)")
+    p_zlexcount = sub.add_parser(
+        "zlexcount",
+        help="print the number of members of the sorted set at "
+             "key whose names fall in [min, max] (0 when the key "
+             "does not exist or the range matches nothing)")
+    p_zlexcount.add_argument("key")
+    p_zlexcount.add_argument("min",
+                             help="lowest name, \"-\" for the "
+                                  "lowest there is; \"[name\" "
+                                  "includes it, \"(name\" excludes it")
+    p_zlexcount.add_argument("max",
+                             help="highest name, \"+\" for the "
+                                  "highest there is; \"[name\" "
+                                  "includes it, \"(name\" excludes it")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -8351,6 +8519,7 @@ def main(argv: list[str] | None = None) -> int:
               "zrank", "zcard", "zrangebyscore",
               "zrevrangebyscore", "zcount",
               "zmscore", "zrangebylex",
+              "zrevrangebylex", "zlexcount",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -8727,6 +8896,14 @@ def main(argv: list[str] | None = None) -> int:
         msg["max"] = args.max
         if args.limit is not None:
             msg["offset"], msg["count"] = args.limit
+    if op == "zrevrangebylex":
+        msg["max"] = args.max
+        msg["min"] = args.min
+        if args.limit is not None:
+            msg["offset"], msg["count"] = args.limit
+    if op == "zlexcount":
+        msg["min"] = args.min
+        msg["max"] = args.max
     if op == "zrem":
         msg["members"] = args.members
     if op == "zremrangebyscore":
@@ -8976,6 +9153,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("scores")))
         elif op == "zrangebylex":
             print(json.dumps(resp.get("members")))
+        elif op == "zrevrangebylex":
+            print(json.dumps(resp.get("members")))
+        elif op == "zlexcount":
+            print(resp.get("zlexcount"))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

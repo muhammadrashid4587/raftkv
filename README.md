@@ -5651,6 +5651,29 @@ entries left in `log.jsonl` are dropped by their index on reload.
   rejected, read-your-writes through a Session, the CLI
   printing the scores and the members as JSON, and a restart
   keeping the set.
-  The next real thing on this surface is ZREVRANGEBYLEX, to
-  read members by name range highest first, and ZLEXCOUNT, to
-  count them.
+  Since v0.101.0 the surface has it: `zrevrangebylex key [max]
+  [min] [--limit offset count]` (`zrevrangebylex` on the CLI, or
+  the `zrevrangebylex` client op on the wire) reads the members
+  whose names fall in [min, max] in reverse lexicographic order
+  — the bounds riding max first, like Redis — and `zlexcount
+  key [min] [max]` (`zlexcount` on the CLI, or the `zlexcount`
+  client op on the wire) counts the members in the range, 0
+  when the key does not exist or the range matches nothing. The
+  bounds are the same Redis bound strings as zrangebylex's: "-"
+  / "+" for the ends, "[name" for an inclusive bound at that
+  member, "(name" for an exclusive bound just past it, so a
+  range with max below min — including the ends crossed, "-" to
+  "+" — is [] / 0 rather than an error, and the LIMIT counts
+  into the matching members from the highest end — a negative
+  offset counts as 0, a negative count means no cap. Both reads
+  ride the same ReadIndex path as a get, so they are exactly as
+  linearizable, and a plain string value is a client error, not
+  a list or a count. `tests/test_sorted_set.py` proves it: the
+  reverse order with inclusive and exclusive bounds and the
+  crossed ends, the LIMIT from the highest end, the count with
+  the same bounds, WRONGTYPE on a string key at the wire and in
+  the store, bad bounds and bad limits rejected,
+  read-your-writes through a Session, the CLI printing the
+  members as JSON and the count, and a restart keeping the set.
+  The next real thing on this surface is ZREMRANGEBYLEX, to
+  delete members by name range.

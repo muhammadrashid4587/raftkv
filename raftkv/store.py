@@ -6432,6 +6432,81 @@ class KVStore:
         return (in_range[offset:] if count is None
                 else in_range[offset:offset + count])
 
+    def zrevrangebylex(self, key: str, max_name, min_name,
+                       offset: int = 0,
+                       count: int | None = None) -> list:
+        """The members of the sorted set at ``key`` whose names
+        fall in [``min_name``, ``max_name``], in reverse
+        lexicographic order, Redis ZREVRANGEBYLEX — the bounds
+        ride max first, like Redis, so the call reads
+        (``max_name``, ``min_name``). The bounds are the same
+        Redis bound strings as zrangebylex's: \"-\" / \"+\" for
+        the ends, \"[name\" for an inclusive bound at that
+        member, \"(name\" for an exclusive bound just past it.
+        The LIMIT rides as ``offset`` / ``count`` and counts
+        into the matching members from the highest end — a
+        negative offset counts as 0, and a negative ``count``
+        means no cap, like zrangebylex. A missing key holds no
+        members, so any range of it is []. Raises TypeError
+        when the value is not a sorted set, like zrangebylex
+        on a plain string, and ValueError for a bad bound or
+        a bad limit — all checked before the key is looked up,
+        so a bad bound is an error even on a missing key.
+        Pure read: no log entry, no state change."""
+        low, low_exclusive = _parse_zlex_bound(min_name)
+        high, high_exclusive = _parse_zlex_bound(max_name)
+        if (not isinstance(offset, int) or isinstance(offset, bool)):
+            raise ValueError(
+                "zrevrangebylex offset must be an integer")
+        if (count is not None
+                and (not isinstance(count, int)
+                     or isinstance(count, bool))):
+            raise ValueError(
+                "zrevrangebylex count must be an integer")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_zset(value):
+            raise TypeError(
+                f"zrevrangebylex failed: value of {key!r} is not a "
+                "sorted set")
+        in_range = _zset_in_lex_range(
+            sorted(_zset_members(value)),
+            low, low_exclusive, high, high_exclusive)
+        in_range.reverse()
+        if offset < 0:
+            offset = 0
+        if count is not None and count < 0:
+            count = None
+        return (in_range[offset:] if count is None
+                else in_range[offset:offset + count])
+
+    def zlexcount(self, key: str, min_name, max_name) -> int:
+        """The number of members of the sorted set at ``key``
+        whose names fall in [``min_name``, ``max_name``], Redis
+        ZLEXCOUNT: 0 when the key does not exist, and 0 when
+        the range matches nothing. The bounds are the same
+        Redis bound strings as zrangebylex's: \"-\" / \"+\" for
+        the ends, \"[name\" for an inclusive bound, \"(name\"
+        for an exclusive bound just past it. Raises TypeError
+        when the value is not a sorted set, like zcard on a
+        plain string, and ValueError for a bad bound — checked
+        before the key is looked up, so a bad bound is an error
+        even on a missing key, like zrangebylex. Pure read: no
+        log entry, no state change."""
+        low, low_exclusive = _parse_zlex_bound(min_name)
+        high, high_exclusive = _parse_zlex_bound(max_name)
+        value = self._data.get(key)
+        if value is None:
+            return 0
+        if not is_zset(value):
+            raise TypeError(
+                f"zlexcount failed: value of {key!r} is not a "
+                "sorted set")
+        return len(_zset_in_lex_range(
+            sorted(_zset_members(value)),
+            low, low_exclusive, high, high_exclusive))
+
     def strlen(self, key: str) -> int:
         """Length of the string value at ``key`` — 0 when the key
         does not exist, Redis STRLEN. Raises TypeError when the

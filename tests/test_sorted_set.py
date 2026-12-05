@@ -160,6 +160,24 @@ def zrangebylex(addr, key="board", min_name="-", max_name="+",
     return client_request(addr, msg)
 
 
+def zrevrangebylex(addr, key="board", max_name="+", min_name="-",
+                   offset=None, count=None):
+    msg = {"type": "client", "op": "zrevrangebylex", "key": key,
+           "max": max_name, "min": min_name}
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    return client_request(addr, msg)
+
+
+def zlexcount(addr, key="board", min_name="-", max_name="+"):
+    return client_request(addr, {"type": "client",
+                                 "op": "zlexcount", "key": key,
+                                 "min": min_name,
+                                 "max": max_name})
+
+
 def zremrangebyscore(addr, key="board", min_score="-inf",
                      max_score="+inf", client_id=None,
                      request_id=None):
@@ -751,6 +769,106 @@ class TestSortedSetStore(unittest.TestCase):
         # A bad bound is an error even on a missing key.
         with self.assertRaises(ValueError):
             store.zrangebylex("nope", "nope", "+")
+
+    def test_zrevrangebylex_reads_members_highest_first(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Reverse lexicographic order, not reverse score order:
+        # dan, carol, bob, alice.
+        self.assertEqual(store.zrevrangebylex("b", "+", "-"),
+                         ["dan", "carol", "bob", "alice"])
+        self.assertEqual(store.zrevrangebylex("b", "[carol",
+                                              "[bob"),
+                         ["carol", "bob"])
+        self.assertEqual(store.zrevrangebylex("b", "[carol",
+                                              "(bob"),
+                         ["carol"])
+        self.assertEqual(store.zrevrangebylex("b", "(carol",
+                                              "[bob"),
+                         ["bob"])
+        self.assertEqual(store.zrevrangebylex("b", "(carol",
+                                              "(bob"),
+                         [])
+        self.assertEqual(store.zrevrangebylex("b", "[alice", "-"),
+                         ["alice"])
+        self.assertEqual(store.zrevrangebylex("b", "+", "[dan"),
+                         ["dan"])
+        # The LIMIT counts into the matching members from the
+        # highest end, like zrangebyscore's reverse.
+        self.assertEqual(store.zrevrangebylex("b", "+", "-",
+                                             offset=1, count=2),
+                         ["carol", "bob"])
+        self.assertEqual(store.zrevrangebylex("b", "+", "-",
+                                             offset=-1, count=-1),
+                         ["dan", "carol", "bob", "alice"])
+        self.assertEqual(store.zrevrangebylex("b", "+", "-",
+                                             count=0), [])
+        # A range past the end, or with max below min, is []
+        # rather than an error — including the ends crossed.
+        self.assertEqual(store.zrevrangebylex("b", "[bob",
+                                              "[carol"),
+                         [])
+        self.assertEqual(store.zrevrangebylex("b", "-", "+"), [])
+        self.assertEqual(store.zrevrangebylex("b", "[aaa", "-"),
+                         [])
+        self.assertEqual(store.zrevrangebylex("nope", "+", "-"),
+                         [])
+
+    def test_zlexcount_counts_members_in_name_range(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        self.assertEqual(store.zlexcount("b", "-", "+"), 4)
+        self.assertEqual(store.zlexcount("b", "[bob", "[carol"),
+                         2)
+        self.assertEqual(store.zlexcount("b", "(bob", "[carol"),
+                         1)
+        self.assertEqual(store.zlexcount("b", "[bob", "(carol"),
+                         1)
+        self.assertEqual(store.zlexcount("b", "(bob", "(carol"),
+                         0)
+        self.assertEqual(store.zlexcount("b", "[dan", "+"), 1)
+        self.assertEqual(store.zlexcount("b", "-", "[alice"), 1)
+        self.assertEqual(store.zlexcount("b", "[carol", "[bob"),
+                         0)
+        self.assertEqual(store.zlexcount("b", "+", "-"), 0)
+        self.assertEqual(store.zlexcount("nope", "-", "+"), 0)
+
+    def test_zrevrangebylex_zlexcount_on_plain_string_raise(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        with self.assertRaises(TypeError):
+            store.zrevrangebylex("b", "+", "-")
+        with self.assertRaises(TypeError):
+            store.zlexcount("b", "-", "+")
+
+    def test_zrevrangebylex_zlexcount_reject_bad_bounds_and_limit(
+            self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        for high, low in (("+", "alice"), (1.0, "-"),
+                          ("+", True), (None, "-"),
+                          ("+", ""), ("]", "[")):
+            with self.assertRaises(ValueError):
+                store.zrevrangebylex("b", high, low)
+        with self.assertRaises(ValueError):
+            store.zrevrangebylex("b", "+", "-", offset=0.5)
+        with self.assertRaises(ValueError):
+            store.zrevrangebylex("b", "+", "-", count=True)
+        for low, high in (("alice", "+"), ("-", 1.0),
+                          (True, "+"), ("-", None),
+                          ("", "+"), ("[", "]")):
+            with self.assertRaises(ValueError):
+                store.zlexcount("b", low, high)
+        # A bad bound is an error even on a missing key.
+        with self.assertRaises(ValueError):
+            store.zrevrangebylex("nope", "+", "nope")
+        with self.assertRaises(ValueError):
+            store.zlexcount("nope", "nope", "+")
 
     def test_zremrangebyscore_removes_members_in_score_range(self):
         store = KVStore()
@@ -1962,7 +2080,201 @@ class TestSortedSetCluster(unittest.TestCase):
         finally:
             cluster.stop_all()
 
-    def test_zremrangebyscore_succeeds_and_replicates(self):
+    def test_zrevrangebylex_zlexcount_reads(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dan", 0.5]]).get("zadd"), 4)
+            self.assertEqual(
+                zrevrangebylex(addr).get("members"),
+                ["dan", "carol", "bob", "alice"])
+            self.assertEqual(
+                zrevrangebylex(addr, max_name="[carol",
+                               min_name="[bob").get("members"),
+                ["carol", "bob"])
+            self.assertEqual(
+                zrevrangebylex(addr, max_name="[carol",
+                               min_name="(bob").get("members"),
+                ["carol"])
+            self.assertEqual(
+                zrevrangebylex(addr, max_name="(carol",
+                               min_name="[bob").get("members"),
+                ["bob"])
+            self.assertEqual(
+                zrevrangebylex(addr, offset=1,
+                               count=2).get("members"),
+                ["carol", "bob"])
+            self.assertEqual(
+                zrevrangebylex(addr, max_name="[bob",
+                               min_name="[carol").get("members"),
+                [])
+            self.assertEqual(
+                zrevrangebylex(addr, max_name="-",
+                               min_name="+").get("members"), [])
+            self.assertEqual(
+                zrevrangebylex(addr, key="nope").get("members"), [])
+            self.assertEqual(
+                zlexcount(addr).get("zlexcount"), 4)
+            self.assertEqual(
+                zlexcount(addr, min_name="[bob",
+                          max_name="[carol").get("zlexcount"), 2)
+            self.assertEqual(
+                zlexcount(addr, min_name="(bob",
+                          max_name="[carol").get("zlexcount"), 1)
+            self.assertEqual(
+                zlexcount(addr, min_name="[carol",
+                          max_name="[bob").get("zlexcount"), 0)
+            self.assertEqual(
+                zlexcount(addr, key="nope").get("zlexcount"), 0)
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrangebylex_zlexcount_on_plain_string_is_client_error(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            for resp in (zrevrangebylex(addr),
+                         zlexcount(addr)):
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrangebylex_zlexcount_reject_bad_bounds_and_limit(
+            self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zrevrangebylex(addr, max_name="+",
+                                       min_name="alice"),
+                         zrevrangebylex(addr, max_name=1.0),
+                         zrevrangebylex(addr, offset=0.5),
+                         zrevrangebylex(addr, count="two"),
+                         zlexcount(addr, min_name="alice"),
+                         zlexcount(addr, min_name="-",
+                                   max_name=1.0)):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zrevrangebylex_zlexcount_read_your_writes(self):
+        # A Session read after its own write sees the members
+        # that write added — and a zrem through the same session
+        # is visible to the reverse-lex reads and the lex count
+        # that follow it, through the same watermark a get uses.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0})
+                self.assertEqual(resp.get("zadd"), 3, resp)
+                self.assertEqual(
+                    session.zrevrangebylex("board", "+", "-")
+                    .get("members"),
+                    ["carol", "bob", "alice"])
+                self.assertEqual(
+                    session.zlexcount("board", "-", "+")
+                    .get("zlexcount"),
+                    3)
+                self.assertEqual(
+                    session.zlexcount("board", "[bob", "[carol")
+                    .get("zlexcount"),
+                    2)
+                resp = session.zrem("board", "bob")
+                self.assertEqual(resp.get("zrem"), 1, resp)
+                self.assertEqual(
+                    session.zrevrangebylex("board", "+", "-")
+                    .get("members"),
+                    ["carol", "alice"])
+                self.assertEqual(
+                    session.zlexcount("board", "-", "+")
+                    .get("zlexcount"),
+                    2)
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrangebylex_zlexcount_survive_restart(self):
+        # The blob is a plain string in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value — and the reverse-lex read and the lex
+        # count come back after it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 3.0]]).get("zadd"), 3)
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zrevrangebylex(addr, max_name="[carol",
+                               min_name="-").get("members"),
+                ["carol", "bob", "alice"])
+            self.assertEqual(
+                zlexcount(addr, min_name="[bob",
+                          max_name="+").get("zlexcount"), 2)
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrangebylex_zlexcount_cli(self):
+        # The ``zrevrangebylex`` and ``zlexcount`` CLI
+        # subcommands print the members as JSON and the count.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0]]).get("zadd"), 3)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrevrangebylex",
+                 "board", "+", "[bob"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             ["carol", "bob"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrevrangebylex",
+                 "board", "+", "-", "--limit", "1", "1"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout), ["bob"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zlexcount",
+                 "board", "[bob", "+"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "2")
+        finally:
+            cluster.stop_all()
         cluster = Cluster(3)
         try:
             cluster.start_all()
