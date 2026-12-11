@@ -1421,7 +1421,8 @@ class KVStore:
         zinterstore is a fresh set of its destination too, like a
         bitop — it clears the destination's deadline, and when the
         result is empty it deletes the destination outright,
-        deadline and all. A
+        deadline and all. A zrangestore / zdiffstore is a fresh
+        set of its destination the same way. A
         ``setex`` carries an absolute wall-clock deadline
         (``wall_deadline``, fixed by the leader before the entry
         was logged) instead of a log distance: it is recorded
@@ -1435,7 +1436,7 @@ class KVStore:
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
-        "zinterstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
+        "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", and "xgroup_createconsumer" —
@@ -2753,6 +2754,252 @@ class KVStore:
             self._wall_expiry.pop(key, None)
             return {"type": "client_response", "status": "ok",
                     op: len(combined)}
+        elif op == "zrangestore":
+            # Store a range of the sorted set at ``src`` at a
+            # destination key, Redis ZRANGESTORE: the members in
+            # the range — by rank (integer indexes, negative
+            # counting back from the end, clamped like a zrange),
+            # by score (Redis bound strings, like a
+            # zrangebyscore), or by lex (Redis bound strings,
+            # like a zrangebylex) — keep their scores exactly as
+            # they stood in the source. REV reverses the order
+            # the range is taken in before LIMIT applies, so a
+            # LIMIT with REV takes the highest-scored members
+            # first; unlike Redis, min and max keep their low /
+            # high meaning with REV — this store's reverse reads
+            # are separate ops with their own argument order
+            # (zrevrangebyscore takes max first), so a flag that
+            # silently swapped the bounds would be a trap — and
+            # LIMIT counts into the selected members (a negative
+            # offset counts as 0, a negative count means no cap,
+            # like a zrangebyscore LIMIT). The outcome is decided
+            # here, at this exact point in the log, so a retry
+            # with the same session id returns the first
+            # attempt's count from the dedup table instead of
+            # storing twice. The source is read whole before
+            # anything is written, so the destination may be
+            # the source itself — Redis allows that — and the
+            # range is computed from the source as it stood, not
+            # from a destination already overwritten. A missing
+            # source counts as an empty set, like a zunionstore
+            # with a missing source, and a source holding a plain
+            # string fails with WRONGTYPE, like a zadd, and writes
+            # nothing at all. The destination is a fresh set of
+            # the result, like a zunionstore: any deadline it had
+            # is cleared, log-entry or wall-clock, and when the
+            # result is empty the destination is deleted outright
+            # instead of storing an empty set — the reply carries
+            # ``deleted`` so the apply path fires a ``del`` watch
+            # event for it instead of a ``set`` one — while an
+            # empty result with no destination key to delete
+            # changes nothing and fires nothing. The reply
+            # carries the op name — the number of members in the
+            # stored set. The bounds were validated on the leader
+            # before the entry was logged (RANK: integer min /
+            # max; SCORE: numbers or bound strings; LEX: bound
+            # strings; REV a bool; LIMIT an integer offset and
+            # an integer-or-absent count), so by apply time they
+            # are well-formed — a hand-built log entry with bad
+            # bounds still raises rather than silently storing
+            # nonsense.
+            key = command["key"]
+            src = command.get("src")
+            if not isinstance(src, str):
+                raise ValueError(
+                    "zrangestore src must be a string")
+            by = command.get("by", "RANK")
+            if (not isinstance(by, str)
+                    or by.upper() not in ("RANK", "SCORE", "LEX")):
+                raise ValueError(
+                    "zrangestore by must be RANK, SCORE, or LEX")
+            by = by.upper()
+            rev = command.get("rev", False)
+            if not isinstance(rev, bool):
+                raise ValueError(
+                    "zrangestore rev must be a bool")
+            offset = command.get("offset", 0)
+            if (not isinstance(offset, int)
+                    or isinstance(offset, bool)):
+                raise ValueError(
+                    "zrangestore offset must be an integer")
+            count = command.get("count")
+            if (count is not None
+                    and (not isinstance(count, int)
+                         or isinstance(count, bool))):
+                raise ValueError(
+                    "zrangestore count must be an integer")
+            if by == "RANK":
+                lo = command.get("min", 0)
+                hi = command.get("max", -1)
+                if (not isinstance(lo, int)
+                        or isinstance(lo, bool)
+                        or not isinstance(hi, int)
+                        or isinstance(hi, bool)):
+                    raise ValueError(
+                        "zrangestore min and max must be integers")
+            elif by == "SCORE":
+                low, low_exclusive = _parse_zscore_bound(
+                    command.get("min", "-inf"))
+                high, high_exclusive = _parse_zscore_bound(
+                    command.get("max", "+inf"))
+            else:
+                low, low_exclusive = _parse_zlex_bound(
+                    command.get("min", "-"))
+                high, high_exclusive = _parse_zlex_bound(
+                    command.get("max", "+"))
+            current = self._data.get(src)
+            if current is None:
+                selected: list[tuple[str, float]] = []
+            elif not is_zset(current):
+                return {"type": "client_response",
+                        "status": "zrangestore_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "zrangestore failed: value of "
+                                 f"{src!r} is not a sorted set"}
+            else:
+                members = _zset_members(current)
+                ordered = _zset_ordered(members)
+                if by == "RANK":
+                    n = len(ordered)
+                    start = lo
+                    stop = hi
+                    if start < 0:
+                        start += n
+                    if stop < 0:
+                        stop += n
+                    if start < 0:
+                        start = 0
+                    if stop < 0:
+                        stop = 0
+                    if stop >= n:
+                        stop = n - 1
+                    selected = (ordered[start:stop + 1]
+                                if start <= stop and n else [])
+                elif by == "SCORE":
+                    selected = _zset_in_score_range(
+                        ordered, low, low_exclusive,
+                        high, high_exclusive)
+                else:
+                    names = _zset_in_lex_range(
+                        sorted(members), low, low_exclusive,
+                        high, high_exclusive)
+                    selected = [(name, members[name])
+                                for name in names]
+            if rev:
+                selected = list(reversed(selected))
+            if offset < 0:
+                offset = 0
+            if count is not None and count < 0:
+                count = None
+            page = (selected[offset:] if count is None
+                    else selected[offset:offset + count])
+            result = dict(page)
+            if not result:
+                # An empty result deletes the destination, like
+                # a zunionstore — no empty set is stored.
+                deleted = key in self._data
+                if deleted:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if idx < len(self._keys) and self._keys[idx] == key:
+                        del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "zrangestore": 0, "deleted": deleted}
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _zset_value(result)
+            self._expiry.pop(key, None)
+            self._wall_expiry.pop(key, None)
+            return {"type": "client_response", "status": "ok",
+                    "zrangestore": len(result)}
+        elif op == "zdiffstore":
+            # Store the difference of several sorted sets at a
+            # destination key, Redis ZDIFFSTORE: a member of the
+            # first source is kept only when no later source holds
+            # it, with its score from the first source exactly as
+            # it stood — there are no weights or aggregate to
+            # combine, unlike a zunionstore. The outcome is
+            # decided here, at this exact point in the log, so a
+            # retry with the same session id returns the first
+            # attempt's count from the dedup table instead of
+            # differencing twice. All sources are read before
+            # anything is written, so the destination may be one
+            # of its own sources — Redis allows that — and the
+            # difference is computed from the sources as they
+            # stood, not from a destination already overwritten.
+            # A missing source counts as an empty set, like a
+            # zunionstore, so a difference against a missing
+            # source keeps the first set whole, and a source
+            # holding a plain string fails with WRONGTYPE, like
+            # a zadd, and writes nothing at all — the destination
+            # is untouched even when it is also a source, since
+            # the failure is decided before anything is written.
+            # The destination is a fresh set of the result, like
+            # a zunionstore: any deadline it had is cleared,
+            # log-entry or wall-clock, and when the result is
+            # empty the destination is deleted outright instead
+            # of storing an empty set — the reply carries
+            # ``deleted`` so the apply path fires a ``del`` watch
+            # event for it instead of a ``set`` one — while an
+            # empty result with no destination key to delete
+            # changes nothing and fires nothing. The reply
+            # carries the op name — the number of members in the
+            # stored set. The keys were validated on the leader
+            # before the entry was logged (1 to
+            # ZUNIONSTORE_MAX_KEYS string keys — the same cap as
+            # a zunionstore, for the same reason), so by apply
+            # time they are well-formed — a hand-built log entry
+            # with bad keys still raises rather than silently
+            # differencing nonsense.
+            key = command["key"]
+            keys = command.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                raise ValueError(
+                    "zdiffstore keys must be a list of 1 to "
+                    f"{ZUNIONSTORE_MAX_KEYS} strings")
+            sources: list[dict[str, float]] = []
+            for source in keys:
+                current = self._data.get(source)
+                if current is None:
+                    sources.append({})
+                    continue
+                if not is_zset(current):
+                    return {"type": "client_response",
+                            "status": "zdiffstore_failed",
+                            "reason": "wrongtype",
+                            "current": current,
+                            "error": "zdiffstore failed: value of "
+                                     f"{source!r} is not a sorted set"}
+                sources.append(_zset_members(current))
+            rest = sources[1:]
+            result = {member: score
+                      for member, score in sources[0].items()
+                      if all(member not in other for other in rest)}
+            if not result:
+                # An empty result deletes the destination, like
+                # a zunionstore — no empty set is stored.
+                deleted = key in self._data
+                if deleted:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if idx < len(self._keys) and self._keys[idx] == key:
+                        del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        "zdiffstore": 0, "deleted": deleted}
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _zset_value(result)
+            self._expiry.pop(key, None)
+            self._wall_expiry.pop(key, None)
+            return {"type": "client_response", "status": "ok",
+                    "zdiffstore": len(result)}
         elif op == "zremrangebyscore":
             # Delete the members of a sorted set whose scores fall
             # in [min, max], Redis ZREMRANGEBYSCORE: the bounds

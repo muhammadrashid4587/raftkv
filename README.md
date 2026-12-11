@@ -5819,7 +5819,75 @@ entries left in `log.jsonl` are dropped by their index on reload.
   and zinterstore ops with a malformed one in position, and the
   CLI end to end. The honest limit is the same growth as xadd:
   the whole stored set is one blob, so a union of large sets
-  rewrites the blob whole — there is no index over members. The
-  roadmap is exhausted again, so the next real thing is a new
-  roadmap item grounded in this project's purpose, proposed by
-  the next run — candidates: ZRANGESTORE / ZDIFFSTORE.
+  rewrites the blob whole — there is no index over members.
+  Since v0.106.0 the surface has it too: `zrangestore dest src
+  min max [--by RANK|SCORE|LEX] [--rev] [--limit offset count]`
+  and `zdiffstore dest key [key ...]` (`zrangestore` /
+  `zdiffstore` on the CLI, or the `zrangestore` / `zdiffstore`
+  client ops on the wire) store a range of one sorted set, and
+  the difference of several, at the destination — Redis
+  ZRANGESTORE / ZDIFFSTORE — and answer with the number of
+  members in the stored set. A zrangestore keeps the members in
+  the range with their scores exactly as they stood in the
+  source: by rank (integer indexes, negative counting back from
+  the end, clamped like a zrange), by score (numbers or Redis
+  bound strings, like a zrangebyscore), or by lex (Redis bound
+  strings, like a zrangebylex), with bounds left out meaning
+  the whole range in that mode. REV reverses the order the range
+  is taken in before LIMIT applies, so a LIMIT with REV takes
+  the highest-scored members first — and unlike Redis, the
+  bounds keep their low / high meaning with REV, so a flag that
+  silently swapped them would be a trap; LIMIT counts into the
+  selected members, a negative offset counting as 0 and a
+  negative count meaning no cap, like a zrangebyscore LIMIT. A
+  zdiffstore keeps a member of the first source only when no
+  later source holds it, with its score from the first source
+  exactly as it stood — there are no weights or aggregate to
+  combine, unlike a zunionstore. A missing source counts as an
+  empty set, so a zrangestore of one stores nothing and a
+  zdiffstore against one keeps the first set whole, and the
+  destination may be one of its own sources — every source is
+  read before anything is written. The destination is a fresh
+  set of the result, like a zunionstore: any deadline it had is
+  cleared, and when the result is empty the destination is
+  deleted outright instead of storing an empty set — the reply
+  carries `deleted` so the apply path fires a `del` watch event
+  for it, while an empty result with no destination key to
+  delete changes nothing and fires nothing, and a stored result
+  fires a `set` event with the new blob value. A source holding
+  a plain string fails with WRONGTYPE instead of writing, and
+  writes nothing at all. The outcome is decided at apply time,
+  at the entry's exact position in the log, so a retry with the
+  same session id returns the first attempt's count instead of
+  storing twice, and the ops ride the same write path as a
+  `set` (group-commit batching, dedup, session watermark);
+  `{"op": "zrangestore", "key": d, "src": s, "by": "RANK",
+  "min": 0, "max": -1}` / `{"op": "zdiffstore", "key": d,
+  "keys": [k1, ...]}` are pipeline ops too.
+  `Session.zrangestore` / `Session.zdiffstore`,
+  `client.zrangestore` / `client.zdiffstore`, and `zrangestore`
+  / `zdiffstore` on the CLI expose them.
+  `tests/test_sorted_set.py` proves them: the rank range with
+  negative indexes and clamping, the score range with exclusive
+  bounds and the lex range with its bounds, REV with LIMIT
+  taking the highest-scored members first, the defaults storing
+  the whole set, the empty range deleting the destination with
+  its deadline, the destination as its own source, WRONGTYPE on
+  a string source at the wire and in the store with the
+  destination untouched, bad bounds, modes, and limits
+  rejected, the difference keeping only the members no later
+  source holds with a missing source keeping the first set
+  whole, replication to every node, the watch events on leader
+  and follower with a `set` on a store and a `del` on an empty
+  result, dedup of a retry returning the first attempt's count
+  without storing twice, surviving a restart keeping the stored
+  set, session read-your-writes, pipelined zrangestore and
+  zdiffstore ops with a malformed one in position, and the CLI
+  end to end. The honest limit is the same growth as a
+  zunionstore: the whole stored set is one blob, so a stored
+  range of a large set rewrites the blob whole — there is no
+  index over members. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run — candidates:
+  ZDIFF (the read-only difference) and the unified ZRANGE with
+  BYSCORE / BYLEX / REV / LIMIT / WITHSCORES.

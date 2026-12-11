@@ -1676,7 +1676,7 @@ class RaftNode:
                 # getset, append, getdel, setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
-                # zunionstore, zinterstore,
+                # zunionstore, zinterstore, zrangestore, zdiffstore,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -1999,12 +1999,14 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
-                elif (op in ("zunionstore", "zinterstore")
+                elif (op in ("zunionstore", "zinterstore",
+                             "zrangestore", "zdiffstore")
                         and result is not None
                         and result.get("status") == "ok"
                         and (result.get("deleted")
                              or result.get(op, 0) > 0)):
-                    # A zunionstore / zinterstore that stored
+                    # A zunionstore / zinterstore / zrangestore /
+                    # zdiffstore that stored
                     # members fires like the change it made: a
                     # ``del`` when an empty result took the
                     # destination with it, a ``set`` with the new
@@ -2278,6 +2280,7 @@ class RaftNode:
                            "zremrangebylex",
                            "zincrby", "zpopmin", "zpopmax",
                            "zunionstore", "zinterstore",
+                           "zrangestore", "zdiffstore",
                            "xadd", "xtrim", "xdel",
                            "xgroup_create",
                            "xreadgroup", "xreadgroup_multi", "xack",
@@ -2370,7 +2373,9 @@ class RaftNode:
         score, or wrongtype / overflow for a zincrby; the popped
         [member, score] pairs, or wrongtype for a zpopmin /
         zpopmax; the count of members in the stored set, or
-        wrongtype / overflow for a zunionstore / zinterstore; the entry
+        wrongtype / overflow for a zunionstore / zinterstore; the
+        count of members in the stored set, or wrongtype for a
+        zrangestore / zdiffstore; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3376,6 +3381,7 @@ class RaftNode:
                       "zrandmember",
                       "zscan",
                       "zunionstore", "zinterstore",
+                      "zrangestore", "zdiffstore",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3406,6 +3412,7 @@ class RaftNode:
                              "zcount/zmscore/zrangebylex/"
                              "zrevrangebylex/zlexcount/zrandmember/"
                              "zscan/zunionstore/zinterstore/"
+                             "zrangestore/zdiffstore/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -4837,6 +4844,125 @@ class RaftNode:
             if weights is not None:
                 command["weights"] = weights
             command["aggregate"] = aggregate.upper()
+        if op == "zrangestore":
+            # Store a range of the sorted set at ``src`` at the
+            # destination (this message's key): the source must
+            # be a string key, BY — RANK (the default), SCORE, or
+            # LEX, matched case-insensitively and normalized to
+            # upper case before it is logged, so every node
+            # applies the same spelling — and REV a bool. The
+            # bounds parse by mode — RANK takes integer min /
+            # max, SCORE numbers or Redis bound strings ("-inf"
+            # / "+inf" for the ends, "(N" for an exclusive bound
+            # just past N), LEX Redis bound strings ("-" / "+"
+            # for the ends, "[name" / "(name") — parsed here too,
+            # on the leader, before the entry is logged, with
+            # the store's own parsers, so a bound that does not
+            # parse is a client error, not a log entry that would
+            # raise at apply time. LIMIT rides as an integer
+            # offset (default 0) and an integer-or-absent count,
+            # like a zrangebyscore LIMIT. Whether the source
+            # holds a sorted set (and which members the range
+            # holds) is decided at apply time, like a CAS, not
+            # here.
+            src = msg.get("src")
+            if not isinstance(src, str):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangestore src must be a string"}
+            by = msg.get("by", "RANK")
+            if (not isinstance(by, str)
+                    or by.upper() not in ("RANK", "SCORE", "LEX")):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangestore by must be RANK, "
+                                 "SCORE, or LEX"}
+            by = by.upper()
+            rev = msg.get("rev", False)
+            if not isinstance(rev, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangestore rev must be a bool"}
+            offset = msg.get("offset", 0)
+            if (not isinstance(offset, int)
+                    or isinstance(offset, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangestore offset must be an "
+                                 "integer"}
+            count = msg.get("count")
+            if (count is not None
+                    and (not isinstance(count, int)
+                         or isinstance(count, bool))):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrangestore count must be an "
+                                 "integer"}
+            low = msg.get("min", 0 if by == "RANK" else
+                          "-inf" if by == "SCORE" else "-")
+            high = msg.get("max", -1 if by == "RANK" else
+                           "+inf" if by == "SCORE" else "+")
+            if by == "RANK":
+                if (not isinstance(low, int)
+                        or isinstance(low, bool)
+                        or not isinstance(high, int)
+                        or isinstance(high, bool)):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "zrangestore min and max must "
+                                     "be integers"}
+            elif by == "SCORE":
+                for field, bound in (("min", low), ("max", high)):
+                    if (isinstance(bound, bool)
+                            or not isinstance(bound, (str, int, float))):
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": f"zrangestore {field} must "
+                                         "be a number or a bound "
+                                         "string"}
+                    try:
+                        _parse_zscore_bound(bound)
+                    except ValueError:
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": f"zrangestore {field} is "
+                                         "not a number or a bound "
+                                         "string"}
+            else:
+                for field, bound in (("min", low), ("max", high)):
+                    if not isinstance(bound, str):
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": f"zrangestore {field} must "
+                                         "be a bound string"}
+                    try:
+                        _parse_zlex_bound(bound)
+                    except ValueError:
+                        return {"type": "client_response",
+                                "status": "error",
+                                "error": f"zrangestore {field} is "
+                                         "not a bound string"}
+            command["src"] = src
+            command["min"] = low
+            command["max"] = high
+            command["by"] = by
+            command["rev"] = rev
+            command["offset"] = offset
+            if count is not None:
+                command["count"] = count
+        if op == "zdiffstore":
+            # Store the difference of several sorted sets at the
+            # destination (this message's key): the sources must
+            # be a non-empty list of at most
+            # ZUNIONSTORE_MAX_KEYS string keys — the same cap as
+            # a zunionstore, for the same reason — so one entry
+            # never carries an unbounded key list. Whether each
+            # source holds a sorted set (and which members the
+            # difference holds) is decided at apply time, like a
+            # CAS, not here.
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} keys must be a list of 1 to "
+                                 f"{ZUNIONSTORE_MAX_KEYS} strings"}
+            command["keys"] = list(keys)
         if op == "zrem":
             # Delete members from a sorted set: the members must
             # be a non-empty list of at most ZREM_MAX_MEMBERS

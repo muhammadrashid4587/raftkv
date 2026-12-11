@@ -195,6 +195,7 @@ class Session:
                     "zincrby_failed", "zpopmin_failed",
                     "zpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
+                    "zrangestore_failed", "zdiffstore_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -487,7 +488,8 @@ class Session:
                             "zremrangebylex_failed",
                             "zincrby_failed", "zpopmin_failed",
                             "zpopmax_failed",
-                            "zunionstore_failed", "zinterstore_failed")
+                            "zunionstore_failed", "zinterstore_failed",
+                            "zrangestore_failed", "zdiffstore_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -3382,6 +3384,79 @@ class Session:
             msg["weights"] = list(weights)
         return self._write(msg)
 
+    def zrangestore(self, dest: str, src: str,
+                    min_value=None, max_value=None,
+                    by: str = "rank", rev: bool = False,
+                    offset: int = 0,
+                    count: int | None = None) -> dict:
+        """Store a range of the sorted set at ``src`` at ``dest``,
+        Redis ZRANGESTORE: the members in the range keep their
+        scores exactly as they stood in the source. ``by`` names
+        the range — "rank" (integer indexes, negative counting
+        back from the end, clamped like a zrange), "score"
+        (numbers or Redis bound strings, like a zrangebyscore),
+        or "lex" (Redis bound strings, like a zrangebylex) — and
+        ``min_value`` / ``max_value`` left out mean the whole
+        range in that mode (0..-1 by rank, -inf..+inf by score,
+        -..+ by lex). With ``rev`` the range is taken in reverse
+        order before LIMIT applies, so a LIMIT with REV takes the
+        highest-scored members first — and unlike Redis, the
+        bounds keep their low / high meaning with REV. ``offset``
+        counts into the selected members (a negative one counts
+        as 0) and ``count`` caps how many are stored (a negative
+        one means no cap), like a zrangebyscore LIMIT. A missing
+        source counts as an empty set, and the destination may
+        be the source itself. The reply carries ``zrangestore``
+        — the number of members in the stored set (0 with
+        ``deleted`` set when an empty result took the
+        destination with it). The outcome is decided at apply
+        time, at the entry's position in the log, so a retry with
+        the same session id returns the first attempt's count
+        instead of storing twice, and a successful zrangestore
+        clears the destination's TTL deadline, like a fresh set.
+        A source holding a plain string fails with
+        ``zrangestore_failed`` and reason ``wrongtype`` instead
+        of writing. A successful zrangestore advances the write
+        watermark from the reply's index, like any other write —
+        and so does a failed one, since it still committed its
+        entry."""
+        msg: dict = {"type": "client", "op": "zrangestore",
+                     "key": dest, "src": src, "by": by,
+                     "rev": rev, "offset": offset}
+        if min_value is not None:
+            msg["min"] = min_value
+        if max_value is not None:
+            msg["max"] = max_value
+        if count is not None:
+            msg["count"] = count
+        return self._write(msg)
+
+    def zdiffstore(self, dest: str, keys: list[str]) -> dict:
+        """Store the difference of the sorted sets at ``keys``
+        at ``dest``, Redis ZDIFFSTORE: a member of the first
+        source is kept only when no later source holds it, with
+        its score from the first source exactly as it stood —
+        there are no weights or aggregate to combine, unlike a
+        zunionstore. A missing source counts as an empty set, so
+        a difference against one keeps the first set whole, and
+        the destination may be one of its own sources. The reply
+        carries ``zdiffstore`` — the number of members in the
+        stored set (0 with ``deleted`` set when an empty result
+        took the destination with it). The outcome is decided at
+        apply time, at the entry's position in the log, so a
+        retry with the same session id returns the first
+        attempt's count instead of differencing twice, and a
+        successful zdiffstore clears the destination's TTL
+        deadline, like a fresh set. A source holding a plain
+        string fails with ``zdiffstore_failed`` and reason
+        ``wrongtype`` instead of writing. A successful zdiffstore
+        advances the write watermark from the reply's index, like
+        any other write — and so does a failed one, since it
+        still committed its entry."""
+        msg: dict = {"type": "client", "op": "zdiffstore",
+                     "key": dest, "keys": list(keys)}
+        return self._write(msg)
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -3724,7 +3799,14 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``zunionstore`` / ``zinterstore`` a string destination key
     and a non-empty list of at most 1000 string source keys,
     plus an optional list of one finite weight per key and an
-    optional ``aggregate`` of SUM / MIN / MAX."""
+    optional ``aggregate`` of SUM / MIN / MAX, ``zrangestore``
+    a string destination key and a string source key, plus an
+    optional ``by`` of RANK / SCORE / LEX, an optional ``rev``
+    flag, optional ``min`` / ``max`` bounds in that mode's shape
+    (integers by rank, numbers or bound strings by score, bound
+    strings by lex), and an optional LIMIT ``offset`` / ``count``,
+    ``zdiffstore`` a string destination key and a non-empty list
+    of at most 1000 string source keys."""
     if not isinstance(op, dict):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be an object with "
@@ -3743,6 +3825,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zunionstore", "zinterstore",
+                    "zrangestore", "zdiffstore",
                     "setex",
                     "expireat",
                     "pexpireat"):
@@ -3758,7 +3841,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_createconsumer, hset, "
                                "hdel, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
-                               "zpopmax, zunionstore, zinterstore, setex, expireat, or "
+                               "zpopmax, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
     if not isinstance(key, str):
@@ -4774,6 +4857,123 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} aggregate must "
                                    "be SUM, MIN, or MAX"}
         msg["aggregate"] = aggregate.upper()
+    if name == "zrangestore":
+        # ``src`` / ``by`` / ``rev`` / ``min`` / ``max`` /
+        # ``offset`` / ``count`` ride along with a pipelined
+        # zrangestore, validated here so a malformed one never
+        # goes on the wire: a string source key, a ``by`` of
+        # RANK / SCORE / LEX matched case-insensitively, a bool
+        # ``rev``, bounds in that mode's shape — integers by
+        # rank, numbers or Redis bound strings by score, bound
+        # strings by lex, parsed with the store's own parsers —
+        # and an integer LIMIT offset and an integer-or-absent
+        # count — the same shapes the server enforces (the
+        # server also parses the bounds, so a bad bound is still
+        # a client error there, not a log entry).
+        src = op.get("src")
+        if not isinstance(src, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zrangestore src must "
+                                   "be a string"}
+        msg["src"] = src
+        by = op.get("by", "RANK")
+        if (not isinstance(by, str)
+                or by.upper() not in ("RANK", "SCORE", "LEX")):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zrangestore by must "
+                                   "be RANK, SCORE, or LEX"}
+        msg["by"] = by.upper()
+        rev = op.get("rev", False)
+        if not isinstance(rev, bool):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zrangestore rev must "
+                                   "be a bool"}
+        msg["rev"] = rev
+        by = by.upper()
+        low = op.get("min", 0 if by == "RANK" else
+                     "-inf" if by == "SCORE" else "-")
+        high = op.get("max", -1 if by == "RANK" else
+                      "+inf" if by == "SCORE" else "+")
+        if by == "RANK":
+            if (not isinstance(low, int)
+                    or isinstance(low, bool)
+                    or not isinstance(high, int)
+                    or isinstance(high, bool)):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline zrangestore min "
+                                       "and max must be integers"}
+        elif by == "SCORE":
+            for field, bound in (("min", low), ("max", high)):
+                if (isinstance(bound, bool)
+                        or not isinstance(bound, (str, int, float))):
+                    return None, {"type": "client_response",
+                                  "status": "error",
+                                  "error": "pipeline zrangestore "
+                                           f"{field} must be a number "
+                                           "or a bound string"}
+                try:
+                    _parse_zscore_bound(bound)
+                except ValueError:
+                    return None, {"type": "client_response",
+                                  "status": "error",
+                                  "error": "pipeline zrangestore "
+                                           f"{field} is not a number "
+                                           "or a bound string"}
+        else:
+            for field, bound in (("min", low), ("max", high)):
+                if not isinstance(bound, str):
+                    return None, {"type": "client_response",
+                                  "status": "error",
+                                  "error": "pipeline zrangestore "
+                                           f"{field} must be a bound "
+                                           "string"}
+                try:
+                    _parse_zlex_bound(bound)
+                except ValueError:
+                    return None, {"type": "client_response",
+                                  "status": "error",
+                                  "error": "pipeline zrangestore "
+                                           f"{field} is not a bound "
+                                           "string"}
+        msg["min"] = low
+        msg["max"] = high
+        offset = op.get("offset", 0)
+        if (not isinstance(offset, int)
+                or isinstance(offset, bool)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zrangestore offset "
+                                   "must be an integer"}
+        msg["offset"] = offset
+        count = op.get("count")
+        if (count is not None
+                and (not isinstance(count, int)
+                     or isinstance(count, bool))):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zrangestore count "
+                                   "must be an integer"}
+        if count is not None:
+            msg["count"] = count
+    if name == "zdiffstore":
+        # ``keys`` ride along with a pipelined zdiffstore,
+        # validated here so a malformed one never goes on the
+        # wire: a non-empty list of at most 1000 string source
+        # keys — the same shape the server enforces (the server
+        # also caps the keys, so a huge list is still a client
+        # error there, not a log entry).
+        keys = op.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return None, {"type": "client_response", "status": "error",
+                          "error": "pipeline zdiffstore keys must "
+                                   "be a list of 1 to 1000 strings"}
+        msg["keys"] = list(keys)
     if name == "setex":
         # ``seconds`` rides along with a pipelined setex,
         # validated here so a malformed one never goes on the
@@ -7237,6 +7437,73 @@ def zinterstore(node_addr: tuple[str, int], dest: str,
     return request(node_addr, msg, timeout=timeout)
 
 
+def zrangestore(node_addr: tuple[str, int], dest: str, src: str,
+                min_value=None, max_value=None,
+                by: str = "rank", rev: bool = False,
+                offset: int = 0, count: int | None = None,
+                timeout: float = 12.0) -> dict:
+    """Store a range of the sorted set at ``src`` at ``dest``,
+    following leader redirects like ``request`` — Redis
+    ZRANGESTORE.
+
+    One request appends the zrangestore entry, so the count it
+    returns is decided at the entry's position in the log: the
+    reply is the plain zrangestore response (``status`` ``ok``
+    with ``zrangestore`` — the number of members in the stored
+    set — plus ``deleted`` when an empty result took the
+    destination with it — or ``zrangestore_failed`` with reason
+    ``wrongtype`` when the source value is a plain string).
+    ``by`` names the range — "rank" (integer indexes, negative
+    counting back from the end, clamped like a zrange), "score"
+    (numbers or Redis bound strings, like a zrangebyscore), or
+    "lex" (Redis bound strings, like a zrangebylex) — and bounds
+    left out mean the whole range in that mode. With ``rev`` the
+    range is taken in reverse order before LIMIT applies, so a
+    LIMIT with REV takes the highest-scored members first — and
+    unlike Redis, the bounds keep their low / high meaning with
+    REV. ``offset`` counts into the selected members and
+    ``count`` caps how many are stored, like a zrangebyscore
+    LIMIT. A missing source counts as an empty set, and the
+    destination may be the source itself. A successful
+    zrangestore clears the destination's TTL deadline, like a
+    fresh set."""
+    msg: dict = {"type": "client", "op": "zrangestore",
+                 "key": dest, "src": src, "by": by,
+                 "rev": rev, "offset": offset}
+    if min_value is not None:
+        msg["min"] = min_value
+    if max_value is not None:
+        msg["max"] = max_value
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
+
+
+def zdiffstore(node_addr: tuple[str, int], dest: str,
+               keys: list[str], timeout: float = 12.0) -> dict:
+    """Store the difference of the sorted sets at ``keys`` at
+    ``dest``, following leader redirects like ``request`` —
+    Redis ZDIFFSTORE.
+
+    One request appends the zdiffstore entry, so the count it
+    returns is decided at the entry's position in the log: the
+    reply is the plain zdiffstore response (``status`` ``ok``
+    with ``zdiffstore`` — the number of members in the stored
+    set — plus ``deleted`` when an empty result took the
+    destination with it — or ``zdiffstore_failed`` with reason
+    ``wrongtype`` when a source value is a plain string). A
+    member of the first source is kept only when no later source
+    holds it, with its score from the first source exactly as it
+    stood — there are no weights or aggregate to combine, unlike
+    a zunionstore. A missing source counts as an empty set, so a
+    difference against one keeps the first set whole; at most
+    1000 source keys per call. A successful zdiffstore clears
+    the destination's TTL deadline, like a fresh set."""
+    msg: dict = {"type": "client", "op": "zdiffstore",
+                 "key": dest, "keys": list(keys)}
+    return request(node_addr, msg, timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -8894,6 +9161,70 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_zinterstore.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_zrangestore = sub.add_parser(
+        "zrangestore",
+        help="store a range of the sorted set at SRC at the "
+             "destination key and print the number of members in "
+             "the stored set; members keep their scores, a missing "
+             "source counts as an empty set, and an empty result "
+             "deletes the destination")
+    p_zrangestore.add_argument("key",
+                               help="destination key")
+    p_zrangestore.add_argument("src",
+                               help="source key")
+    p_zrangestore.add_argument("min", nargs="?", default=None,
+                               help="lowest rank / score / member "
+                                    "in the range (default the start "
+                                    "of the set)")
+    p_zrangestore.add_argument("max", nargs="?", default=None,
+                               help="highest rank / score / member "
+                                    "in the range (default the end "
+                                    "of the set)")
+    p_zrangestore.add_argument("--by",
+                               choices=["RANK", "SCORE", "LEX"],
+                               default="RANK",
+                               help="how to read min and max: rank "
+                                    "indexes (default), score bounds, "
+                                    "or member-name bounds")
+    p_zrangestore.add_argument("--rev", action="store_true",
+                               help="take the range in reverse order "
+                                    "before LIMIT applies, so a LIMIT "
+                                    "takes the highest-scored members "
+                                    "first; the bounds keep their low "
+                                    "/ high meaning")
+    p_zrangestore.add_argument("--limit", nargs=2, type=int,
+                               default=None, metavar=("OFFSET",
+                                                      "COUNT"),
+                               help="skip OFFSET members of the range "
+                                    "and store at most COUNT "
+                                    "(a negative COUNT means no cap)")
+    p_zrangestore.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zrangestore.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_zdiffstore = sub.add_parser(
+        "zdiffstore",
+        help="store the difference of the sorted sets at KEYS at "
+             "the destination key and print the number of members "
+             "in the stored set; a member of the first source is "
+             "kept only when no later source holds it, a missing "
+             "source counts as an empty set, and an empty result "
+             "deletes the destination")
+    p_zdiffstore.add_argument("key",
+                              help="destination key")
+    p_zdiffstore.add_argument("keys", nargs="+",
+                              help="source keys: k1 k2 ... "
+                                   "(at most 1000 keys)")
+    p_zdiffstore.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zdiffstore.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -9140,6 +9471,7 @@ def main(argv: list[str] | None = None) -> int:
               "zrandmember",
               "zscan",
               "zunionstore", "zinterstore",
+              "zrangestore", "zdiffstore",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -9543,6 +9875,32 @@ def main(argv: list[str] | None = None) -> int:
                              f"{len(args.weights)} weights")
             msg["weights"] = args.weights
         msg["aggregate"] = args.aggregate
+    if op == "zrangestore":
+        msg["src"] = args.src
+        msg["by"] = args.by
+        msg["rev"] = args.rev
+        if args.by == "RANK":
+            # Rank bounds are integers: convert here, on the
+            # client, so a non-integer is a usage error, not a
+            # log entry — score and lex bounds ride as strings
+            # for the server's own parsers.
+            try:
+                if args.min is not None:
+                    msg["min"] = int(args.min)
+                if args.max is not None:
+                    msg["max"] = int(args.max)
+            except ValueError:
+                parser.error("zrangestore with --by RANK takes "
+                             "integer min and max")
+        else:
+            if args.min is not None:
+                msg["min"] = args.min
+            if args.max is not None:
+                msg["max"] = args.max
+        if args.limit is not None:
+            msg["offset"], msg["count"] = args.limit
+    if op == "zdiffstore":
+        msg["keys"] = args.keys
     if op == "zrem":
         msg["members"] = args.members
     if op == "zremrangebyscore":
@@ -9567,6 +9925,7 @@ def main(argv: list[str] | None = None) -> int:
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax",
               "zunionstore", "zinterstore",
+              "zrangestore", "zdiffstore",
               "setex",
               "expireat",
               "pexpireat", "xadd", "xtrim", "xdel", "xgroup_create",
@@ -9816,6 +10175,10 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zunionstore"))
         elif op == "zinterstore":
             print(resp.get("zinterstore"))
+        elif op == "zrangestore":
+            print(resp.get("zrangestore"))
+        elif op == "zdiffstore":
+            print(resp.get("zdiffstore"))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

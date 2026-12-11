@@ -245,6 +245,41 @@ def zinterstore(addr, dest="inter", keys=None, weights=None,
     return client_request(addr, msg)
 
 
+def zrangestore(addr, dest="stored", src="a", min_value=None,
+                max_value=None, by=None, rev=None, offset=None,
+                count=None, client_id=None, request_id=None):
+    msg = {"type": "client", "op": "zrangestore", "key": dest,
+           "src": src}
+    if min_value is not None:
+        msg["min"] = min_value
+    if max_value is not None:
+        msg["max"] = max_value
+    if by is not None:
+        msg["by"] = by
+    if rev is not None:
+        msg["rev"] = rev
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zdiffstore(addr, dest="diff", keys=None, client_id=None,
+               request_id=None):
+    msg = {"type": "client", "op": "zdiffstore", "key": dest,
+           "keys": keys if keys is not None else ["a", "b"]}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
 def zremrangebyscore(addr, key="board", min_score="-inf",
                      max_score="+inf", client_id=None,
                      request_id=None):
@@ -757,6 +792,295 @@ class TestSortedSetStore(unittest.TestCase):
                 store.apply({"op": "zunionstore", "key": "u",
                              "keys": ["a"],
                              "aggregate": bad_agg})
+
+    def test_zrangestore_rank_range(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0], ["dan", 4.0]]})
+        # Rank indexes, inclusive, in score order — the stored
+        # members keep their scores.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "min": 1, "max": 2})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zrangestore"), 2, resp)
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["bob", 2.0], ["carol", 3.0]])
+        # Negative indexes count back from the end, and indexes
+        # past either end are clamped, like a zrange.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "min": -2, "max": 99})
+        self.assertEqual(resp.get("zrangestore"), 2, resp)
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["carol", 3.0], ["dan", 4.0]])
+        # A range with start past stop stores nothing — and
+        # deletes the destination it had.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "min": 3, "max": 1})
+        self.assertEqual(resp.get("zrangestore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("r"), 0)
+        # Bounds left out mean the whole set.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a"})
+        self.assertEqual(resp.get("zrangestore"), 4, resp)
+        # A missing source stores nothing — and with no
+        # destination key to delete, nothing changes.
+        resp = store.apply({"op": "zrangestore", "key": "r2",
+                            "src": "nope"})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zrangestore"), 0, resp)
+        self.assertFalse(resp.get("deleted"))
+        self.assertEqual(store.zcard("r2"), 0)
+
+    def test_zrangestore_score_and_lex_ranges(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0], ["dan", 4.0]]})
+        # By score: the bounds parse like a zrangebyscore's,
+        # "(N" excluding N.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "by": "SCORE",
+                            "min": "(1", "max": 3})
+        self.assertEqual(resp.get("zrangestore"), 2, resp)
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["bob", 2.0], ["carol", 3.0]])
+        # By lex: the bounds parse like a zrangebylex's, and
+        # the mode spelling is case-insensitive.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "by": "lex",
+                            "min": "[bob", "max": "(dan"})
+        self.assertEqual(resp.get("zrangestore"), 2, resp)
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["bob", 2.0], ["carol", 3.0]])
+        # A score range that matches nothing stores nothing.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "by": "score",
+                            "min": 10, "max": 20})
+        self.assertEqual(resp.get("zrangestore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+
+    def test_zrangestore_rev_and_limit(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0], ["dan", 4.0]]})
+        # REV with a LIMIT takes the highest-scored members
+        # first — the bounds keep their low / high meaning.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "by": "score",
+                            "min": "-inf", "max": "+inf",
+                            "rev": True, "offset": 0, "count": 2})
+        self.assertEqual(resp.get("zrangestore"), 2, resp)
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["carol", 3.0], ["dan", 4.0]])
+        # An offset counts into the reversed order too.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "rev": True,
+                            "offset": 1, "count": 2})
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["bob", 2.0], ["carol", 3.0]])
+        # A negative offset counts as 0 and a negative count
+        # means no cap, like a zrangebyscore LIMIT.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "offset": -5, "count": -1})
+        self.assertEqual(resp.get("zrangestore"), 4, resp)
+        # An offset past the end stores nothing.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "a", "offset": 99, "count": 2})
+        self.assertEqual(resp.get("zrangestore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+
+    def test_zrangestore_empty_result_deletes_destination(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "r",
+                     "pairs": [["old", 1.0]]}, index=5)
+        store.apply({"op": "expire", "key": "r",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["r"], 15)
+        # An empty range deletes the destination, deadline and
+        # all, like a zunionstore of nothing.
+        resp = store.apply({"op": "zrangestore", "key": "r",
+                            "src": "nope"})
+        self.assertEqual(resp.get("zrangestore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("r"), 0)
+        self.assertNotIn("r", store._expiry)
+        keys, _ = store.keys("")
+        self.assertNotIn("r", keys)
+
+    def test_zrangestore_destination_may_be_source(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0]]})
+        # The range is computed from the source as it stood,
+        # not from a destination already overwritten.
+        resp = store.apply({"op": "zrangestore", "key": "a",
+                            "src": "a", "min": 0, "max": 1})
+        self.assertEqual(resp.get("zrangestore"), 2, resp)
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0], ["bob", 2.0]])
+
+    def test_zrangestore_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        # A plain-string source fails distinctly and writes
+        # nothing — the destination is untouched even when it
+        # is also the source.
+        resp = store.apply({"op": "zrangestore", "key": "a",
+                            "src": "s"})
+        self.assertEqual(resp.get("status"), "zrangestore_failed",
+                         resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(resp.get("current"), "plain", resp)
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0]])
+
+    def test_zrangestore_clears_ttl_deadline(self):
+        # A zrangestore is a fresh set of its destination, not an
+        # update: the deadline is cleared, like a zunionstore.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]}, index=5)
+        store.apply({"op": "zadd", "key": "r",
+                     "pairs": [["old", 9.0]]}, index=5)
+        store.apply({"op": "expire", "key": "r",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["r"], 15)
+        store.apply({"op": "zrangestore", "key": "r",
+                     "src": "a"}, index=6)
+        self.assertEqual(store.zrange("r", 0, -1, True),
+                         [["alice", 1.0]])
+        self.assertNotIn("r", store._expiry)
+        self.assertEqual(store.ttl("r", 6), (-1, None))
+
+    def test_zrangestore_rejects_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        for bad_src in (None, 5, ["a"]):
+            with self.assertRaises(ValueError, msg=repr(bad_src)):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": bad_src})
+        for bad_by in ("RANKX", 5, None):
+            with self.assertRaises(ValueError, msg=repr(bad_by)):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "by": bad_by})
+        for bad_rev in ("yes", 1):
+            with self.assertRaises(ValueError, msg=repr(bad_rev)):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "rev": bad_rev})
+        for bad_min, bad_max in (("x", 1), (0, "x"), (1.5, 2),
+                                 (0, True)):
+            with self.assertRaises(
+                    ValueError, msg=repr((bad_min, bad_max))):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "min": bad_min,
+                             "max": bad_max})
+        for bad_min, bad_max in (("nope", 3), (1, float("nan"))):
+            with self.assertRaises(
+                    ValueError, msg=repr((bad_min, bad_max))):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "by": "score",
+                             "min": bad_min, "max": bad_max})
+        for bad_min, bad_max in (("x", "+"), (5, "+")):
+            with self.assertRaises(
+                    ValueError, msg=repr((bad_min, bad_max))):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "by": "lex",
+                             "min": bad_min, "max": bad_max})
+        for bad_offset in ("x", True):
+            with self.assertRaises(ValueError, msg=repr(bad_offset)):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "offset": bad_offset})
+        for bad_count in ("x", True):
+            with self.assertRaises(ValueError, msg=repr(bad_count)):
+                store.apply({"op": "zrangestore", "key": "r",
+                             "src": "a", "count": bad_count})
+
+    def test_zdiffstore_keeps_only_first_set_members(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["dan", 4.0]]})
+        store.apply({"op": "zadd", "key": "c",
+                     "pairs": [["carol", 9.0]]})
+        # Only alice is in a and in neither b nor c — and the
+        # kept scores come from the first source as they stood.
+        resp = store.apply({"op": "zdiffstore", "key": "d",
+                            "keys": ["a", "b", "c"]})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zdiffstore"), 1, resp)
+        self.assertEqual(store.zrange("d", 0, -1, True),
+                         [["alice", 1.0]])
+        # A difference against a missing source keeps the first
+        # set whole.
+        resp = store.apply({"op": "zdiffstore", "key": "d",
+                            "keys": ["a", "nope"]})
+        self.assertEqual(resp.get("zdiffstore"), 3, resp)
+        self.assertEqual(store.zrange("d", 0, -1, True),
+                         [["alice", 1.0], ["bob", 2.0],
+                          ["carol", 3.0]])
+        # One source alone is the set itself.
+        resp = store.apply({"op": "zdiffstore", "key": "d",
+                            "keys": ["b"]})
+        self.assertEqual(resp.get("zdiffstore"), 2, resp)
+        self.assertEqual(store.zrange("d", 0, -1, True),
+                         [["dan", 4.0], ["bob", 10.0]])
+        # A difference that keeps nothing deletes the
+        # destination.
+        resp = store.apply({"op": "zdiffstore", "key": "d",
+                            "keys": ["a", "a"]})
+        self.assertEqual(resp.get("zdiffstore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("d"), 0)
+
+    def test_zdiffstore_destination_may_be_a_source(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 3.0]]})
+        # The difference is computed from the sources as they
+        # stood, not from a destination already overwritten.
+        resp = store.apply({"op": "zdiffstore", "key": "a",
+                            "keys": ["a", "b"]})
+        self.assertEqual(resp.get("zdiffstore"), 1, resp)
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0]])
+
+    def test_zdiffstore_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        # A plain-string source fails distinctly and writes
+        # nothing — the destination is untouched even when it
+        # is also a source.
+        resp = store.apply({"op": "zdiffstore", "key": "a",
+                            "keys": ["a", "s"]})
+        self.assertEqual(resp.get("status"), "zdiffstore_failed",
+                         resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(resp.get("current"), "plain", resp)
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0]])
+        self.assertEqual(store.zcard("d"), 0)
+
+    def test_zdiffstore_rejects_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        for bad_keys in ([], "a", [1], ["a"] * 1001):
+            with self.assertRaises(ValueError, msg=repr(bad_keys)):
+                store.apply({"op": "zdiffstore", "key": "d",
+                             "keys": bad_keys})
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -4266,6 +4590,375 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 zrange(addr, key="inter", withscores=True)
                 .get("members"), [["bob", 4.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0], ["dan", 4.0]])
+                .get("zadd"), 4)
+            # A zrangestore that stores members fires a ``set``
+            # watch event with the new blob value.
+            t, slot = watch_in_thread(addr, "stored", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zrangestore(addr, src="a", by="score",
+                               min_value="(1", max_value=3)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zrangestore"), 2, resp)
+            self.assertNotIn("deleted", resp)
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "set")
+            self.assertTrue(
+                events[0]["value"].startswith(ZSET_PREFIX))
+            self.assertEqual(
+                zrange(addr, key="stored", withscores=True)
+                .get("members"), [["bob", 2.0], ["carol", 3.0]])
+            # Every follower holds the same stored set: the range
+            # comes from the replicated blob, not the leader alone.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "stored", ["bob", "carol"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zdiffstore_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]])
+                .get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["dan", 4.0]])
+                .get("zadd"), 2)
+            resp = zdiffstore(addr, keys=["a", "b"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zdiffstore"), 2, resp)
+            self.assertEqual(
+                zrange(addr, key="diff", withscores=True)
+                .get("members"), [["alice", 1.0], ["carol", 3.0]])
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "diff", ["alice", "carol"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_on_plain_string_is_client_error(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a", pairs=[["alice", 1.0]])
+                .get("zadd"), 1)
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            resp = zrangestore(addr, src="s")
+            self.assertEqual(resp.get("status"), "zrangestore_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            # The destination was never written, anywhere.
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "s",
+                                 "plain"))
+                self.assertEqual(
+                    cluster.nodes[node_id].sm.zcard("stored"), 0)
+            resp = zdiffstore(addr, keys=["s", "a"])
+            self.assertEqual(resp.get("status"), "zdiffstore_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_rejects_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zrangestore(addr, src=5),
+                         zrangestore(addr, by="RANKX"),
+                         zrangestore(addr, by="rank",
+                                     min_value=1.5),
+                         zrangestore(addr, by="score",
+                                     min_value="nope"),
+                         zrangestore(addr, by="lex",
+                                     min_value="x"),
+                         zrangestore(addr, rev="yes"),
+                         zrangestore(addr, offset="x"),
+                         zrangestore(addr, count="x"),
+                         zdiffstore(addr, keys=[]),
+                         zdiffstore(addr, keys=["a"] * 1001)):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_dedup(self):
+        # A retry with the same session id returns the first
+        # attempt's count instead of storing twice — the stored
+        # scores prove it: a second store of the same range
+        # would not change them, so the dedup is proven by the
+        # reply carrying the first attempt's index.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            resp = zrangestore(addr, src="a",
+                               client_id="c1", request_id="r1")
+            self.assertEqual(resp.get("zrangestore"), 2, resp)
+            first_index = resp.get("index")
+            resp = zrangestore(addr, src="a",
+                               client_id="c1", request_id="r1")
+            self.assertEqual(resp.get("zrangestore"), 2, resp)
+            self.assertEqual(resp.get("index"), first_index, resp)
+            self.assertEqual(
+                zrange(addr, key="stored", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["bob", 2.0]])
+            # The same shape holds for a zdiffstore retry.
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            resp = zdiffstore(addr, keys=["a", "b"],
+                              client_id="c2", request_id="r1")
+            self.assertEqual(resp.get("zdiffstore"), 1, resp)
+            first_index = resp.get("index")
+            resp = zdiffstore(addr, keys=["a", "b"],
+                              client_id="c2", request_id="r1")
+            self.assertEqual(resp.get("zdiffstore"), 1, resp)
+            self.assertEqual(resp.get("index"), first_index, resp)
+            self.assertEqual(
+                zrange(addr, key="diff", withscores=True)
+                .get("members"), [["alice", 1.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_empty_result_deletes_dest(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="stored", pairs=[["old", 1.0]])
+                .get("zadd"), 1)
+            # An empty result fires a ``del`` watch event and
+            # deletes the destination outright.
+            t, slot = watch_in_thread(addr, "stored", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zrangestore(addr, src="nope")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zrangestore"), 0, resp)
+            self.assertTrue(resp.get("deleted"))
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "del")
+            self.assertIsNone(events[0]["value"])
+            self.assertEqual(zcard(addr, key="stored").get("zcard"), 0)
+            self.assertEqual(
+                zrange(addr, key="stored").get("members"), [])
+        finally:
+            cluster.stop_all()
+
+    def test_session_zrangestore_read_your_writes(self):
+        # A Session zrangestore after its own writes stores the
+        # range of the members those writes added, through the
+        # same watermark a get uses — and a later read through
+        # the same session sees the stored set.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("a", {"alice": 1.0,
+                                          "bob": 2.0,
+                                          "carol": 3.0})
+                self.assertEqual(resp.get("zadd"), 3, resp)
+                resp = session.zadd("b", {"bob": 10.0})
+                self.assertEqual(resp.get("zadd"), 1, resp)
+                resp = session.zrangestore("stored", "a",
+                                           min_value=1, max_value=2)
+                self.assertEqual(resp.get("zrangestore"), 2, resp)
+                resp = session.zrange("stored", withscores=True)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("members"),
+                                 [["bob", 2.0], ["carol", 3.0]])
+                resp = session.zdiffstore("diff", ["a", "b"])
+                self.assertEqual(resp.get("zdiffstore"), 2, resp)
+                resp = session.zrange("diff", withscores=True)
+                self.assertEqual(resp.get("members"),
+                                 [["alice", 1.0], ["carol", 3.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_pipelined(self):
+        # A pipelined zrangestore / zdiffstore appends its own
+        # entry and returns its own count, aligned with the ops
+        # around it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0]]},
+                    {"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0]]},
+                    {"op": "zrangestore", "key": "stored",
+                     "src": "a", "by": "score",
+                     "min": 1, "max": 2},
+                    {"op": "zdiffstore", "key": "diff",
+                     "keys": ["a", "b"]},
+                ])
+            self.assertEqual(len(replies), 4)
+            self.assertEqual(replies[0].get("zadd"), 3, replies[0])
+            self.assertEqual(replies[1].get("zadd"), 1, replies[1])
+            self.assertEqual(replies[2].get("zrangestore"), 2,
+                             replies[2])
+            self.assertEqual(replies[3].get("zdiffstore"), 2,
+                             replies[3])
+            self.assertEqual(
+                zrange(addr, key="stored", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["bob", 2.0]])
+            self.assertEqual(
+                zrange(addr, key="diff", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["carol", 3.0]])
+            # A malformed pipelined zrangestore never goes on the
+            # wire: its position comes back an error and the ops
+            # around it still run.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zrangestore", "key": "stored2",
+                     "src": "a", "by": "score", "min": "nope"},
+                    {"op": "zrangestore", "key": "stored2",
+                     "src": "a"},
+                ])
+            self.assertEqual(replies[0].get("status"), "error",
+                             replies[0])
+            self.assertEqual(replies[1].get("zrangestore"), 3,
+                             replies[1])
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_survives_restart(self):
+        # The stored set is a plain blob in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            self.assertEqual(
+                zrangestore(addr, src="a")
+                .get("zrangestore"), 2)
+            self.assertEqual(
+                zdiffstore(addr, keys=["a", "b"])
+                .get("zdiffstore"), 1)
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zrange(addr, key="stored", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["bob", 2.0]])
+            self.assertEqual(
+                zrange(addr, key="diff", withscores=True)
+                .get("members"), [["alice", 1.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrangestore_cli(self):
+        # The ``zrangestore`` / ``zdiffstore`` CLI subcommands
+        # print the number of members in the stored set.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0], ["dan", 4.0]])
+                .get("zadd"), 4)
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrangestore",
+                 "stored", "a", "1", "2"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "2")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zrangestore",
+                 "stored2", "a", "--by", "SCORE", "--rev",
+                 "--limit", "0", "2"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "2")
+            self.assertEqual(
+                zrange(addr, key="stored2", withscores=True)
+                .get("members"),
+                [["carol", 3.0], ["dan", 4.0]])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zdiffstore",
+                 "diff", "a", "b"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "3")
+            self.assertEqual(
+                zrange(addr, key="diff", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["carol", 3.0], ["dan", 4.0]])
         finally:
             cluster.stop_all()
 
