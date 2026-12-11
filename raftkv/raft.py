@@ -3341,6 +3341,7 @@ class RaftNode:
                       "zmscore", "zrangebylex",
                       "zrevrangebylex", "zlexcount",
                       "zrandmember",
+                      "zscan",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3370,6 +3371,7 @@ class RaftNode:
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/zmscore/zrangebylex/"
                              "zrevrangebylex/zlexcount/zrandmember/"
+                             "zscan/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -4319,6 +4321,56 @@ class RaftNode:
             return self._serve_read(zrandmember_key=key,
                                     zrandmember_count=count,
                                     zrandmember_withscores=withscores,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "zscan":
+            # One page of a sorted set: the [member, score]
+            # pairs from the cursor on, in score order — score
+            # first, member name second, the same order zrange
+            # reads them in — Redis ZSCAN. It rides the same
+            # ReadIndex/lease path as a ``get`` — one leadership
+            # confirmation, one apply wait — so the page reflects
+            # the committed state as of the read index it names,
+            # exactly as linearizable, and a session read carries
+            # the same watermark a get would. A string key is a
+            # client error, not a page: the payload carries its
+            # own "status": "error" (see _serve_read), like
+            # hscan's wrongtype. The cursor must be a
+            # non-negative integer (a bool is not one) — it is an
+            # offset into the score-ordered member list, so 0
+            # starts the scan and a reply's cursor of 0 ends it;
+            # the match must be a string glob when one is given;
+            # the count is a hint for how many members one call
+            # examines, default 10, at most HSCAN_MAX_COUNT —
+            # all validated here, on the leader, before anything
+            # is served, so a malformed scan is a client error,
+            # not a page of nonsense.
+            cursor = msg.get("cursor", 0)
+            if (not isinstance(cursor, int)
+                    or isinstance(cursor, bool) or cursor < 0):
+                return {"type": "client_response", "status": "error",
+                        "error": "zscan cursor must be a "
+                                 "non-negative integer"}
+            match = msg.get("match")
+            if match is not None and not isinstance(match, str):
+                return {"type": "client_response", "status": "error",
+                        "error": "zscan match must be a string"}
+            count = msg.get("count")
+            if count is None:
+                count = HSCAN_DEFAULT_COUNT
+            if (not isinstance(count, int) or isinstance(count, bool)
+                    or count < 1 or count > HSCAN_MAX_COUNT):
+                return {"type": "client_response", "status": "error",
+                        "error": "zscan count must be an integer "
+                                 f"between 1 and {HSCAN_MAX_COUNT}"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(zscan_key=key,
+                                    zscan_cursor=cursor,
+                                    zscan_match=match,
+                                    zscan_count=count,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -7171,6 +7223,10 @@ class RaftNode:
                     zrandmember_key: str | None = None,
                     zrandmember_count: int | None = None,
                     zrandmember_withscores: bool = False,
+                    zscan_key: str | None = None,
+                    zscan_cursor: int = 0,
+                    zscan_match: str | None = None,
+                    zscan_count: int = 10,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -7440,6 +7496,16 @@ class RaftNode:
         and ``members`` for the count form. The draw happens at
         serve time, so two identical calls may answer different
         members, exactly as in Redis.
+        ``zscan_key`` serves one page of a sorted set instead —
+        the [member, score] pairs from ``zscan_cursor`` on, at
+        most ``zscan_count`` members examined, filtered by the
+        glob in ``zscan_match`` when one is given, Redis ZSCAN
+        — read off the applied state machine the same way, so
+        it is exactly as linearizable as a ``get``; a plain
+        string value is a client error, not a page. The reply
+        carries ``cursor`` — the offset to resume from, 0 when
+        the scan is done — and ``pairs``, the page in score
+        order, score first, member name second.
         ``xlen_key`` serves the size of a stream instead — the
         number of entries at that key, 0 for a missing key,
         Redis XLEN — read off the applied state machine the same
@@ -8054,6 +8120,25 @@ class RaftNode:
                     if zrandmember_count is None:
                         return {"member": drawn}
                     return {"members": drawn}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zscan_key is not None:
+                # One page of a sorted set: the [member, score]
+                # pairs from the cursor on — at most zscan_count
+                # members examined, filtered by the glob in
+                # zscan_match when one is given — and the next
+                # cursor, 0 when the scan is done, Redis ZSCAN —
+                # with the same wrongtype rule as zrandmember: a
+                # plain string value is a client error, not a
+                # page, carried the same way, overriding the
+                # "ok" in the response literal. A bad cursor,
+                # match, or count is the same kind of error,
+                # from the store's own validation.
+                try:
+                    next_cursor, pairs = self.sm.zscan(
+                        zscan_key, zscan_cursor, zscan_match,
+                        zscan_count)
+                    return {"cursor": next_cursor, "pairs": pairs}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if xlen_key is not None:

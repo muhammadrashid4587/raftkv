@@ -48,7 +48,11 @@ member(s) of the set — one member with no count, or a list with
 one: a positive count draws distinct members, at most the size
 of the set, a negative count draws with replacement, and 0
 draws [] — with withscores riding each drawn member with its
-score as a [member, score] pair. A zincrby adds to one member's
+score as a [member, score] pair. A zscan reads one page of the
+set — the [member, score] pairs from a cursor on, in score
+order, at most COUNT members examined and filtered by a MATCH
+glob on member names — and the next cursor to pass back, 0 when
+the scan is done. A zincrby adds to one member's
 score and answers the member's new score — a missing key is
 created as an empty sorted set and a missing member starts at 0.
 A zpopmin / zpopmax removes and returns the lowest- /
@@ -62,7 +66,7 @@ import time
 import unittest
 
 from harness import Cluster, client_request, wait_for_key
-from raftkv.client import Session
+from raftkv.client import Session, zscan_all as client_zscan_all
 from raftkv.store import KVStore, ZSET_PREFIX
 from raftkv.transport import send_rpc
 
@@ -193,6 +197,14 @@ def zrandmember(addr, key="board", count=None, withscores=False):
         msg["count"] = count
     if withscores:
         msg["withscores"] = True
+    return client_request(addr, msg)
+
+
+def zscan(addr, key="board", cursor=0, match=None, count=10):
+    msg = {"type": "client", "op": "zscan", "key": key,
+           "cursor": cursor, "count": count}
+    if match is not None:
+        msg["match"] = match
     return client_request(addr, msg)
 
 
@@ -439,6 +451,76 @@ class TestSortedSetStore(unittest.TestCase):
                 store.zrandmember("b", bad)
         with self.assertRaises(ValueError):
             store.zrandmember("b", withscores=True)
+
+    def test_zscan_pages_in_score_order(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["dave", 3.0], ["carol", 2.0]]})
+        # Pages come back in score order — score first, member
+        # name second — and the cursor resumes exactly where
+        # the last page left off.
+        cursor, pairs = store.zscan("b", 0, count=2)
+        self.assertEqual(pairs, [["alice", 1.0], ["bob", 2.0]])
+        self.assertEqual(cursor, 2)
+        cursor, pairs = store.zscan("b", cursor, count=2)
+        self.assertEqual(pairs, [["carol", 2.0], ["dave", 3.0]])
+        self.assertEqual(cursor, 0)
+        # One page holds the whole set when the count covers it.
+        self.assertEqual(store.zscan("b", 0, count=10),
+                         (0, [["alice", 1.0], ["bob", 2.0],
+                              ["carol", 2.0], ["dave", 3.0]]))
+        # MATCH filters member names: a selective pattern can
+        # answer a page with no pairs at all and a cursor still
+        # to go, since COUNT bounds the members examined, not
+        # the pairs returned.
+        cursor, pairs = store.zscan("b", 0, match="c*", count=1)
+        self.assertEqual(pairs, [])
+        self.assertEqual(cursor, 1)
+        cursor, pairs = store.zscan("b", cursor, match="c*",
+                                    count=1)
+        self.assertEqual(pairs, [])
+        self.assertEqual(cursor, 2)
+        cursor, pairs = store.zscan("b", cursor, match="c*",
+                                    count=1)
+        self.assertEqual(pairs, [["carol", 2.0]])
+        self.assertEqual(cursor, 3)
+        cursor, pairs = store.zscan("b", cursor, match="c*",
+                                    count=1)
+        self.assertEqual(pairs, [])
+        self.assertEqual(cursor, 0)
+        # A glob with ? and a character class matches too.
+        self.assertEqual(store.zscan("b", 0, match="b?b", count=10),
+                         (0, [["bob", 2.0]]))
+        self.assertEqual(store.zscan("b", 0, match="[ad]*",
+                                     count=10),
+                         (0, [["alice", 1.0], ["dave", 3.0]]))
+
+    def test_zscan_missing_key_and_wrongtype(self):
+        store = KVStore()
+        self.assertEqual(store.zscan("nope"), (0, []))
+        self.assertEqual(store.zscan("nope", 5), (0, []))
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        # A cursor past the end finishes the scan.
+        self.assertEqual(store.zscan("b", 1), (0, []))
+        self.assertEqual(store.zscan("b", 100), (0, []))
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        with self.assertRaises(TypeError):
+            store.zscan("s")
+
+    def test_zscan_rejects_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        for bad in (-1, 1.5, "0", True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                store.zscan("b", bad)
+        for bad in (0, 1001, "ten", True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                store.zscan("b", 0, count=bad)
+        with self.assertRaises(ValueError):
+            store.zscan("b", 0, match=123)
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -3462,6 +3544,155 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 zscore(addr, member="alice").get("score"), 2.0)
             self.assertEqual(zcard(addr).get("zcard"), 3)
+        finally:
+            cluster.stop_all()
+
+    def test_zscan_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0],
+                                  ["dave", 3.0]]).get("zadd"), 4)
+            # Pages come back in score order, the cursor
+            # resuming exactly where the last page left off.
+            resp = zscan(addr, cursor=0, count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("pairs"),
+                             [["alice", 1.0], ["bob", 2.0]])
+            self.assertEqual(resp.get("cursor"), 2)
+            resp = zscan(addr, cursor=resp["cursor"], count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("pairs"),
+                             [["carol", 2.0], ["dave", 3.0]])
+            self.assertEqual(resp.get("cursor"), 0)
+            # A selective MATCH can answer an empty page with a
+            # cursor still to go.
+            resp = zscan(addr, cursor=0, match="c*", count=1)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("pairs"), [])
+            self.assertEqual(resp.get("cursor"), 1)
+            resp = zscan(addr, cursor=2, match="c*", count=1)
+            self.assertEqual(resp.get("pairs"), [["carol", 2.0]])
+            self.assertEqual(resp.get("cursor"), 3)
+            # A missing key answers cursor 0 with an empty page.
+            resp = zscan(addr, key="nope")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("cursor"), 0)
+            self.assertEqual(resp.get("pairs"), [])
+            # The full walk in one call, in score order.
+            resp = client_zscan_all(addr, "board", count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("pairs"),
+                             [["alice", 1.0], ["bob", 2.0],
+                              ["carol", 2.0], ["dave", 3.0]])
+            self.assertEqual(resp.get("cursor"), 0)
+            self.assertEqual(resp.get("pages"), 2)
+            # Every follower holds the same set: the page comes
+            # from the replicated blob, not the leader alone.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "board",
+                    ["alice", "bob", "carol", "dave"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zscan_on_plain_string_is_client_error(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr).get("status"), "ok")
+            resp = zscan(addr)
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertIn("not a sorted set",
+                          resp.get("error", ""), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zscan_rejects_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zscan(addr, cursor=-1),
+                         zscan(addr, cursor="0"),
+                         zscan(addr, count=0),
+                         zscan(addr, count=1001),
+                         zscan(addr, match=123)):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zscan_read_your_writes(self):
+        # A Session scan after its own write scans the members
+        # that write added, through the same watermark a get
+        # uses — and the full walk reads them in score order.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("board", {"alice": 1.0,
+                                              "bob": 2.0,
+                                              "carol": 2.0,
+                                              "dave": 3.0})
+                self.assertEqual(resp.get("zadd"), 4, resp)
+                resp = session.zscan("board", cursor=0, count=2)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("pairs"),
+                                 [["alice", 1.0], ["bob", 2.0]])
+                self.assertEqual(resp.get("cursor"), 2)
+                resp = session.zscan_all("board", count=3)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("pairs"),
+                                 [["alice", 1.0], ["bob", 2.0],
+                                  ["carol", 2.0], ["dave", 3.0]])
+                self.assertEqual(resp.get("pages"), 2)
+        finally:
+            cluster.stop_all()
+
+    def test_zscan_cli(self):
+        # The ``zscan`` CLI subcommand prints the cursor and the
+        # pairs as JSON.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, pairs=[["bob", 2.0], ["alice", 1.0],
+                                  ["carol", 2.0]]).get("zadd"), 3)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zscan",
+                 "board", "0", "--count", "2"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             {"cursor": 2,
+                              "pairs": [["alice", 1.0],
+                                        ["bob", 2.0]]})
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zscan",
+                 "board", "2"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             {"cursor": 0,
+                              "pairs": [["carol", 2.0]]})
         finally:
             cluster.stop_all()
 

@@ -6631,6 +6631,68 @@ class KVStore:
             return [[name, members[name]] for name in drawn]
         return drawn
 
+    def zscan(self, key: str, cursor: int = 0,
+              match: str | None = None, count: int = 10
+              ) -> tuple[int, list[list]]:
+        """One page of the members in the sorted set at ``key`` —
+        the next cursor and the [member, score] pairs on this
+        page, Redis ZSCAN. The cursor is an offset into the
+        members in score order — score first, member name
+        second, the same order zrange reads them in, so the
+        pages together rebuild the set in order: start at 0,
+        pass each reply's cursor back, and stop when a reply
+        answers cursor 0 — the iteration is done. ``count`` is
+        how many members one call examines (a hint, like
+        Redis's COUNT — a page examines at most that many
+        members, matching or not, so a selective MATCH can
+        answer a page with no pairs at all and a cursor still
+        to go); ``match`` is a glob pattern — ``*``, ``?``,
+        ``[abc]`` — applied to member names with fnmatch, and
+        None matches everything. A missing key answers (0, []),
+        and a cursor past the end finishes the scan with (0, []).
+        Raises TypeError when the value is not a sorted set: a
+        ZSCAN reads a sorted set, not bytes, so a string key is
+        WRONGTYPE, like a zrange on a plain string. Raises
+        ValueError for a bad cursor or count: a cursor must be a
+        non-negative integer (a bool is not one) and a count an
+        integer from 1 to 1000 — the same cap as an hscan, for
+        the same reason, so one reply never carries an unbounded
+        page. Pure read: no log entry, no state change. Each
+        page is a read off the applied state machine exactly
+        like a zrange, but the scan as a whole is not a
+        snapshot: a member written or deleted between pages can
+        be missed, or appear in a later page if it sorts ahead
+        of the cursor, like the keys scan."""
+        if (not isinstance(cursor, int) or isinstance(cursor, bool)
+                or cursor < 0):
+            raise ValueError(
+                "zscan cursor must be a non-negative integer")
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 1 or count > 1000):
+            raise ValueError(
+                "zscan count must be an integer between 1 and 1000")
+        if match is not None and not isinstance(match, str):
+            raise ValueError("zscan match must be a string")
+        value = self._data.get(key)
+        if value is None:
+            return 0, []
+        if not is_zset(value):
+            raise TypeError(
+                f"zscan failed: value of {key!r} is not a sorted set")
+        ordered = _zset_ordered(_zset_members(value))
+        if cursor >= len(ordered):
+            return 0, []
+        pairs: list[list] = []
+        i = cursor
+        examined = 0
+        while i < len(ordered) and examined < count:
+            name, score = ordered[i]
+            examined += 1
+            i += 1
+            if match is None or fnmatch.fnmatchcase(name, match):
+                pairs.append([name, score])
+        return (0 if i >= len(ordered) else i), pairs
+
     def strlen(self, key: str) -> int:
         """Length of the string value at ``key`` — 0 when the key
         does not exist, Redis STRLEN. Raises TypeError when the

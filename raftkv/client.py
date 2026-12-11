@@ -3221,6 +3221,103 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def zscan(self, key: str, cursor: int = 0,
+              match: str | None = None, count: int = 10) -> dict:
+        """Ask for one page of the sorted set at ``key``, Redis
+        ZSCAN: the [member, score] pairs from ``cursor`` on — at
+        most ``count`` members examined (a hint, like Redis's
+        COUNT), filtered by the glob in ``match`` when one is
+        given — and the next ``cursor`` to pass back, 0 when the
+        scan is done. Start at cursor 0 and keep going until a
+        reply answers cursor 0. The pairs come back in score
+        order — score first, member name second, the same order
+        zrange reads them in. A missing key answers cursor 0
+        with an empty page, and a plain string value is a client
+        error — not a page. A bad cursor, match, or count never
+        goes on the wire and returns the server's error shape
+        instead. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a page queried after your own write shows
+        the members that write added, and a later read never
+        goes backwards past it."""
+        if not isinstance(cursor, int) or isinstance(cursor, bool) \
+                or cursor < 0:
+            return {"type": "client_response", "status": "error",
+                    "error": "zscan cursor must be a "
+                             "non-negative integer"}
+        if match is not None and not isinstance(match, str):
+            return {"type": "client_response", "status": "error",
+                    "error": "zscan match must be a string"}
+        if not isinstance(count, int) or isinstance(count, bool) \
+                or count < 1 or count > 1000:
+            return {"type": "client_response", "status": "error",
+                    "error": "zscan count must be an integer "
+                             "between 1 and 1000"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zscan", "key": key,
+                     "cursor": cursor, "count": count,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if match is not None:
+            msg["match"] = match
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def zscan_all(self, key: str, match: str | None = None,
+                  count: int = 10) -> dict:
+        """Read every member of the sorted set at ``key`` by
+        paging through the ``zscan`` RPC: each page fetches at
+        most ``count`` members examined, then resumes from the
+        page's ``cursor`` until a page answers cursor 0. The
+        reply is one merged ``zscan`` response — every [member,
+        score] pair in score order, ``cursor`` 0 — plus
+        ``pages``, how many RPCs the walk took, and the
+        ``read_index`` / ``read_term`` of the last page. Each
+        page is linearizable on its own, but the walk as a whole
+        is not a snapshot: a member written or deleted mid-walk
+        can be missed or appear once the cursor has passed it.
+        An error on any page stops the walk and returns that
+        error response instead of a partial list."""
+        all_pairs: list[list] = []
+        cursor = 0
+        pages = 0
+        last_resp: dict = {}
+        while True:
+            resp = self.zscan(key, cursor=cursor, match=match,
+                              count=count)
+            if resp.get("status") != "ok":
+                return resp
+            pages += 1
+            all_pairs.extend(resp.get("pairs") or [])
+            last_resp = resp
+            cursor = resp.get("cursor")
+            if cursor == 0:
+                break
+            if not isinstance(cursor, int):
+                # A page that ends the scan any other way cannot
+                # be resumed — treat it as a server bug, not a
+                # partial answer.
+                return {"type": "client_response", "status": "error",
+                        "error": "zscan page returned a "
+                                 "non-integer cursor"}
+        last_resp = dict(last_resp)
+        last_resp["pairs"] = all_pairs
+        last_resp["pages"] = pages
+        return last_resp
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -6893,6 +6990,84 @@ def zrandmember(node_addr: tuple[str, int], key: str,
     return request(node_addr, msg, timeout=timeout)
 
 
+def zscan(node_addr: tuple[str, int], key: str, cursor: int = 0,
+          match: str | None = None, count: int = 10,
+          timeout: float = 12.0) -> dict:
+    """Ask for one page of the sorted set at ``key``, following
+    leader redirects like ``request`` — Redis ZSCAN.
+
+    One request serves the page through the leader's ReadIndex
+    path, so it reflects the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is
+    the plain zscan response (``status`` ``ok`` with ``cursor``
+    — the offset to resume from, 0 when the scan is done —
+    and ``pairs``, the [member, score] pairs on this page in
+    score order — plus the ``read_index`` / ``read_term`` it
+    was measured at). Start at cursor 0 and keep going until a
+    reply answers cursor 0. A missing key answers cursor 0
+    with an empty page. A bad cursor, match, or count never
+    goes on the wire and returns the server's error shape
+    instead. A plain string value is a client error, not a
+    page."""
+    if not isinstance(cursor, int) or isinstance(cursor, bool) \
+            or cursor < 0:
+        return {"type": "client_response", "status": "error",
+                "error": "zscan cursor must be a non-negative "
+                         "integer"}
+    if match is not None and not isinstance(match, str):
+        return {"type": "client_response", "status": "error",
+                "error": "zscan match must be a string"}
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or count < 1 or count > 1000:
+        return {"type": "client_response", "status": "error",
+                "error": "zscan count must be an integer between "
+                         "1 and 1000"}
+    msg: dict = {"type": "client", "op": "zscan", "key": key,
+                 "cursor": cursor, "count": count}
+    if match is not None:
+        msg["match"] = match
+    return request(node_addr, msg, timeout=timeout)
+
+
+def zscan_all(node_addr: tuple[str, int], key: str,
+              match: str | None = None, count: int = 10,
+              timeout: float = 12.0) -> dict:
+    """Read every member of the sorted set at ``key`` by paging
+    through the ``zscan`` RPC: each page fetches at most
+    ``count`` members examined, then resumes from the page's
+    ``cursor`` until a page answers cursor 0. The reply is one
+    merged ``zscan`` response — every [member, score] pair in
+    score order, ``cursor`` 0 — plus ``pages``, how many RPCs
+    the walk took. Each page is linearizable on its own, but
+    the walk as a whole is not a snapshot: a member written or
+    deleted mid-walk can be missed or appear once the cursor
+    has passed it. An error on any page stops the walk and
+    returns that error response instead of a partial list."""
+    all_pairs: list[list] = []
+    cursor = 0
+    pages = 0
+    last_resp: dict = {}
+    while True:
+        resp = zscan(node_addr, key, cursor=cursor, match=match,
+                     count=count, timeout=timeout)
+        if resp.get("status") != "ok":
+            return resp
+        pages += 1
+        all_pairs.extend(resp.get("pairs") or [])
+        last_resp = resp
+        cursor = resp.get("cursor")
+        if cursor == 0:
+            break
+        if not isinstance(cursor, int):
+            return {"type": "client_response", "status": "error",
+                    "error": "zscan page returned a non-integer "
+                             "cursor"}
+    last_resp = dict(last_resp)
+    last_resp["pairs"] = all_pairs
+    last_resp["pages"] = pages
+    return last_resp
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -8475,6 +8650,22 @@ def main(argv: list[str] | None = None) -> int:
     p_zrandmember.add_argument("--withscores", action="store_true",
                                help="print each drawn member with "
                                     "its score (needs a count)")
+    p_zscan = sub.add_parser(
+        "zscan",
+        help="print one page of the sorted set at key as JSON "
+             "({\"cursor\": next, \"pairs\": [[member, score], ...]}): "
+             "start at cursor 0 and pass each reply's cursor back "
+             "until it answers 0")
+    p_zscan.add_argument("key")
+    p_zscan.add_argument("cursor", type=int,
+                         help="offset into the score-ordered member "
+                              "list to resume from (0 starts the scan)")
+    p_zscan.add_argument("--match",
+                         help="glob pattern to filter member names "
+                              "(*, ?, [abc])")
+    p_zscan.add_argument("--count", type=int, default=10,
+                         help="members examined per page "
+                              "(default 10, at most 1000)")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -8719,6 +8910,7 @@ def main(argv: list[str] | None = None) -> int:
               "zmscore", "zrangebylex",
               "zrevrangebylex", "zlexcount",
               "zrandmember",
+              "zscan",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -9108,6 +9300,11 @@ def main(argv: list[str] | None = None) -> int:
             msg["count"] = args.count
         if args.withscores:
             msg["withscores"] = True
+    if op == "zscan":
+        msg["cursor"] = args.cursor
+        if args.match is not None:
+            msg["match"] = args.match
+        msg["count"] = args.count
     if op == "zrem":
         msg["members"] = args.members
     if op == "zremrangebyscore":
@@ -9373,6 +9570,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 member = resp.get("member")
                 print(member if member is not None else "(nil)")
+        elif op == "zscan":
+            print(json.dumps({"cursor": resp.get("cursor"),
+                              "pairs": resp.get("pairs")}))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

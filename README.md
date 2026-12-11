@@ -5728,7 +5728,40 @@ entries left in `log.jsonl` are dropped by their index on reload.
   members, exactly as in Redis — the randomness lives in the
   read, not in the log, so no entry is appended and replicas
   never diverge, but a retry of the read is a new draw, not the
-  first attempt's member. The roadmap is exhausted again, so the
-  next real thing is a new roadmap item grounded in this
-  project's purpose, proposed by the next run — candidates:
-  ZSCAN.
+  first attempt's member.
+  Since v0.104.0 the surface has it: `zscan key cursor [--match
+  pattern] [--count n]` (`zscan` on the CLI, or the `zscan`
+  client op on the wire) answers one page of the sorted set at a
+  key — Redis ZSCAN — as [member, score] pairs in score order,
+  score first, member name second, the same order zrange reads
+  them in, and the next cursor to pass back, 0 when the scan is
+  done. The cursor is an offset into the score-ordered member
+  list: start at 0 and keep going until a reply answers 0.
+  COUNT is how many members one call examines (a hint, like
+  Redis's COUNT — default 10, at most 1000), MATCH a glob
+  pattern — `*`, `?`, `[abc]` — applied to member names, so a
+  selective MATCH can answer a page with no pairs at all and a
+  cursor still to go. A missing key answers cursor 0 with an
+  empty page, and a cursor past the end finishes the scan with
+  (0, []). Both reads ride the same ReadIndex path as a get, so
+  they are exactly as linearizable, and a plain string value is
+  a client error, not a page. `Session.zscan_all` /
+  `client.zscan_all` walk the pages in one call and answer every
+  pair in score order, plus `pages`, how many RPCs the walk
+  took. Like hscan it is a read, so it is not a pipeline op.
+  `tests/test_sorted_set.py` proves it: the pages in score order
+  with the cursor resuming exactly where the last page left off,
+  the MATCH filter and the COUNT hint with an empty page and a
+  cursor still to go, the missing key and the cursor past the
+  end, WRONGTYPE on a string key at the wire and in the store,
+  bad cursors, matches, and counts rejected, read-your-writes
+  through a Session, the full walk with zscan_all, the CLI
+  printing the cursor and the pairs as JSON, and a restart
+  keeping the set. The honest limit is the same one hscan has:
+  each page is linearizable on its own, but the scan as a whole
+  is not a snapshot — a member written or deleted between pages
+  can be missed, or appear in a later page if it sorts ahead of
+  the cursor, like the keys scan. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item grounded
+  in this project's purpose, proposed by the next run —
+  candidates: ZUNIONSTORE / ZINTERSTORE.
