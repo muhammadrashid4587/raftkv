@@ -1999,9 +1999,9 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
-                elif (op == "zmpop" and result is not None
+                elif (op in ("zmpop", "bzmpop") and result is not None
                         and result.get("status") == "ok"
-                        and result.get("zmpop") is not None):
+                        and result.get(op) is not None):
                     # A zmpop that popped members fires on the
                     # key it popped from — named in the reply,
                     # since the command offered several — like
@@ -2013,7 +2013,7 @@ class RaftNode:
                     # changed nothing, so it fires nothing, like
                     # a zpopmin — and a failed one wrote nothing
                     # either.
-                    popped_key = result["zmpop"][0]
+                    popped_key = result[op][0]
                     if result.get("deleted"):
                         self.watch.notify(popped_key, None, "del",
                                           index=self.last_applied)
@@ -2302,7 +2302,7 @@ class RaftNode:
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
-                           "zincrby", "zpopmin", "zpopmax", "zmpop",
+                           "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
                            "zunionstore", "zinterstore",
                            "zrangestore", "zdiffstore",
                            "xadd", "xtrim", "xdel",
@@ -3551,7 +3551,7 @@ class RaftNode:
                       "geoadd", "geodist",
                       "zadd", "zrem", "zremrangebyscore",
                       "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
-                      "zpopmax", "zmpop", "zrange", "zrevrange",
+                      "zpopmax", "zmpop", "bzmpop", "zrange", "zrevrange",
                       "zscore",
                       "zrank", "zrevrank", "zcard", "zrangebyscore",
                       "zrevrangebyscore", "zcount",
@@ -3570,7 +3570,7 @@ class RaftNode:
                       "xgroup_delconsumer", "xgroup_createconsumer",
                       "setex") \
                 or (key is None and op not in ("xreadgroup_multi",
-                                        "zmpop")):
+                                        "zmpop", "bzmpop")):
             # A multi-stream readgroup names its streams, not one
             # key, and a zmpop names its candidate keys in
             # "keys", so neither carries a "key" — every other op
@@ -3587,7 +3587,7 @@ class RaftNode:
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
                              "zremrangebyrank/zremrangebylex/zincrby/zpopmin/"
-                             "zpopmax/zmpop/zrange/zrevrange/zscore/"
+                             "zpopmax/zmpop/bzmpop/zrange/zrevrange/zscore/"
                              "zrank/zrevrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/zmscore/zrangebylex/"
@@ -4839,6 +4839,7 @@ class RaftNode:
         xreadgroup_block_ms: int | None = None
         xreadgroup_id = ">"
         xreadgroup_multi_block_ms: int | None = None
+        bzmpop_timeout_s: float | None = None
         if op in ("set", "setnx", "getset", "append", "setrange",
                   "setex"):
             command["value"] = msg.get("value")
@@ -5369,7 +5370,7 @@ class RaftNode:
                         "error": f"{op} count must be a positive "
                                  "integer"}
             command["count"] = count
-        if op == "zmpop":
+        if op in ("zmpop", "bzmpop"):
             # Pop from the first non-empty sorted set among
             # several keys, Redis ZMPOP: the keys must be a
             # list of 1 to ZUNIONSTORE_MAX_KEYS strings (the
@@ -5390,25 +5391,42 @@ class RaftNode:
                     or any(not isinstance(k, str) for k in keys)):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "zmpop takes a list of 1-"
+                        "error": f"{op} takes a list of 1-"
                                  f"{ZUNIONSTORE_MAX_KEYS} keys"}
             where = msg.get("where", "MIN")
             if (not isinstance(where, str)
                     or where.upper() not in ("MIN", "MAX")):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "zmpop where must be MIN or MAX"}
+                        "error": f"{op} where must be MIN or MAX"}
             count = msg.get("count", 1)
             if (not isinstance(count, int)
                     or isinstance(count, bool) or count < 1):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "zmpop count must be a positive "
+                        "error": f"{op} count must be a positive "
                                  "integer"}
             command.pop("key", None)
             command["keys"] = list(keys)
             command["where"] = where.upper()
             command["count"] = count
+            if op == "bzmpop":
+                # BZMPOP's timeout (seconds, Redis's spelling; 0
+                # waits up to the WATCH_MAX_TIMEOUT cap) rides in
+                # the message, not the log entry: it is a wait
+                # instruction for this leader, not part of the
+                # deterministic apply. Default 0 when omitted.
+                timeout = msg.get("timeout", 0)
+                if (not isinstance(timeout, (int, float))
+                        or isinstance(timeout, bool)
+                        or not math.isfinite(timeout)
+                        or timeout < 0):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "bzmpop timeout must be a "
+                                     "non-negative number of "
+                                     "seconds"}
+                bzmpop_timeout_s = float(timeout)
         if op == "xadd":
             # Append one entry to a stream, Redis XADD: the pairs
             # must be a non-empty list of at most XADD_MAX_FIELDS
@@ -6645,6 +6663,22 @@ class RaftNode:
                     command.get("claim_min_idle_ms"))
                 if timed_out is None:
                     return self._redirect()
+        if op == "bzmpop" and bzmpop_timeout_s is not None:
+            # A blocking multi-key pop with nothing to pop yet
+            # waits on the leader before the pop is logged; the
+            # pop itself is still decided at apply time. A retry
+            # whose first attempt already applied (or is in
+            # flight) skips the wait, like a blocking readgroup.
+            dedup_key = _dedup_key(command)
+            with self.lock:
+                already = (dedup_key is not None
+                           and (dedup_key in self._dedup
+                                or dedup_key in self._dedup_inflight))
+            if not already:
+                timed_out = self._wait_for_bzmpop(
+                    command["keys"], bzmpop_timeout_s)
+                if timed_out is None:
+                    return self._redirect()
         if op in ("xreadgroup", "xreadgroup_multi", "xclaim",
                   "xautoclaim", "xgroup_createconsumer"):
             # The wall-clock millisecond this delivery — or this
@@ -6920,6 +6954,62 @@ class RaftNode:
                 if self.role != "leader" or self.current_term != term:
                     return None
             return timed_out
+        finally:
+            for watch_id in watch_ids:
+                self.watch.cancel(watch_id)
+
+    def _wait_for_bzmpop(self, keys: list,
+                         timeout_s: float) -> bool | None:
+        """Wait until a BZMPOP over ``keys`` has something to pop
+        (or a WRONGTYPE to answer), so a blocked pop wakes when a
+        member lands on any candidate key.
+
+        Returns True when the wait expired with every key still
+        missing/empty (the caller still submits, which answers
+        nil), False when a key is ready — members present, or the
+        first existing key is a plain string, which waiting could
+        never fix — and None when this node stopped being leader
+        mid-wait (the caller redirects). Holds no lock while
+        waiting: it long-polls every candidate key, the same
+        watch/condition pattern a blocking XREADGROUP uses, and
+        re-peeks after each wake, so a change that does not make
+        the pop ready (a member added then removed, a later key
+        filled while an earlier string still decides) keeps
+        waiting instead of submitting a nil early. Slices cap at
+        0.5s so leader loss is noticed even in silence. Timeout 0
+        (wait forever) is capped at WATCH_MAX_TIMEOUT, like a
+        watch."""
+        wait_s = (WATCH_MAX_TIMEOUT if timeout_s == 0
+                  else min(timeout_s, WATCH_MAX_TIMEOUT))
+        with self.lock:
+            term = self.current_term
+            if self.role != "leader":
+                return None
+            if self.sm.bzmpop_ready(keys):
+                return False
+        cond = threading.Condition()
+        arrived: list[dict] = []
+
+        def _wake(event: dict) -> None:
+            with cond:
+                arrived.append(event)
+                cond.notify_all()
+
+        watch_ids = [self.watch.watch(key, _wake) for key in keys]
+        try:
+            deadline = time.monotonic() + wait_s
+            while True:
+                with self.lock:
+                    if self.role != "leader" or self.current_term != term:
+                        return None
+                    if self.sm.bzmpop_ready(keys):
+                        return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return True
+                with cond:
+                    arrived.clear()
+                    cond.wait(min(remaining, 0.5))
         finally:
             for watch_id in watch_ids:
                 self.watch.cancel(watch_id)

@@ -6187,11 +6187,42 @@ entries left in `log.jsonl` are dropped by their index on reload.
   sets are whole blobs, so finding the first non-empty one
   parses each existing candidate it examines whole — there
   is no index over members — and this is the non-blocking
-  form only: there is no BZMPOP, so a caller that wants to
-  wait for a member must poll or watch a key itself.
+  form only.
+  Since v0.113.0 the blocking form is here too: `bzmpop
+  timeout key [key ...] [--where MIN|MAX] [--count n]`
+  (`Session.bzmpop(keys, timeout, where, count)`,
+  `client.bzmpop(addr, keys, timeout, ...)`, `bzmpop` on the
+  CLI) — Redis BZMPOP. When every key is missing/empty the
+  leader waits up to `timeout` seconds (0 waits up to the 25s
+  server cap, like a watch) for a member to land on any
+  candidate key, watching every candidate at once — the stream
+  blocking waits' pattern — then pops from the first
+  non-empty key in order, exactly like a zmpop; the reply
+  carries `bzmpop` ([key, pairs], or nil when the wait
+  expired) plus `timed_out`. A plain string at the first
+  existing key fails at once with WRONGTYPE
+  (`bzmpop_failed`) instead of waiting, since a later key
+  filling could never change that the first existing key
+  decides. The timeout rides in the message, not the log
+  entry — a wait instruction for this leader, not part of the
+  deterministic apply — so the pop that finally logs is
+  decided at apply time, deduped by session id (a retry
+  returns the first attempt's result without waiting again),
+  fires the same set/del watch event, and keeps/deletes the
+  TTL deadline exactly like a zmpop. Bad keys, timeout
+  (non-negative finite seconds), where, or count are client
+  errors before any wait; it is not a pipeline op, since a
+  blocking pop would stall the batch. `tests/test_bzmpop.py`
+  proves it: the ready check, waiting for a member on the
+  second key, timeout answering nil, immediate pop and
+  WRONGTYPE not waiting, bad args, the dedup retry skipping
+  the wait, and session/module/CLI end to end. The honest
+  limits: timeout 0 is capped at 25s rather than forever (the
+  transport socket dies at 30s), and a competing popper that
+  logs between this wait waking and this pop's entry can take
+  the member first, answering nil with `timed_out` false —
+  the wait and the log append are not one atomic step.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: BZMPOP, the blocking form of
-  zmpop, waiting on the leader until one of the keys holds a
-  member (the stream blocking waits are the pattern to
-  follow, but no sorted-set blocking wait exists yet).
+  by the next run — candidate: BZPOPMIN / BZPOPMAX, the
+  single-key blocking pops, on the same leader wait.

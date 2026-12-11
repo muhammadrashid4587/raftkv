@@ -3350,7 +3350,7 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     op: [[m, s] for m, s in popped]}
-        elif op == "zmpop":
+        elif op in ("zmpop", "bzmpop"):
             # Pop from the first non-empty sorted set among
             # ``keys``, Redis ZMPOP: keys are tried in the order
             # given, missing (or empty) ones are skipped, and
@@ -3390,25 +3390,25 @@ class KVStore:
                     or len(keys) > 1000
                     or any(not isinstance(k, str) for k in keys)):
                 raise ValueError(
-                    "zmpop keys must be a list of 1 to 1000 "
+                    f"{op} keys must be a list of 1 to 1000 "
                     "strings")
             if (not isinstance(where, str)
                     or where.upper() not in ("MIN", "MAX")):
-                raise ValueError("zmpop where must be MIN or MAX")
+                raise ValueError(f"{op} where must be MIN or MAX")
             if (not isinstance(count, int)
                     or isinstance(count, bool) or count < 1):
                 raise ValueError(
-                    "zmpop count must be a positive integer")
+                    f"{op} count must be a positive integer")
             for key in keys:
                 current = self._data.get(key)
                 if current is None:
                     continue
                 if not is_zset(current):
                     return {"type": "client_response",
-                            "status": "zmpop_failed",
+                            "status": f"{op}_failed",
                             "reason": "wrongtype",
                             "current": current,
-                            "error": "zmpop failed: value of "
+                            "error": f"{op} failed: value of "
                                      f"{key!r} is not a sorted "
                                      "set"}
                 members = _zset_members(current)
@@ -3432,13 +3432,13 @@ class KVStore:
                     self._wall_expiry.pop(key, None)
                     return {"type": "client_response",
                             "status": "ok",
-                            "zmpop": [key, pairs],
+                            op: [key, pairs],
                             "deleted": True}
                 self._data[key] = _zset_value(members)
                 return {"type": "client_response", "status": "ok",
-                        "zmpop": [key, pairs]}
+                        op: [key, pairs]}
             return {"type": "client_response", "status": "ok",
-                    "zmpop": None}
+                    op: None}
         elif op == "xadd":
             # Append one entry to a stream, Redis XADD: the entry
             # is a list of [field, value] pairs, and the reply
@@ -6086,6 +6086,33 @@ class KVStore:
                               "idle": idle,
                               "lag": lag})
         return consumers
+
+    def bzmpop_ready(self, keys) -> bool:
+        """Whether a BZMPOP over ``keys`` should submit now rather
+        than keep waiting: True when the first existing key either
+        holds members to pop or holds a plain string (the pop then
+        fails WRONGTYPE at apply time, so waiting could never help
+        — a later key becoming ready does not change that the
+        first existing key decides), False when every key is
+        missing or an empty sorted set. Raises ValueError for bad
+        keys. Pure read: no log entry, no state change — the
+        leader's blocking wait uses it to decide whether there is
+        anything to pop yet, and the pop itself is still decided
+        at apply time."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                "bzmpop keys must be a list of 1 to 1000 strings")
+        for key in keys:
+            current = self._data.get(key)
+            if current is None:
+                continue
+            if not is_zset(current):
+                return True
+            if _zset_members(current):
+                return True
+        return False
 
     def xreadgroup_peek(self, key: str, group: str,
                         count: int | None = None,

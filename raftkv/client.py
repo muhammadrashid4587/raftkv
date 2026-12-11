@@ -35,6 +35,33 @@ MAX_REDIRECTS = 10
 DEFAULT_POOL_SIZE = 8
 
 
+def _validate_bzmpop_args(keys, timeout, where, count):
+    """Validate BZMPOP arguments the way the leader does; return
+    an error response dict, or None when they are well-formed.
+    ``timeout`` is seconds (Redis's spelling), 0 meaning wait up
+    to the server's cap."""
+    if (not isinstance(keys, list) or not keys
+            or len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "bzmpop takes a list of 1-1000 keys"}
+    if (not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or timeout < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "bzmpop timeout must be a non-negative "
+                         "number of seconds"}
+    if (not isinstance(where, str)
+            or where.upper() not in ("MIN", "MAX")):
+        return {"type": "client_response", "status": "error",
+                "error": "bzmpop where must be MIN or MAX"}
+    if (not isinstance(count, int) or isinstance(count, bool)
+            or count < 1):
+        return {"type": "client_response", "status": "error",
+                "error": "bzmpop count must be a positive integer"}
+    return None
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -193,7 +220,7 @@ class Session:
                     "zremrangebyrank_failed",
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
-                    "zpopmax_failed", "zmpop_failed",
+                    "zpopmax_failed", "zmpop_failed", "bzmpop_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
                     "xadd_failed", "xtrim_failed",
@@ -2791,6 +2818,34 @@ class Session:
                             "keys": list(keys),
                             "where": where.upper(),
                             "count": count})
+
+    def bzmpop(self, keys: list[str], timeout: float = 0,
+               where: str = "MIN", count: int = 1) -> dict:
+        """Blocking pop from the first non-empty sorted set among
+        ``keys``, Redis BZMPOP: like ``zmpop``, but when every
+        key is missing/empty the leader waits up to ``timeout``
+        seconds (0 waits up to the server's 25s cap) for a member
+        to land on any candidate key, then pops from the first
+        non-empty key in order. The reply carries ``bzmpop`` —
+        [key, [[member, score], ...]] — or None when the wait
+        expired with nothing to pop, plus ``timed_out`` saying
+        which. A plain string at the first existing key fails at
+        once with ``bzmpop_failed`` / ``wrongtype`` instead of
+        waiting. The pop is decided at apply time, so a retry
+        with the same session id returns the first attempt's
+        result without waiting again; bad arguments are answered
+        locally and never go on the wire. Goes one-shot, not over
+        a pooled connection, so the wait never pins one."""
+        error = _validate_bzmpop_args(keys, timeout, where, count)
+        if error is not None:
+            return error
+        wait = 25.0 if timeout == 0 else min(float(timeout), 25.0)
+        return self._write({"type": "client", "op": "bzmpop",
+                            "keys": list(keys),
+                            "timeout": float(timeout),
+                            "where": where.upper(),
+                            "count": count},
+                           timeout=wait + 10.0, pooled=False)
 
     def zrange(self, key: str, start=None, stop=None,
                withscores: bool = False, by: str = "RANK",
@@ -7307,6 +7362,36 @@ def zmpop(node_addr: tuple[str, int], keys: list[str],
                    timeout=timeout)
 
 
+def bzmpop(node_addr: tuple[str, int], keys: list[str],
+           timeout: float = 0, where: str = "MIN", count: int = 1,
+           request_timeout: float | None = None) -> dict:
+    """Blocking pop from the first non-empty sorted set among
+    ``keys``, following leader redirects like ``request`` —
+    Redis BZMPOP. Like ``zmpop``, but when every key is
+    missing/empty the leader waits up to ``timeout`` seconds
+    (0 waits up to the server's 25s cap) for a member to land
+    on any candidate key. The reply carries ``bzmpop`` —
+    [key, [[member, score], ...]], or None when the wait
+    expired — plus ``timed_out``, or ``bzmpop_failed`` with
+    reason ``wrongtype`` when the first existing key holds a
+    plain string (answered at once, never waited on). Bad
+    arguments are answered locally and never go on the wire.
+    ``request_timeout`` defaults to the wait plus 10s headroom
+    so a blocking pop is never cut off by its own client."""
+    error = _validate_bzmpop_args(keys, timeout, where, count)
+    if error is not None:
+        return error
+    if request_timeout is None:
+        wait = 25.0 if timeout == 0 else min(float(timeout), 25.0)
+        request_timeout = wait + 10.0
+    return request(node_addr, {"type": "client", "op": "bzmpop",
+                               "keys": list(keys),
+                               "timeout": float(timeout),
+                               "where": where.upper(),
+                               "count": count},
+                   timeout=request_timeout)
+
+
 def zrange(node_addr: tuple[str, int], key: str, start=None,
            stop=None, withscores: bool = False, by: str = "RANK",
            rev: bool = False, offset: int | None = None,
@@ -9952,6 +10037,34 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_zmpop.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_bzmpop = sub.add_parser(
+        "bzmpop",
+        help="blocking pop from the first non-empty sorted set "
+             "among KEYS, waiting up to TIMEOUT seconds (0 waits "
+             "up to the server cap) for a member to arrive; "
+             "prints [key, [[member, score], ...]] as JSON, or "
+             "(nil) when the wait expires")
+    p_bzmpop.add_argument("block_timeout", type=float,
+                          metavar="timeout",
+                          help="seconds to wait (0 = server cap)")
+    p_bzmpop.add_argument("keys", nargs="+",
+                          help="candidate keys in order: k1 k2 ... "
+                               "(at most 1000 keys)")
+    p_bzmpop.add_argument("--where", choices=["MIN", "MAX"],
+                          default="MIN",
+                          help="pop the lowest-scored members "
+                               "(MIN, the default) or the "
+                               "highest-scored (MAX)")
+    p_bzmpop.add_argument("--count", type=int, default=1,
+                          help="how many members to pop "
+                               "(default 1)")
+    p_bzmpop.add_argument("--client-id", default=None,
+                         help="session id for at-most-once writes: a retry "
+                              "with the same client id + request id returns "
+                              "the first attempt's result instead of writing "
+                              "twice")
+    p_bzmpop.add_argument("--request-id", default=None,
+                         help="id of this write within the client session")
     p_add = sub.add_parser("add-server",
                            help="add a server to the cluster (Raft §6)")
     p_add.add_argument("server_id")
@@ -10120,6 +10233,11 @@ def main(argv: list[str] | None = None) -> int:
         msg["limit"] = args.limit
     elif op == "zmpop":
         msg["keys"] = args.keys
+        msg["where"] = args.where
+        msg["count"] = args.count
+    elif op == "bzmpop":
+        msg["keys"] = args.keys
+        msg["timeout"] = args.block_timeout
         msg["where"] = args.where
         msg["count"] = args.count
     elif op == "keys":
@@ -10580,7 +10698,7 @@ def main(argv: list[str] | None = None) -> int:
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
-              "zincrby", "zpopmin", "zpopmax", "zmpop",
+              "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
               "zunionstore", "zinterstore",
               "zrangestore", "zdiffstore",
               "setex",
@@ -10625,6 +10743,10 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("xread", "xreadgroup", "xreadgroup_multi") \
             and args.block is not None:
         timeout = max(timeout, min(args.block / 1000.0, 25.0) + 10.0)
+    if op == "bzmpop":
+        wait = (25.0 if args.block_timeout == 0
+                else min(args.block_timeout, 25.0))
+        timeout = max(timeout, wait + 10.0)
     resp = request((host, int(port)), msg, timeout=timeout)
     status = resp.get("status")
     if status == "ok":
@@ -10795,6 +10917,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("zpopmax")))
         elif op == "zmpop":
             popped = resp.get("zmpop")
+            print(json.dumps(popped) if popped is not None
+                  else "(nil)")
+        elif op == "bzmpop":
+            popped = resp.get("bzmpop")
             print(json.dumps(popped) if popped is not None
                   else "(nil)")
         elif op == "zrange":
