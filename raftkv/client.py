@@ -25,7 +25,8 @@ import math
 import sys
 import uuid
 
-from .store import _parse_zlex_bound, _parse_zscore_bound
+from .store import (_parse_zlex_bound, _parse_zscore_bound,
+                    deserialize_value)
 from .transport import ConnectionPool, PipelinedConnection, send_rpc
 
 MAX_REDIRECTS = 10
@@ -244,6 +245,7 @@ class Session:
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
                     "rename_failed", "renamenx_failed", "copy_failed",
+                    "restore_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -441,6 +443,9 @@ class Session:
             {"op": "renamenx", "key": k, "newkey": k2}
             {"op": "copy", "key": k, "newkey": k2}
             {"op": "copy", "key": k, "newkey": k2, "replace": True}
+            {"op": "restore", "key": k, "serialized": p}
+            {"op": "restore", "key": k, "ttl": n,
+             "serialized": p, "replace": True}
             {"op": "getex", "key": k}
             {"op": "getex", "key": k, "ex": n}
             {"op": "getex", "key": k, "persist": True}
@@ -543,7 +548,7 @@ class Session:
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
                             "rename_failed", "renamenx_failed",
-                            "copy_failed")
+                            "copy_failed", "restore_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -745,6 +750,61 @@ class Session:
                 self.last_read_index = read_index
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
+
+    def dump(self, key: str) -> dict:
+        """Serialize the value at ``key``: the reply carries
+        ``serialized`` — a portable payload ``restore`` turns
+        back into the same value, whatever kind it is, under
+        any key — or None when the key does not exist, Redis
+        DUMP. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a dump after your own write serializes
+        the value that write produced. The deadline does not
+        ride in the payload; ``restore`` takes its own TTL."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "dump", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def restore(self, key: str, serialized: str, ttl: int = 0,
+                replace: bool = False) -> dict:
+        """Create ``key`` from a ``dump`` payload, Redis
+        RESTORE: the reply carries ``restore`` 1 and the
+        ``deadline`` recorded (None without one). ``ttl`` is a
+        count of log entries — 0 leaves the key with no
+        deadline, a positive count expires it that many
+        entries past this one, this store's TTL units like
+        ``expire``. An existing key without ``replace`` fails
+        with ``restore_failed`` and reason ``busykey`` (Redis's
+        BUSYKEY) and is left untouched; with it the key is
+        overwritten, value and deadline alike. A payload that
+        is not an intact dump is a client error the server
+        rejects before anything logs. Decided at apply time
+        and deduped by session id exactly like ``copy``, so a
+        retry returns the first attempt's result — a busykey
+        failure included — instead of restoring over whatever
+        a later write put at ``key``."""
+        msg: dict = {"type": "client", "op": "restore",
+                     "key": key, "serialized": serialized,
+                     "ttl": ttl}
+        if replace:
+            msg["replace"] = True
+        return self._write(msg)
 
     def getdel(self, key: str) -> dict:
         """Atomically get a key's value and delete it, Redis GETDEL:
@@ -4244,7 +4304,10 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     string key and value, ``getdel`` a string key, ``rename`` /
     ``renamenx`` / ``copy`` a string key and a string ``newkey``
     different from it (``copy`` also an optional boolean
-    ``replace``), ``getex`` a
+    ``replace``), ``restore`` a string key and an intact dump
+    ``serialized`` payload, plus an optional ``ttl`` count of
+    log entries (0..1000000, default 0) and an optional boolean
+    ``replace``, ``getex`` a
     string key and at most one expiry option (``ex`` / ``px`` a
     relative count of log entries, ``exat`` / ``pxat`` an absolute
     log index, ``persist`` a bare flag), ``setrange`` a
@@ -4321,6 +4384,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     if name not in ("set", "del", "cas", "incr", "incrbyfloat",
                     "setnx", "getset",
                     "append", "getdel", "rename", "renamenx", "copy",
+                    "restore",
                     "getex", "setrange", "setbit",
                     "bitop",
                     "pfadd", "geoadd", "xadd", "xtrim", "xdel",
@@ -4340,6 +4404,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                       "error": "pipeline op must be set, del, cas, "
                                "incr, incrbyfloat, setnx, getset, append, "
                                "getdel, rename, renamenx, copy, "
+                               "restore, "
                                "getex, "
                                "setrange, setbit, bitop, "
                                "pfadd, geoadd, xadd, xtrim, xdel, "
@@ -4517,6 +4582,37 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                        "must be a boolean"}
             if op["replace"]:
                 msg["replace"] = True
+    if name == "restore":
+        # ``serialized`` / ``ttl`` / ``replace`` ride along with a
+        # pipelined restore, validated here so a malformed one
+        # never goes on the wire: an intact dump payload, a ttl
+        # count of log entries 0..1,000,000, a bare boolean
+        # replace — the same shapes the server enforces.
+        serialized = op.get("serialized")
+        try:
+            deserialize_value(serialized)
+        except ValueError:
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline restore serialized "
+                                   "is not a valid dump payload"}
+        ttl = op.get("ttl", 0)
+        if (not isinstance(ttl, int) or isinstance(ttl, bool)
+                or ttl < 0 or ttl > 1_000_000):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline restore ttl must be "
+                                   "an integer between 0 and "
+                                   "1000000"}
+        if "replace" in op and not isinstance(op["replace"], bool):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline restore replace must "
+                                   "be a boolean"}
+        msg["serialized"] = serialized
+        msg["ttl"] = ttl
+        if op.get("replace"):
+            msg["replace"] = True
     if name == "incr":
         # ``by`` rides along with a pipelined incr, validated here
         # so a malformed one never goes on the wire: an integer,
@@ -6070,6 +6166,43 @@ def copy(node_addr: tuple[str, int], key: str, newkey: str,
         msg["replace"] = True
     return request(node_addr, msg, timeout=timeout)
 
+
+
+def dump(node_addr: tuple[str, int], key: str,
+         timeout: float = 12.0) -> dict:
+    """Serialize the value at ``key``, following leader
+    redirects like ``request`` — Redis DUMP.
+
+    One request serves the payload through the leader's
+    ReadIndex path, so it reflects the committed state as of
+    one read index, exactly as linearizable as a ``get``. The
+    reply is the plain dump response (``status`` ``ok`` with
+    ``serialized`` — the portable payload, or None when the key
+    does not exist — plus the ``read_index`` / ``read_term``
+    the payload was measured at)."""
+    return request(node_addr, {"type": "client", "op": "dump",
+                               "key": key}, timeout=timeout)
+
+
+def restore(node_addr: tuple[str, int], key: str,
+            serialized: str, ttl: int = 0,
+            replace: bool = False,
+            timeout: float = 12.0) -> dict:
+    """Create ``key`` from a ``dump`` payload, following leader
+    redirects like ``request`` — Redis RESTORE.
+
+    One request appends the restore entry, so the outcome is
+    decided at the entry's position in the log: the reply is
+    the plain restore response (``status`` ``ok`` with
+    ``restore`` 1 and the ``deadline`` recorded, or
+    ``restore_failed`` with reason ``busykey`` when the key
+    already existed without ``replace``). ``ttl`` counts log
+    entries, 0 for no deadline."""
+    msg: dict = {"type": "client", "op": "restore", "key": key,
+                 "serialized": serialized, "ttl": ttl}
+    if replace:
+        msg["replace"] = True
+    return request(node_addr, msg, timeout=timeout)
 
 
 def getex(node_addr: tuple[str, int], key: str,
@@ -9107,6 +9240,34 @@ def main(argv: list[str] | None = None) -> int:
     p_copy.add_argument("--request-id", default=None,
                         help="id of this write within the client "
                              "session")
+    p_dump = sub.add_parser(
+        "dump",
+        help="print the serialized value at key, for restore "
+             "(or (nil) when the key does not exist)")
+    p_dump.add_argument("key")
+    p_restore = sub.add_parser(
+        "restore",
+        help="create key from a dump payload (prints OK); ttl "
+             "counts log entries, 0 for no deadline; an "
+             "existing key fails without --replace")
+    p_restore.add_argument("key")
+    p_restore.add_argument("ttl", type=int,
+                           help="log entries until the key "
+                                "expires, 0 for none")
+    p_restore.add_argument("serialized",
+                           help="a payload printed by dump")
+    p_restore.add_argument("--replace", action="store_true",
+                           help="overwrite key when it exists "
+                                "(Redis RESTORE ... REPLACE)")
+    p_restore.add_argument("--client-id", default=None,
+                           help="session id for at-most-once "
+                                "writes: a retry with the same "
+                                "client id + request id returns "
+                                "the first attempt's result "
+                                "instead of writing twice")
+    p_restore.add_argument("--request-id", default=None,
+                           help="id of this write within the "
+                                "client session")
     p_getex = sub.add_parser(
         "getex",
         help="print the value at key and optionally set, refresh, "
@@ -10635,8 +10796,8 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type",
-              "getdel", "rename", "renamenx", "copy",
-              "getex", "getrange", "setrange", "setbit", "getbit",
+              "getdel", "rename", "renamenx", "copy", "dump",
+              "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
@@ -10760,6 +10921,11 @@ def main(argv: list[str] | None = None) -> int:
         msg["newkey"] = args.newkey
     if op == "copy" and args.replace:
         msg["replace"] = True
+    if op == "restore":
+        msg["ttl"] = args.ttl
+        msg["serialized"] = args.serialized
+        if args.replace:
+            msg["replace"] = True
     if op == "getrange":
         msg["start"] = args.start
         msg["end"] = args.end
@@ -11151,7 +11317,7 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
-              "copy", "getex", "setrange",
+              "copy", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -11242,6 +11408,9 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("renamenx"))
         elif op == "copy":
             print(resp.get("copy"))
+        elif op == "dump":
+            payload = resp.get("serialized")
+            print(payload if payload is not None else "(nil)")
         elif op == "getex":
             value = resp.get("value")
             print(value if value is not None else "(nil)")

@@ -49,7 +49,7 @@ import time
 from pathlib import Path
 
 from .store import (_parse_zlex_bound, _parse_zscore_bound,
-                    ZMSCORE_MAX_MEMBERS)
+                    deserialize_value, ZMSCORE_MAX_MEMBERS)
 from .transport import send_rpc, serve_in_background
 from .watch import WatchManager
 
@@ -1828,6 +1828,19 @@ class RaftNode:
                         entry["command"]["newkey"],
                         self.sm.get(entry["command"]["newkey"]),
                         "set", index=self.last_applied)
+                elif (op == "restore"
+                        and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("restore") == 1):
+                    # A restore that landed fires a ``set`` on
+                    # the key with the restored value at this
+                    # entry's index; a busykey or bad-payload
+                    # failure changed nothing and fires nothing,
+                    # like a failed setnx.
+                    self.watch.notify(
+                        entry["command"]["key"],
+                        self.sm.get(entry["command"]["key"]),
+                        "set", index=self.last_applied)
                 elif (op == "setrange" and result is not None
                         and result.get("status") == "ok"):
                     # A successful setrange fires like a set, with
@@ -2335,7 +2348,7 @@ class RaftNode:
                            "pexpireat",
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "rename", "renamenx",
-                           "copy", "setrange", "getex",
+                           "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
@@ -3624,8 +3637,8 @@ class RaftNode:
                       "expireat", "pexpireat",
                       "incr", "incrbyfloat", "setnx", "getset",
                       "append", "strlen", "type",
-                      "getdel", "rename", "renamenx", "copy",
-                      "getrange", "setrange", "getex",
+                      "getdel", "rename", "renamenx", "copy", "dump",
+                      "restore", "getrange", "setrange", "getex",
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
@@ -3664,7 +3677,7 @@ class RaftNode:
                     "error": "op must be set/get/del/cas/ttl/expire/"
                              "expireat/pexpireat/"
                              "incr/incrbyfloat/setnx/getset/append/"
-                             "strlen/type/getdel/rename/renamenx/copy/"
+                             "strlen/type/getdel/rename/renamenx/copy/dump/restore/"
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
@@ -3723,6 +3736,22 @@ class RaftNode:
             if error is not None:
                 return error
             return self._serve_read(type_key=key, min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "dump":
+            # A serialization query: the portable payload for the
+            # value at this key — Redis DUMP, in the
+            # ``serialized`` field, None for a missing key. It
+            # rides the same ReadIndex/lease path as a ``get``,
+            # so the payload names the value as of the read
+            # index it reports, exactly as linearizable, and a
+            # session read carries the same watermark a get
+            # would. The deadline does not ride in the payload;
+            # RESTORE takes its own TTL.
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(dump_key=key, min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "getrange":
@@ -5007,6 +5036,41 @@ class RaftNode:
                                      "boolean"}
                 if msg["replace"]:
                     command["replace"] = True
+        if op == "restore":
+            # Create a key from a DUMP payload, Redis RESTORE:
+            # ``serialized`` must be a payload this store minted
+            # intact and ``ttl`` a count of log entries from 0
+            # (no deadline) to TTL_MAX_ENTRIES — both decided
+            # here, before anything logs, since they depend only
+            # on the arguments; a corrupt payload is a client
+            # error, never a log entry. ``replace`` is a bare
+            # flag when present, like copy's. Whether the key
+            # already exists (BUSYKEY without REPLACE) is
+            # decided at apply time, like a CAS, not here.
+            if not isinstance(key, str):
+                return {"type": "client_response", "status": "error",
+                        "error": "restore requires a string key"}
+            serialized = msg.get("serialized")
+            try:
+                deserialize_value(serialized)
+            except ValueError:
+                return {"type": "client_response", "status": "error",
+                        "error": "restore serialized is not a "
+                                 "valid dump payload"}
+            ttl = msg.get("ttl", 0)
+            if (not isinstance(ttl, int) or isinstance(ttl, bool)
+                    or ttl < 0 or ttl > TTL_MAX_ENTRIES):
+                return {"type": "client_response", "status": "error",
+                        "error": "restore ttl must be an integer "
+                                 f"between 0 and {TTL_MAX_ENTRIES}"}
+            if "replace" in msg and not isinstance(msg["replace"],
+                                                   bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "restore replace must be a boolean"}
+            command["serialized"] = serialized
+            command["ttl"] = ttl
+            if msg.get("replace"):
+                command["replace"] = True
         if op == "setrange":
             # Overwrite part of a string value: the value is
             # required, like a set's — a setrange with no value
@@ -7898,6 +7962,7 @@ class RaftNode:
                     strlen_key: str | None = None,
                     exists_keys: list[str] | None = None,
                     type_key: str | None = None,
+                    dump_key: str | None = None,
                     getrange_key: str | None = None,
                     getrange_start: int | None = None,
                     getrange_end: int | None = None,
@@ -8046,6 +8111,11 @@ class RaftNode:
         value's type name, Redis TYPE, carried in the reply's
         ``key_type`` field (``type`` names the frame kind) —
         read off the applied state machine the same way.
+        ``dump_key`` serves a serialization query instead —
+        the portable DUMP payload for the value at that key,
+        None for a missing key, in the reply's ``serialized``
+        field — read off the applied state machine the same
+        way, so it is exactly as linearizable as a ``get``.
         ``getrange_key`` serves a substring query instead — the
         characters from ``getrange_start`` to ``getrange_end``
         inclusive, negative indexes counting back from the end
@@ -8545,6 +8615,16 @@ class RaftNode:
                 # the same way.
                 try:
                     return {"key_type": self.sm.key_type(type_key)}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if dump_key is not None:
+                # A serialization query: the DUMP payload for
+                # the value at this key, None for a missing key
+                # — Redis DUMP. A non-string value is a client
+                # error, with the same rule as strlen, carried
+                # the same way.
+                try:
+                    return {"serialized": self.sm.dump(dump_key)}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if getrange_key is not None:

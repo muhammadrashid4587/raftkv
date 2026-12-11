@@ -6362,8 +6362,72 @@ entries left in `log.jsonl` are dropped by their index on reload.
   to; and the watch vocabulary is the rename one — a `set`,
   so a watcher cannot tell a copy from a plain set of the
   same value at the same index.
+  Since v0.118.0 DUMP / RESTORE, the portable sibling of
+  COPY, is here: `dump key` (`Session.dump(key)`,
+  `client.dump(addr, key)`, `dump` on the CLI) serializes the
+  value at a key — whatever kind it is — into a payload a
+  client can carry away, and `restore key ttl serialized
+  [--replace]` (`Session.restore(key, serialized, ttl=0,
+  replace=False)`, `client.restore(addr, key, serialized,
+  ttl=..., replace=...)`, `restore` on the CLI) creates a key
+  from such a payload, Redis DUMP / RESTORE. The payload is
+  this store's own format, not Redis's RDB:
+  `raftkv-dump-v1:<base64url of the value blob>:<first 16 hex
+  of its SHA-256>`, the checksum the integrity gate Redis's
+  payload gets from its CRC64 — a truncated or edited payload
+  is a client error rejected before anything logs, never a
+  silently different value (it is not a signature; anyone can
+  mint a payload for a value they choose, exactly as anyone
+  can set that value, and payloads do not cross between this
+  store and Redis). A missing key dumps as nil; an empty
+  string dumps like any other value. Dump rides the same
+  ReadIndex/lease path as a `get` — one leadership
+  confirmation and one apply wait, a session read carrying
+  the same watermark and advancing it from `read_index`, a
+  stale read served from a follower lease — so the payload
+  names the value as of the read index it reports. The
+  deadline does not ride in the payload, as Redis's does not;
+  restore takes its own `ttl`, a count of log entries in
+  this store's TTL units (Redis's milliseconds read as log
+  entries): 0 leaves the key with no deadline, a positive
+  count records the deadline that many entries past the
+  restore's own, and either way any wall-clock deadline the
+  overwritten key had is dropped, so a key holds at most one
+  kind of TTL. An existing key without REPLACE fails with
+  `restore_failed` / `busykey` (Redis's BUSYKEY) and is left
+  untouched; with it the key is overwritten, value and
+  deadline alike. The outcome is decided at apply time, at
+  the entry's position in the log, so a retry with the same
+  session id returns the first attempt's result — a busykey
+  failure included — instead of restoring over whatever a
+  later write put at the key, and a failed restore still
+  committed its entry, so its index is a valid watermark. A
+  restore that lands fires one watch event — a `set` on the
+  key with the restored value at the entry's index — while a
+  busykey failure fires nothing. Restore is a pipeline op
+  (`{"op": "restore", "key": k, "serialized": p, "ttl": n,
+  "replace": True}`), validated client-side like every
+  other, payload checksum included; dump is not, since the
+  pipeline carries writes only. `tests/test_dump_restore.py`
+  proves it: round-trips of string, empty, unicode, and hash
+  values (the hash restoring as a hash and mutating
+  independently), missing-key nil, busykey and REPLACE,
+  tampered and malformed payloads, log-TTL expiry and
+  wall-deadline clearing, bad args logging nothing,
+  replication, dedup retries of both a success and a
+  busykey, the single watch event, follower redirect and
+  stale follower-lease dump, and session/module/pipeline/CLI
+  end to end. The honest limits: Redis RESTORE also takes
+  ABSTTL, IDLETIME, and FREQ — there is no absolute-TTL
+  spelling here (the ttl is always a log-entry count), and
+  this store tracks neither idle time nor access frequency,
+  so there is nothing for those to restore; and the watch
+  vocabulary is COPY's — a `set`, so a watcher cannot tell a
+  restore from a plain set of the same value at the same
+  index.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: DUMP / RESTORE, serializing a
-  value out and back in (`dump key`, `restore key ttl
-  serialized [REPLACE]`), the portable sibling of COPY.
+  by the next run — candidate: SORT (ordering a sorted set's
+  members, or a hash's fields, by value or by a BY pattern),
+  or TOUCH, which would first need last-access tracking this
+  store does not keep yet.

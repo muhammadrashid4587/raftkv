@@ -8,6 +8,7 @@ re-applies its committed prefix after a restart, so ``apply`` must be a
 pure function of (current state, command).
 """
 
+import base64
 import bisect
 import fnmatch
 import hashlib
@@ -74,6 +75,53 @@ BITOP_MAX_KEYS = 1000
 # ops (append, setrange, strlen) see the blob as a plain string,
 # exactly as they see an HLL blob.
 HASH_PREFIX = "\x00raftkv-hash\x00"
+
+# DUMP / RESTORE serialization. Every value kind rides in _data as
+# one immutable string blob, so a dump is that blob, portable:
+# ``raftkv-dump-v1:<base64url of the blob's UTF-8 bytes, padding
+# stripped>:<first 16 hex of its SHA-256>``. The checksum is the
+# integrity gate Redis's RDB payload gets from its CRC64: a
+# truncated or edited payload fails to restore instead of landing
+# as a silently different value. It is not a signature -- anyone
+# can mint a payload for a value they choose, exactly as anyone
+# can SET that value -- and it is not Redis's RDB format, so a
+# payload does not cross between the two stores.
+DUMP_PREFIX = "raftkv-dump-v1:"
+
+
+def serialize_value(value: str) -> str:
+    """Serialize one stored value blob for DUMP (see DUMP_PREFIX)."""
+    raw = value.encode("utf-8", "surrogatepass")
+    body = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return f"{DUMP_PREFIX}{body}:{hashlib.sha256(raw).hexdigest()[:16]}"
+
+
+def deserialize_value(payload) -> str:
+    """The value blob a DUMP payload carries. Raises ValueError
+    when the payload is not one this store minted intact: wrong
+    shape, undecodable body, checksum mismatch, or bytes that are
+    not the UTF-8 a blob encodes as."""
+    if not isinstance(payload, str) or not payload.startswith(DUMP_PREFIX):
+        raise ValueError("bad dump payload")
+    body, sep, check = payload[len(DUMP_PREFIX):].rpartition(":")
+    if not sep or len(check) != 16:
+        raise ValueError("bad dump payload")
+    try:
+        raw = base64.urlsafe_b64decode(
+            body + "=" * (-len(body) % 4))
+    except Exception:
+        raise ValueError("bad dump payload") from None
+    # Canonical form only: the body must be exactly what
+    # serialize_value would mint for these bytes, so alternate
+    # encodings of the same bytes do not sneak past the checksum.
+    if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != body:
+        raise ValueError("bad dump payload")
+    if hashlib.sha256(raw).hexdigest()[:16] != check:
+        raise ValueError("bad dump payload")
+    try:
+        return raw.decode("utf-8", "surrogatepass")
+    except UnicodeDecodeError:
+        raise ValueError("bad dump payload") from None
 
 
 def is_hash(value) -> bool:
@@ -1434,7 +1482,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
-        "rename", "renamenx", "copy",
+        "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
         "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
@@ -2070,6 +2118,62 @@ class KVStore:
                 self._wall_expiry[newkey] = wall
             return {"type": "client_response", "status": "ok",
                     "copy": 1}
+        elif op == "restore":
+            # Create a key from a DUMP payload, Redis RESTORE:
+            # the serialized value lands verbatim under ``key``
+            # -- whatever kind the blob is, string, hash, sorted
+            # set, stream, geo, or HLL, its type rides in the
+            # blob exactly as a copy's does. An existing key
+            # without ``replace`` fails with ``restore_failed``
+            # / ``busykey`` (Redis's BUSYKEY) and writes
+            # nothing; with it the key is overwritten, value
+            # and deadline alike. ``ttl`` is a count of log
+            # entries (this store's TTL units, like ``expire``;
+            # Redis's milliseconds read as log entries): 0
+            # leaves the key with no deadline, a positive count
+            # records deadline ``index + ttl``, and either way
+            # any wall-clock deadline the overwritten key had
+            # is dropped, so a key holds at most one kind of
+            # TTL. A payload that does not deserialize intact
+            # fails with ``restore_failed`` / ``bad_payload``
+            # (the dispatch rejects it before it ever logs;
+            # this is the same check for a hand-built entry).
+            # Decided at apply time, at this entry's position
+            # in the log, so a retry with the same session id
+            # returns the first attempt's result -- a busykey
+            # failure included -- instead of restoring over
+            # whatever a later write put at the key.
+            key = command["key"]
+            try:
+                value = deserialize_value(command.get("serialized"))
+            except ValueError:
+                return {"type": "client_response",
+                        "status": "restore_failed",
+                        "reason": "bad_payload",
+                        "error": "restore failed: bad dump payload"}
+            if key in self._data and not command.get("replace"):
+                return {"type": "client_response",
+                        "status": "restore_failed",
+                        "reason": "busykey",
+                        "error": "restore failed: target key name "
+                                 "is busy"}
+            ttl = command.get("ttl") or 0
+            if ttl and index is None:
+                raise ValueError(
+                    "restore with a ttl needs the log index of "
+                    "the entry being applied")
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = value
+            self._wall_expiry.pop(key, None)
+            if ttl:
+                self._expiry[key] = index + ttl
+                deadline = index + ttl
+            else:
+                self._expiry.pop(key, None)
+                deadline = None
+            return {"type": "client_response", "status": "ok",
+                    "restore": 1, "deadline": deadline}
         elif op == "getex":
             # Get a key's value and optionally set, refresh, or
             # clear its expiry in the same atomic operation, Redis
@@ -7784,6 +7888,26 @@ class KVStore:
         if is_stream(value):
             return "stream"
         return "string"
+
+    def dump(self, key: str) -> str | None:
+        """The serialized value at ``key`` — Redis DUMP: a
+        portable payload (see ``serialize_value``) that RESTORE
+        turns back into the same value, whatever kind it is,
+        under any key. None when the key does not exist, like
+        Redis's nil; an empty string value dumps like any other.
+        The deadline does not ride in the payload — Redis's
+        does not either; RESTORE takes its own TTL. Raises
+        TypeError when the value is not a string: every value
+        this store holds is one, so only a hand-built state can
+        do that, like strlen. Pure read: no log entry, no state
+        change."""
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError(
+                f"dump failed: value of {key!r} is not a string")
+        return serialize_value(value)
 
     def keys(self, prefix: str = "", start_after: str | None = None,
              limit: int = 1000) -> tuple[list[str], bool]:
