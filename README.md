@@ -6513,9 +6513,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   designed first (a local clock, like Redis, or a log-index
   stamp, like this store's TTLs) and TOUCH revisited to feed
   it.
+  Since v0.121.0 there is a list type: `lpush key element
+  [element ...]` (`Session.lpush(key, elements)`,
+  `client.lpush(addr, key, elements)`, `lpush` on the CLI, and
+  a pipeline write op) prepends each element to the head in
+  argument order — LPUSH k a b c leaves c, b, a — and answers
+  the new length in the `lpush` field, Redis LPUSH; `lrange
+  key start stop` (`Session.lrange(key, start, stop)`,
+  `client.lrange(addr, key, start, stop)`, `lrange` on the
+  CLI) reads the inclusive slice head-first in `elements`,
+  negative indexes counting back from the tail, out-of-range
+  bounds clamping and an empty range (or a missing key)
+  answering an empty list, Redis LRANGE. A list rides in the
+  keyspace as a marker-prefixed JSON blob, the same trick the
+  hash uses, so snapshots, TTL expiry, copy/rename, and
+  DUMP/RESTORE treat a list key like any other key, TYPE
+  answers `list`, and EXISTS/TOUCH count it; a plain `get`
+  returns the encoded blob, not an element, exactly as it
+  does for a hash. LPUSH is a log write decided at apply
+  time — a retry with the same session id returns the first
+  attempt's length instead of pushing twice, a successful
+  push fires a `set` watch event with the new blob and keeps
+  the key's deadline like an hset, and a non-list key fails
+  `lpush_failed`/`wrongtype` writing nothing; at most 1000
+  elements per push, the hset cap. LRANGE rides the same
+  ReadIndex/lease path as a `get` — one leadership
+  confirmation and one apply wait, a session read carrying
+  the same watermark and advancing it from `read_index`, a
+  stale read served from a follower lease — a non-list key
+  is a client error, bad bounds are rejected before anything
+  is served, and it is not a pipeline op, since the pipeline
+  carries writes only. `tests/test_list.py` proves it: push
+  order and range normalization/clamping at the store,
+  WRONGTYPE both ways, bad args, deadline kept across a push
+  and log-TTL expiry, follower redirect and stale
+  follower-lease reads, and session/module/pipeline/CLI end
+  to end. The honest limits: this is the smallest list slice
+  — no RPUSH/LPOP/RPOP/LLEN/LINDEX yet, no SORT STORE into a
+  list yet (the type now exists for it), and every push
+  re-encodes the whole JSON blob, so a push is O(list), fine
+  at this scale and not a quicklist.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: a list type (LPUSH/LRANGE),
-  which would also give SORT its STORE, or OBJECT
+  by the next run — candidate: the rest of the list surface
+  (RPUSH/LPOP/LLEN) or SORT STORE into a list, or OBJECT
   IDLETIME/FREQ on top of last-access tracking designed for
   it (which TOUCH would then feed).

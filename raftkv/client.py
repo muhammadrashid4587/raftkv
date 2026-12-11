@@ -765,7 +765,7 @@ class Session:
     def type(self, key: str) -> dict:
         """Ask the type of the value at ``key``: the reply
         carries ``key_type`` — "none" when the key does not
-        exist, else "string" / "hash" / "zset" / "stream", a
+        exist, else "string" / "hash" / "list" / "zset" / "stream", a
         geo set answering "zset" and a HyperLogLog "string"
         exactly as Redis TYPE answers (the field is
         ``key_type``, not ``type``: ``type`` names the frame
@@ -831,9 +831,9 @@ class Session:
              desc: bool = False, alpha: bool = False) -> dict:
         """Order the members of the sorted set at ``key``: the
         reply carries ``members`` — the flat ordered list —
-        Redis SORT, read-only form (no STORE: this store has
-        no list type to store into, and no list or set type
-        to sort; a geo set sorts by its members, as TYPE
+        Redis SORT, read-only form (no STORE yet, and lists
+        are not sortable yet either; a geo set sorts by its
+        members, as TYPE
         calls it a zset). By default members order numerically
         by their own value (a non-numeric member is an
         error); ``alpha`` orders lexicographically. ``by`` is
@@ -2598,6 +2598,58 @@ class Session:
         does a failed one, since it still committed its entry."""
         return self._write({"type": "client", "op": "hdel",
                             "key": key, "fields": list(fields)})
+
+    def lpush(self, key: str, elements: list[str]) -> dict:
+        """Prepend ``elements`` to the list at ``key``, Redis
+        LPUSH: each element goes on the head in argument order,
+        so lpush(k, ["a", "b", "c"]) leaves c at the head, then
+        b, then a. A missing key is created as an empty list,
+        and the reply carries ``lpush`` — the list's new length.
+        The outcome is decided at apply time, at the entry's
+        position in the log, so a retry with the same session id
+        returns the first attempt's length instead of pushing
+        twice, and a successful lpush keeps the key's TTL
+        deadline, like an hset. A non-list value fails with
+        ``lpush_failed`` and reason ``wrongtype`` instead of
+        writing. A successful lpush advances the write watermark
+        from the reply's index, like any other write — and so
+        does a failed one, since it still committed its entry."""
+        return self._write({"type": "client", "op": "lpush",
+                            "key": key,
+                            "elements": list(elements)})
+
+    def lrange(self, key: str, start: int = 0,
+               stop: int = -1) -> dict:
+        """Ask for the elements of the list at ``key`` between
+        ``start`` and ``stop``, both inclusive, negative indexes
+        counting back from the tail — Redis LRANGE: an empty
+        list when the key does not exist or the range is empty,
+        and a client error — not a slice — when the key holds
+        anything but a list. It rides the same ReadIndex path
+        as ``get``, so it carries the same session watermark
+        and advances the read watermark from the reply's
+        ``read_index`` exactly the same way: a slice queried
+        after your own push shows the elements that push added,
+        and a later read never goes backwards past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "lrange", "key": key,
+                     "start": start, "stop": stop,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
 
     def hget(self, key: str, field: str) -> dict:
         """Ask for the value of ``field`` in the hash at ``key``,
@@ -4491,7 +4543,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel",
+                    "hset", "hdel", "lpush",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zmpop", "zunionstore", "zinterstore",
@@ -4512,7 +4564,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, zadd, zrem, zremrangebyscore, "
+                               "hdel, lpush, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -4797,7 +4849,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "one source key"}
         msg["operation"] = operation.upper()
         msg["keys"] = list(keys)
-    if name == "pfadd":
+    if name in ("pfadd", "lpush"):
         # ``elements`` rides along with a pipelined pfadd,
         # validated here so a malformed one never goes on the
         # wire: a non-empty list of at most 1000 strings — the
@@ -4809,7 +4861,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                 or len(elements) > 1000
                 or any(not isinstance(e, str) for e in elements)):
             return None, {"type": "client_response", "status": "error",
-                          "error": "pipeline pfadd elements must be "
+                          "error": f"pipeline {name} elements must be "
                                    "a list of 1 to 1000 strings"}
         msg["elements"] = list(elements)
     if name == "geoadd":
@@ -6215,7 +6267,7 @@ def type(node_addr: tuple[str, int], key: str,
     one read index, exactly as linearizable as a ``get``.
     The reply is the plain type response (``status`` ``ok``
     with ``key_type`` — "none" when the key does not exist,
-    else "string" / "hash" / "zset" / "stream", a geo set
+    else "string" / "hash" / "list" / "zset" / "stream", a geo set
     answering "zset" and a HyperLogLog "string" as Redis
     answers; the field is ``key_type`` because ``type``
     names the frame kind — plus the ``read_index`` /
@@ -7678,6 +7730,47 @@ def hset(node_addr: tuple[str, int], key: str,
                                "key": key,
                                "pairs": [[f, v]
                                          for f, v in fields.items()]},
+                   timeout=timeout)
+
+
+def lpush(node_addr: tuple[str, int], key: str,
+          elements: list[str], timeout: float = 12.0) -> dict:
+    """Prepend ``elements`` to the list at ``key``, following
+    leader redirects like ``request`` — Redis LPUSH.
+
+    One request appends the lpush entry, so the length it
+    returns is decided at the entry's position in the log: the
+    reply is the plain lpush response (``status`` ``ok`` with
+    ``lpush`` — the list's new length — or ``lpush_failed``
+    with reason ``wrongtype`` when the current value is not a
+    list). Each element goes on the head in argument order, so
+    lpush(k, ["a", "b", "c"]) leaves c at the head. A missing
+    key is created as an empty list; at most 1000 elements per
+    call. A successful lpush keeps the key's TTL deadline, like
+    an hset."""
+    return request(node_addr, {"type": "client", "op": "lpush",
+                               "key": key,
+                               "elements": list(elements)},
+                   timeout=timeout)
+
+
+def lrange(node_addr: tuple[str, int], key: str, start: int = 0,
+           stop: int = -1, timeout: float = 12.0) -> dict:
+    """Ask for the elements of the list at ``key`` between
+    ``start`` and ``stop``, both inclusive, following leader
+    redirects like ``request`` — Redis LRANGE.
+
+    One request serves the slice through the leader's ReadIndex
+    path, so it reflects the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is
+    the plain lrange response (``status`` ``ok`` with
+    ``elements`` — head first, an empty list when the key does
+    not exist or the range is empty — plus the ``read_index`` /
+    ``read_term`` it was measured at). A non-list value is a
+    client error, not a slice."""
+    return request(node_addr, {"type": "client", "op": "lrange",
+                               "key": key, "start": start,
+                               "stop": stop},
                    timeout=timeout)
 
 
@@ -9352,7 +9445,7 @@ def main(argv: list[str] | None = None) -> int:
     p_type = sub.add_parser(
         "type",
         help="print the type of the value at key: none, string, "
-             "hash, zset, or stream (a geo set prints zset and "
+             "hash, list, zset, or stream (a geo set prints zset and "
              "a HyperLogLog prints string, as Redis TYPE does)")
     p_type.add_argument("key")
     p_getdel = sub.add_parser(
@@ -10137,6 +10230,30 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_hset.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_lpush = sub.add_parser(
+        "lpush",
+        help="prepend elements to the list at key (each goes on "
+             "the head in argument order) and print the list's "
+             "new length; a missing key is created as an empty "
+             "list")
+    p_lpush.add_argument("key")
+    p_lpush.add_argument("elements", nargs="+",
+                         help="elements to push (at most 1000)")
+    p_lpush.add_argument("--client-id", default=None,
+                         help="session id for at-most-once writes: a retry "
+                              "with the same client id + request id returns "
+                              "the first attempt's result instead of writing "
+                              "twice")
+    p_lpush.add_argument("--request-id", default=None,
+                         help="id of this write within the client session")
+    p_lrange = sub.add_parser(
+        "lrange",
+        help="print the elements of the list at key between "
+             "start and stop, both inclusive (negative indexes "
+             "count back from the tail), as a JSON list")
+    p_lrange.add_argument("key")
+    p_lrange.add_argument("start", type=int)
+    p_lrange.add_argument("stop", type=int)
     p_hget = sub.add_parser(
         "hget",
         help="print the value of field in the hash at key (or (nil) "
@@ -10993,6 +11110,7 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
+              "lpush", "lrange",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
@@ -11355,8 +11473,11 @@ def main(argv: list[str] | None = None) -> int:
                 msg["count"] = args.count
         elif args.full or args.count is not None:
             parser.error("xinfo --full / --count are only for STREAM")
-    if op == "pfadd":
+    if op in ("pfadd", "lpush"):
         msg["elements"] = args.elements
+    if op == "lrange":
+        msg["start"] = args.start
+        msg["stop"] = args.stop
     if op == "hset":
         if len(args.pairs) % 2:
             parser.error("hset takes alternating fields and values: "
@@ -11720,6 +11841,10 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("pfadd"))
         elif op == "pfcount":
             print(resp.get("estimate"))
+        elif op == "lpush":
+            print(resp.get("lpush"))
+        elif op == "lrange":
+            print(json.dumps(resp.get("elements")))
         elif op == "hset":
             print(resp.get("hset"))
         elif op == "hget":

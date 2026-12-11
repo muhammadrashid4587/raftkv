@@ -156,6 +156,59 @@ def _hash_value(fields: dict[str, str]) -> str:
                                     separators=(",", ":"))
 
 
+# Lists (LPUSH / LRANGE), Redis-style ordered string sequences. A
+# list rides in _data as a JSON array with a marker prefix, the
+# same trick the hash uses — one string in the same keyspace
+# every other value lives in, so snapshots, the sorted index,
+# TTL expiry, copy/rename, and DUMP/RESTORE all treat a list key
+# like any other key — with the prefix so an LPUSH / LRANGE can
+# tell a list apart from a plain string and answer WRONGTYPE on
+# the latter instead of parsing bytes as elements. The JSON is
+# dumped with no spaces, so the encoding is a pure function of
+# the elements in order: every node applying the same log
+# computes the same bytes, and a replay after restart rebuilds
+# the identical blob. A plain string can only pass as a list by
+# being hand-built with the exact prefix and a valid JSON array
+# of strings — the same class of collision the hash marker has.
+# The honest limit is the encoding itself: a plain `get` on a
+# list key returns the encoded blob, not an element, and the
+# string ops see the blob as a plain string, exactly as they
+# see a hash blob; and every push re-encodes the whole list, so
+# a push is O(list) — fine at this scale, not a quicklist.
+LIST_PREFIX = "\x00raftkv-list\x00"
+
+
+def is_list(value) -> bool:
+    """Whether ``value`` is a list blob: a string carrying the
+    marker prefix and a JSON array of strings behind it. A plain
+    string can only pass this by being hand-built to the exact
+    shape — the same class of collision the hash check has — so
+    an LPUSH / LRANGE trusts the shape."""
+    if not isinstance(value, str) or not value.startswith(LIST_PREFIX):
+        return False
+    try:
+        items = json.loads(value[len(LIST_PREFIX):])
+    except (ValueError, TypeError):
+        return False
+    return (isinstance(items, list)
+            and all(isinstance(e, str) for e in items))
+
+
+def _list_items(value: str) -> list[str]:
+    """The elements behind a list blob, head first. Only called
+    on values ``is_list`` already accepted, so the JSON is a list
+    of strings and the parse cannot fail."""
+    return json.loads(value[len(LIST_PREFIX):])
+
+
+def _list_value(items: list[str]) -> str:
+    """An element list as a stored blob: the marker prefix plus
+    the elements as JSON, no spaces, so the same elements in
+    the same order always encode to the same bytes on every
+    node."""
+    return LIST_PREFIX + json.dumps(items, separators=(",", ":"))
+
+
 # Geo (GEOADD / GEODIST), Redis-style member positions. A geo set
 # rides in _data as a JSON object with a marker prefix, the same
 # trick the hash uses — one string in the same keyspace every other
@@ -1488,7 +1541,7 @@ class KVStore:
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
-        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
+        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
         "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -2572,6 +2625,59 @@ class KVStore:
             self._data[key] = _hash_value(fields)
             return {"type": "client_response", "status": "ok",
                     "hset": added}
+        elif op == "lpush":
+            # Prepend elements to a list, Redis LPUSH: each
+            # element goes on the head in argument order, so
+            # LPUSH k a b c leaves c at the head, then b, then
+            # a, ahead of whatever was already there — and the
+            # reply carries ``lpush``, the list's new length,
+            # the count Redis answers with. The outcome is
+            # decided here, at this exact point in the log, so
+            # a retry with the same session id returns the
+            # first attempt's length from the dedup table
+            # instead of pushing twice. A missing key is
+            # created as an empty list; a key holding anything
+            # but a list fails with WRONGTYPE, like an hset on
+            # a plain string — an lpush must not parse bytes
+            # as elements. A failed lpush writes nothing at
+            # all, like a failed hset. A successful lpush
+            # keeps the key's deadline, like an hset: it is an
+            # update of the value, not a fresh set, so it must
+            # not resurrect a key that is about to expire. A
+            # new key joins the sorted index, like a set of a
+            # new key. The elements ride in _data as a JSON
+            # blob with the list marker prefix, so they survive
+            # snapshots and replay exactly like any other
+            # value. The elements were validated on the leader
+            # before the entry was logged (a non-empty list of
+            # at most LPUSH_MAX_ELEMENTS strings), so by apply
+            # time they are well-formed — a hand-built log
+            # entry with bad elements still raises rather than
+            # silently writing nonsense.
+            key = command["key"]
+            elements = command.get("elements")
+            if (not isinstance(elements, list) or not elements
+                    or any(not isinstance(e, str)
+                           for e in elements)):
+                raise ValueError(
+                    "lpush elements must be a non-empty list "
+                    "of strings")
+            current = self._data.get(key)
+            if current is not None and not is_list(current):
+                return {"type": "client_response",
+                        "status": "lpush_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "lpush failed: value of "
+                                 f"{key!r} is not a list"}
+            items = (_list_items(current)
+                     if current is not None else [])
+            items = list(reversed(elements)) + items
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _list_value(items)
+            return {"type": "client_response", "status": "ok",
+                    "lpush": len(items)}
         elif op == "hdel":
             # Delete fields from a hash, Redis HDEL: each field
             # named is removed when present, and the reply
@@ -5649,6 +5755,42 @@ class KVStore:
                 f"hget failed: value of {key!r} is not a hash")
         return _hash_fields(value).get(field)
 
+    def lrange(self, key: str, start: int,
+               stop: int) -> list[str]:
+        """The elements of the list at ``key`` between ``start``
+        and ``stop``, both inclusive — Redis LRANGE. Negative
+        indexes count back from the tail (-1 is the last
+        element), indexes past either end clamp, and a range
+        that ends up empty (start past the tail, or start after
+        stop once normalized) answers an empty list, as does a
+        missing key. Raises TypeError when the value is not a
+        list: an LRANGE reads a list, not bytes, so any other
+        kind is WRONGTYPE, like an hget on a plain string.
+        Raises ValueError when start/stop are not integers (a
+        bool is not one). Pure read: no log entry, no state
+        change; the returned list is a fresh slice."""
+        if (not isinstance(start, int)
+                or isinstance(start, bool)
+                or not isinstance(stop, int)
+                or isinstance(stop, bool)):
+            raise ValueError(
+                "lrange start and stop must be integers")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_list(value):
+            raise TypeError(
+                f"lrange failed: value of {key!r} is not a list")
+        items = _list_items(value)
+        n = len(items)
+        if start < 0:
+            start = max(n + start, 0)
+        if stop < 0:
+            stop = n + stop
+        if start >= n or stop < 0 or start > stop:
+            return []
+        return items[start:min(stop, n - 1) + 1]
+
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty
         dict when the key does not exist, Redis HGETALL. Raises
@@ -7898,7 +8040,8 @@ class KVStore:
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else
-        ``"string"``, ``"hash"``, ``"zset"``, or ``"stream"``.
+        ``"string"``, ``"hash"``, ``"list"``, ``"zset"``, or
+        ``"stream"``.
         A geo set answers ``"zset"`` and a HyperLogLog answers
         ``"string"``, exactly as Redis answers for its own geo
         sets (sorted sets underneath) and HyperLogLogs (string
@@ -7923,6 +8066,8 @@ class KVStore:
                 f"type failed: value of {key!r} is not a string")
         if is_hash(value):
             return "hash"
+        if is_list(value):
+            return "list"
         if is_zset(value) or is_geo(value):
             return "zset"
         if is_stream(value):
@@ -7956,9 +8101,10 @@ class KVStore:
              desc: bool = False, alpha: bool = False,
              ) -> list[str | None]:
         """The members of the sorted set at ``key``, ordered —
-        Redis SORT, read-only form (there is no STORE: this
-        store has no list type to store the result into, and
-        no list or set type to sort either, so the sortable
+        Redis SORT, read-only form (there is no STORE yet,
+        though a list type now exists to store the result
+        into, and lists are not sortable yet either, so the
+        sortable
         collections are the sorted set and the geo set, which
         TYPE already answers as "zset"). A missing key sorts
         to an empty list; any other value kind is WRONGTYPE,

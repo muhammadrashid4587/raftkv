@@ -164,6 +164,15 @@ ZUNIONSTORE_MAX_KEYS = 1000
 # never a real use — the same scale as the pfadd cap above, for the
 # same reason.
 HSET_MAX_PAIRS = 1000
+# Largest number of elements one ``lpush`` may carry. The
+# elements ride in one log entry and one frame, so an unbounded
+# list would let one entry grow without limit (and replicate
+# that growth to every node). 1,000 elements is far past a real
+# use of one LPUSH call — a client pushing more splits the
+# batch, like an hset client splits past 1000 pairs — so it
+# only rejects nonsense, never a real use — the same scale as
+# the hset cap above, for the same reason.
+LPUSH_MAX_ELEMENTS = 1000
 # Largest number of fields one ``hdel`` may carry. The fields
 # ride in one log entry and one frame, so an unbounded list would
 # let one entry grow without limit (and replicate that growth to
@@ -1919,6 +1928,16 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
+                elif (op == "lpush" and result is not None
+                        and result.get("status") == "ok"):
+                    # A successful lpush fires like a set, with
+                    # the new (list blob) value: a failed lpush
+                    # wrote nothing, so it fires nothing, like
+                    # a failed hset.
+                    self.watch.notify(entry["command"]["key"],
+                                      self.sm.get(entry["command"]["key"]),
+                                      "set",
+                                      index=self.last_applied)
                 elif (op == "zadd" and result is not None
                         and result.get("status") == "ok"):
                     # A successful zadd fires like a set, with the
@@ -2351,6 +2370,7 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
+                           "lpush",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -3686,6 +3706,7 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
+                      "lpush", "lrange",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
@@ -3725,6 +3746,7 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
+                             "lpush/lrange/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
@@ -3801,8 +3823,8 @@ class RaftNode:
         if op == "sort":
             # An ordering query: the members of the sorted set
             # at this key, ordered — Redis SORT, read-only
-            # form (no STORE: there is no list type to store
-            # into). It rides the same ReadIndex/lease path as
+            # form (no STORE yet, though a list type now
+            # exists to store into). It rides the same ReadIndex/lease path as
             # a ``get``, so the order reflects the committed
             # state as of the read index it names, exactly as
             # linearizable, and a session read carries the same
@@ -4051,6 +4073,40 @@ class RaftNode:
                                     geodist_member1=member1,
                                     geodist_member2=member2,
                                     geodist_unit=unit.lower(),
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "lrange":
+            # A slice of a list: the elements between start and
+            # stop, both inclusive, negative indexes counting
+            # back from the tail — Redis LRANGE. It rides the
+            # same ReadIndex/lease path as a ``get``, so the
+            # elements reflect the committed state as of the
+            # read index it names, exactly as linearizable, and
+            # a session read carries the same watermark a get
+            # would. A non-list key is a client error, not a
+            # slice: the payload carries its own
+            # "status": "error" (see _serve_read), like hget's
+            # wrongtype. Start and stop must be integers (a
+            # bool is not one) — a bad bound is a client error,
+            # not a slice of nonsense; the store validates
+            # them itself too.
+            start = msg.get("start")
+            stop = msg.get("stop")
+            if (not isinstance(start, int)
+                    or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lrange start and stop must "
+                                 "be integers"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(lrange_key=key,
+                                    lrange_start=start,
+                                    lrange_stop=stop,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -5304,6 +5360,25 @@ class RaftNode:
                                  f"{HSET_MAX_PAIRS} [field, value] "
                                  "string pairs"}
             command["pairs"] = [[f, v] for f, v in pairs]
+        if op == "lpush":
+            # Prepend elements to a list: the elements must be
+            # a non-empty list of at most LPUSH_MAX_ELEMENTS
+            # strings — an empty list names nothing to push,
+            # and a longer one would ride in one frame and one
+            # log entry without bound. Whether the key holds a
+            # list (and what the new length is) is decided at
+            # apply time, like a CAS, not here.
+            elements = msg.get("elements")
+            if (not isinstance(elements, list) or not elements
+                    or len(elements) > LPUSH_MAX_ELEMENTS
+                    or any(not isinstance(e, str)
+                           for e in elements)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lpush elements must be a list "
+                                 "of 1 to "
+                                 f"{LPUSH_MAX_ELEMENTS} strings"}
+            command["elements"] = list(elements)
         if op == "hdel":
             # Delete fields from a hash: the fields must be a
             # non-empty list of at most HDEL_MAX_FIELDS strings
@@ -8099,6 +8174,9 @@ class RaftNode:
                     geodist_member1: str | None = None,
                     geodist_member2: str | None = None,
                     geodist_unit: str = "m",
+                    lrange_key: str | None = None,
+                    lrange_start: int = 0,
+                    lrange_stop: int = -1,
                     hget_key: str | None = None,
                     hget_field: str | None = None,
                     hgetall_key: str | None = None,
@@ -8864,6 +8942,20 @@ class RaftNode:
                     return {"distance": self.sm.geodist(
                         geodist_key, geodist_member1, geodist_member2,
                         geodist_unit)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if lrange_key is not None:
+                # A slice of a list: the elements between start
+                # and stop, both inclusive — Redis LRANGE —
+                # with the same wrongtype rule as hget: a
+                # non-list value is a client error, not a
+                # slice, carried the same way, overriding the
+                # "ok" in the response literal. A bad bound is
+                # the same kind of error, from the store's own
+                # validation.
+                try:
+                    return {"elements": self.sm.lrange(
+                        lrange_key, lrange_start, lrange_stop)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if hget_key is not None:
