@@ -1673,7 +1673,8 @@ class RaftNode:
             else:
                 # The apply result matters for set, CAS, expire,
                 # expireat, pexpireat, incr, incrbyfloat, setnx,
-                # getset, append, getdel, setrange, getex, setbit,
+                # getset, append, getdel, rename, renamenx,
+                # setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
                 # zunionstore, zinterstore, zrangestore, zdiffstore,
@@ -1791,6 +1792,26 @@ class RaftNode:
                     # del: a getdel on a missing key deleted
                     # nothing, so it fires nothing.
                     self.watch.notify(entry["command"]["key"], None, "del",
+                                      index=self.last_applied)
+                elif (op in ("rename", "renamenx")
+                        and result is not None
+                        and result.get("status") == "ok"
+                        and result.get(op) == 1):
+                    # A rename that moved the key fires both
+                    # halves at this entry's index: a ``set`` on
+                    # the destination with the moved value, then
+                    # a ``del`` on the source — in that order, so
+                    # a prefix watcher never sees the value
+                    # nowhere. A renamenx that lost to an
+                    # existing destination, and a rename of a
+                    # missing source, changed nothing and fire
+                    # nothing, like a failed setnx.
+                    self.watch.notify(
+                        entry["command"]["newkey"],
+                        self.sm.get(entry["command"]["newkey"]),
+                        "set", index=self.last_applied)
+                    self.watch.notify(entry["command"]["key"], None,
+                                      "del",
                                       index=self.last_applied)
                 elif (op == "setrange" and result is not None
                         and result.get("status") == "ok"):
@@ -2298,7 +2319,8 @@ class RaftNode:
                 if (op in ("set", "cas", "expire", "expireat",
                            "pexpireat",
                            "incr", "incrbyfloat", "setnx", "getset",
-                           "append", "getdel", "setrange", "getex",
+                           "append", "getdel", "rename", "renamenx",
+                           "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
@@ -2326,7 +2348,8 @@ class RaftNode:
                     # always records: its waiter is identified by
                     # index alone. Set, CAS, expire, expireat, pexpireat,
                     # incr, incrbyfloat, setnx, getset, append,
-                    # getdel, setrange, getex, setbit, bitop, pfadd, hset, and
+                    # getdel, rename, renamenx, setrange, getex,
+                    # setbit, bitop, pfadd, hset, and
                     # geoadd, xadd, xtrim, xdel, xgroup_create,
                     # xreadgroup,
                     # xreadgroup_multi, xack,
@@ -2371,7 +2394,8 @@ class RaftNode:
         the write happened (a set that lost on NX / XX answers 0);
         for CAS, expire, expireat,
         pexpireat, incr, incrbyfloat, setnx,
-        getset, append, getdel, setrange, getex, setbit, bitop,
+        getset, append, getdel, rename, renamenx, setrange, getex,
+        setbit, bitop,
         pfadd, hset, hdel, geoadd, xadd, xtrim, and xdel
         it is the
         apply-time outcome (success, mismatch, or missing key for a
@@ -2380,7 +2404,9 @@ class RaftNode:
         / overflow for an incr; the new value, or not_a_float
         / overflow for an incrbyfloat; 1 or 0 for a setnx; the old value
         for a getset; the new value and length, or wrongtype for
-        an append; the old value and 1 or 0 for a getdel; the new
+        an append; the old value and 1 or 0 for a getdel; 1, or
+        no_such_key / same_key, for a rename; 1 or 0, or
+        no_such_key / same_key, for a renamenx; the new
         value and length, or wrongtype for a setrange; the value
         and 1 or 0, plus the deadline, for a getex; the old bit
         and the new value, or wrongtype for a setbit; the result
@@ -3581,7 +3607,8 @@ class RaftNode:
                       "expireat", "pexpireat",
                       "incr", "incrbyfloat", "setnx", "getset",
                       "append", "strlen", "type",
-                      "getdel", "getrange", "setrange", "getex",
+                      "getdel", "rename", "renamenx",
+                      "getrange", "setrange", "getex",
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
@@ -3620,7 +3647,7 @@ class RaftNode:
                     "error": "op must be set/get/del/cas/ttl/expire/"
                              "expireat/pexpireat/"
                              "incr/incrbyfloat/setnx/getset/append/"
-                             "strlen/type/getdel/"
+                             "strlen/type/getdel/rename/renamenx/"
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
@@ -4932,6 +4959,27 @@ class RaftNode:
             if msg.get("value") is None:
                 return {"type": "client_response", "status": "error",
                         "error": "append requires value"}
+        if op in ("rename", "renamenx"):
+            # Move a key to a new name: ``newkey`` must be a
+            # string, and naming the source itself is a client
+            # error — Redis answers "source and destination
+            # objects are the same", not a successful no-op —
+            # decided here, before anything logs, since it
+            # depends only on the names. Whether the source
+            # exists (and, for renamenx, whether the
+            # destination does) is decided at apply time, like
+            # a CAS, not here.
+            newkey = msg.get("newkey")
+            if not isinstance(key, str) \
+                    or not isinstance(newkey, str):
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} requires a string key "
+                                 "and newkey"}
+            if newkey == key:
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} source and destination "
+                                 "are the same"}
+            command["newkey"] = newkey
         if op == "setrange":
             # Overwrite part of a string value: the value is
             # required, like a set's — a setrange with no value

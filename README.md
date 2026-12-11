@@ -1936,7 +1936,7 @@ make test
 # or: python3 -m unittest discover -s tests -v
 ```
 
-915 tests, plus a smoke test for the benchmark script, all passing:
+923 tests, plus a smoke test for the benchmark script, all passing:
 
 | Test | What it proves |
 |---|---|
@@ -6282,7 +6282,46 @@ entries left in `log.jsonl` are dropped by their index on reload.
   hand-built to a blob's exact shape reads as that blob's
   type — the same marker collision every WRONGTYPE check
   already has.
+  Since v0.116.0 the keyspace write is here too: `rename key
+  newkey` (`Session.rename(key, newkey)`,
+  `client.rename(addr, key, newkey)`, `rename` on the CLI)
+  moves a key's value — whatever kind it is — to a new name,
+  overwriting `newkey` when it exists, and `renamenx key
+  newkey` (`Session.renamenx`, `client.renamenx`, `renamenx`
+  on the CLI) moves it only when `newkey` does not exist,
+  answering `renamenx` 0 and touching neither key when it
+  does — Redis RENAME / RENAMENX. The deadline moves with the
+  value, log-entry and wall-clock alike, replacing whatever
+  deadline the overwritten destination had, exactly as Redis
+  carries the TTL across. A missing source is an error, not a
+  no-op (`rename_failed` / `renamenx_failed`, reason
+  `no_such_key`), and naming the source itself is a client
+  error rejected before anything logs — Redis answers
+  "source and destination objects are the same" there, it is
+  not a successful no-op. The outcome is decided at apply
+  time, at the entry's position in the log, so a retry with
+  the same session id returns the first attempt's result
+  instead of renaming whatever a later write put at the
+  source, and a failed rename still committed its entry, so
+  its index is a valid watermark. A rename that moves the key
+  fires both watch halves at the entry's index — a `set` on
+  the destination with the moved value, then a `del` on the
+  source, in that order so a prefix watcher never sees the
+  value nowhere — while a losing renamenx and a missing
+  source fire nothing. Both are pipeline ops
+  (`{"op": "rename", "key": k, "newkey": k2}`), validated
+  client-side like every other. `tests/test_rename.py`
+  proves it: move and overwrite, renamenx win/lose, missing
+  source and same-name failures, a hash moving verbatim with
+  its type, log and wall deadlines moving (and purging at
+  the new name), replication, dedup retries of both a
+  success and a failure, the watch pair, and
+  session/module/pipeline/CLI end to end. The honest limit
+  is the watch vocabulary: Redis fires `rename_from` /
+  `rename_to` keyspace notifications, here the move is a
+  `set` plus a `del`, so a watcher cannot tell a rename from
+  a set-then-delete pair at the same index.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: RENAME / RENAMENX, the
-  keyspace write EXISTS / TYPE now make discoverable.
+  by the next run — candidate: COPY, the non-destructive
+  sibling of RENAME (`copy key newkey [REPLACE]`).

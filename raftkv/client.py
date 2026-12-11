@@ -243,6 +243,7 @@ class Session:
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
+                    "rename_failed", "renamenx_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -436,6 +437,8 @@ class Session:
             {"op": "getset", "key": k, "value": v}
             {"op": "append", "key": k, "value": v}
             {"op": "getdel", "key": k}
+            {"op": "rename", "key": k, "newkey": k2}
+            {"op": "renamenx", "key": k, "newkey": k2}
             {"op": "getex", "key": k}
             {"op": "getex", "key": k, "ex": n}
             {"op": "getex", "key": k, "persist": True}
@@ -536,7 +539,8 @@ class Session:
                             "zincrby_failed", "zpopmin_failed",
                             "zpopmax_failed", "zmpop_failed",
                             "zunionstore_failed", "zinterstore_failed",
-                            "zrangestore_failed", "zdiffstore_failed")
+                            "zrangestore_failed", "zdiffstore_failed",
+                            "rename_failed", "renamenx_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -752,6 +756,39 @@ class Session:
         write watermark from the reply's index, like any other
         write."""
         return self._write({"type": "client", "op": "getdel", "key": key})
+
+    def rename(self, key: str, newkey: str) -> dict:
+        """Move ``key``'s value to ``newkey``, Redis RENAME:
+        the reply carries ``rename`` 1, ``key`` stops existing,
+        and an existing ``newkey`` is overwritten — value and
+        deadline alike, the source's deadline (log-entry or
+        wall-clock) moving with the value. A missing source
+        fails with ``rename_failed`` and reason
+        ``no_such_key`` (Redis errors there, it is not a
+        no-op), and naming the source itself is a client
+        error the server rejects before anything logs. The
+        outcome is decided at apply time, at the entry's
+        position in the log, so a retry with the same session
+        id returns the first attempt's result instead of
+        renaming whatever a later write put at ``key``; the
+        watermark advances from the reply's index, like any
+        other write — and so does a failed one's, since it
+        still committed its entry."""
+        return self._write({"type": "client", "op": "rename",
+                            "key": key, "newkey": newkey})
+
+    def renamenx(self, key: str, newkey: str) -> dict:
+        """Move ``key``'s value to ``newkey`` only when
+        ``newkey`` does not exist, Redis RENAMENX: the reply
+        carries ``renamenx`` 1 when the key moved and 0 when
+        the destination already existed — and then neither
+        key is touched, like a losing setnx. A missing source
+        fails with ``renamenx_failed`` and reason
+        ``no_such_key``, and naming the source itself is a
+        client error. Decided at apply time and deduped by
+        session id exactly like ``rename``."""
+        return self._write({"type": "client", "op": "renamenx",
+                            "key": key, "newkey": newkey})
 
     def getex(self, key: str, ex: int | None = None,
               px: int | None = None, exat: int | None = None,
@@ -4178,7 +4215,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     key and an integer ``by`` (default 1), ``incrbyfloat`` a string
     key and a finite number ``by`` (default 1.0), ``setnx`` a string key
     and value, ``getset`` a string key and value, ``append`` a
-    string key and value, ``getdel`` a string key, ``getex`` a
+    string key and value, ``getdel`` a string key, ``rename`` /
+    ``renamenx`` a string key and a string ``newkey`` different
+    from it, ``getex`` a
     string key and at most one expiry option (``ex`` / ``px`` a
     relative count of log entries, ``exat`` / ``pxat`` an absolute
     log index, ``persist`` a bare flag), ``setrange`` a
@@ -4254,7 +4293,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     name = op.get("op")
     if name not in ("set", "del", "cas", "incr", "incrbyfloat",
                     "setnx", "getset",
-                    "append", "getdel", "getex", "setrange", "setbit",
+                    "append", "getdel", "rename", "renamenx",
+                    "getex", "setrange", "setbit",
                     "bitop",
                     "pfadd", "geoadd", "xadd", "xtrim", "xdel",
                     "xgroup_create", "xreadgroup", "xack",
@@ -4272,7 +4312,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be set, del, cas, "
                                "incr, incrbyfloat, setnx, getset, append, "
-                               "getdel, getex, setrange, setbit, bitop, "
+                               "getdel, rename, renamenx, getex, "
+                               "setrange, setbit, bitop, "
                                "pfadd, geoadd, xadd, xtrim, xdel, "
                                "xgroup_create, xreadgroup, xack, xclaim, "
                                "xautoclaim, "
@@ -4423,6 +4464,23 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline cas needs a string "
                                    "expected value"}
         msg["expected"] = expected
+    if name in ("rename", "renamenx"):
+        # ``newkey`` rides along with a pipelined rename,
+        # validated here so a malformed one never goes on the
+        # wire: a string different from the source key — the
+        # same shapes the server enforces.
+        newkey = op.get("newkey")
+        if not isinstance(newkey, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": f"pipeline {name} needs a "
+                                   "string newkey"}
+        if newkey == key:
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": f"pipeline {name} source and "
+                                   "destination are the same"}
+        msg["newkey"] = newkey
     if name == "incr":
         # ``by`` rides along with a pipelined incr, validated here
         # so a malformed one never goes on the wire: an integer,
@@ -5545,7 +5603,8 @@ def pipeline(node_addr: tuple[str, int], ops: list,
     """Send many writes pipelined over one connection.
 
     One ``set`` / ``del`` / ``cas`` / ``incr`` / ``setnx`` /
-    ``getset`` / ``append`` / ``getdel`` / ``getex`` / ``setrange`` /
+    ``getset`` / ``append`` / ``getdel`` / ``rename`` / ``renamenx`` /
+    ``getex`` / ``setrange`` /
     ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``expireat`` /
     ``pexpireat``
     op per
@@ -5921,6 +5980,41 @@ def getdel(node_addr: tuple[str, int], key: str,
     deadline with it when it goes."""
     return request(node_addr, {"type": "client", "op": "getdel",
                                "key": key}, timeout=timeout)
+
+
+def rename(node_addr: tuple[str, int], key: str, newkey: str,
+           timeout: float = 12.0) -> dict:
+    """Move ``key``'s value to ``newkey``, following leader
+    redirects like ``request`` — Redis RENAME.
+
+    One request appends the rename entry, so the move is decided
+    at the entry's position in the log: the reply is the plain
+    rename response (``status`` ``ok`` with ``rename`` 1, or
+    ``rename_failed`` with reason ``no_such_key`` when the
+    source did not exist). An existing ``newkey`` is
+    overwritten, and the source's deadline moves with the
+    value."""
+    return request(node_addr, {"type": "client", "op": "rename",
+                               "key": key, "newkey": newkey},
+                   timeout=timeout)
+
+
+def renamenx(node_addr: tuple[str, int], key: str, newkey: str,
+             timeout: float = 12.0) -> dict:
+    """Move ``key``'s value to ``newkey`` only when ``newkey``
+    does not exist, following leader redirects like ``request``
+    — Redis RENAMENX.
+
+    One request appends the renamenx entry, so the outcome is
+    decided at the entry's position in the log: the reply is
+    the plain renamenx response (``status`` ``ok`` with
+    ``renamenx`` 1 when the key moved, 0 when the destination
+    already existed and neither key was touched, or
+    ``renamenx_failed`` with reason ``no_such_key`` when the
+    source did not exist)."""
+    return request(node_addr, {"type": "client", "op": "renamenx",
+                               "key": key, "newkey": newkey},
+                   timeout=timeout)
 
 
 def getex(node_addr: tuple[str, int], key: str,
@@ -8918,6 +9012,26 @@ def main(argv: list[str] | None = None) -> int:
                                "twice")
     p_getdel.add_argument("--request-id", default=None,
                           help="id of this write within the client session")
+    for _op, _help in (
+            ("rename",
+             "move key to newkey, overwriting newkey when it "
+             "exists (prints OK); a missing key fails"),
+            ("renamenx",
+             "move key to newkey only when newkey does not "
+             "exist (prints 1 when it moved, 0 when newkey "
+             "already existed); a missing key fails")):
+        _p = sub.add_parser(_op, help=_help)
+        _p.add_argument("key")
+        _p.add_argument("newkey")
+        _p.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a "
+                             "retry with the same client id + "
+                             "request id returns the first "
+                             "attempt's result instead of writing "
+                             "twice")
+        _p.add_argument("--request-id", default=None,
+                        help="id of this write within the client "
+                             "session")
     p_getex = sub.add_parser(
         "getex",
         help="print the value at key and optionally set, refresh, "
@@ -10446,7 +10560,7 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type",
-              "getdel",
+              "getdel", "rename", "renamenx",
               "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
@@ -10567,6 +10681,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["value"] = args.value
     if op == "append":
         msg["value"] = args.value
+    if op in ("rename", "renamenx"):
+        msg["newkey"] = args.newkey
     if op == "getrange":
         msg["start"] = args.start
         msg["end"] = args.end
@@ -10957,7 +11073,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["count"] = args.count
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
-              "getset", "append", "getdel", "getex", "setrange",
+              "getset", "append", "getdel", "rename", "renamenx",
+              "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -11044,6 +11161,8 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "getdel":
             old = resp.get("value")
             print(old if old is not None else "(nil)")
+        elif op == "renamenx":
+            print(resp.get("renamenx"))
         elif op == "getex":
             value = resp.get("value")
             print(value if value is not None else "(nil)")

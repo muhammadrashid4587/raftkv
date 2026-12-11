@@ -1434,6 +1434,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
+        "rename", "renamenx",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
         "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
@@ -1941,6 +1942,73 @@ class KVStore:
             self._wall_expiry.pop(key, None)
             return {"type": "client_response", "status": "ok",
                     "value": old, "getdel": 1}
+        elif op in ("rename", "renamenx"):
+            # Move a key's value to a new name, Redis RENAME /
+            # RENAMENX: the value at ``key`` — whatever kind it
+            # is, string, hash, sorted set, stream, geo, or HLL
+            # blob — moves verbatim to ``newkey`` and ``key``
+            # stops existing, in one apply at this exact point
+            # in the log, so a retry with the same session id
+            # returns the first attempt's result instead of
+            # renaming whatever a later write put at ``key``.
+            # RENAME overwrites ``newkey`` when it exists;
+            # RENAMENX answers ``renamenx`` 0 and writes nothing
+            # when it does, like a losing setnx. A missing
+            # source is an error in Redis, not a no-op: it
+            # fails with ``rename_failed`` / ``renamenx_failed``
+            # and reason ``no_such_key``, and a source equal to
+            # the destination fails the same way with reason
+            # ``same_key`` — Redis answers "source and
+            # destination objects are the same" there, it is
+            # not a successful no-op (the dispatch rejects a
+            # same-name rename before it ever logs; this is the
+            # same check for a hand-built entry). Both failures
+            # still committed their entry, like a failed incr,
+            # so the dedup table caches them. The deadline
+            # moves with the value — log-entry and wall-clock
+            # alike, at most one kind as ever — replacing
+            # whatever deadline the overwritten destination
+            # had, exactly as Redis carries the TTL across;
+            # a source with no deadline leaves the destination
+            # with none. The sorted index loses the source
+            # and gains the destination when it is new.
+            key = command["key"]
+            newkey = command["newkey"]
+            if key not in self._data:
+                return {"type": "client_response",
+                        "status": f"{op}_failed",
+                        "reason": "no_such_key",
+                        "error": f"{op} failed: no such key "
+                                 f"{key!r}"}
+            if key == newkey:
+                return {"type": "client_response",
+                        "status": f"{op}_failed",
+                        "reason": "same_key",
+                        "error": f"{op} failed: source and "
+                                 "destination objects are "
+                                 "the same"}
+            if op == "renamenx" and newkey in self._data:
+                return {"type": "client_response", "status": "ok",
+                        "renamenx": 0}
+            value = self._data.pop(key)
+            idx = bisect.bisect_left(self._keys, key)
+            if idx < len(self._keys) and self._keys[idx] == key:
+                del self._keys[idx]
+            if newkey not in self._data:
+                bisect.insort(self._keys, newkey)
+            self._data[newkey] = value
+            deadline = self._expiry.pop(key, None)
+            if deadline is None:
+                self._expiry.pop(newkey, None)
+            else:
+                self._expiry[newkey] = deadline
+            wall = self._wall_expiry.pop(key, None)
+            if wall is None:
+                self._wall_expiry.pop(newkey, None)
+            else:
+                self._wall_expiry[newkey] = wall
+            return {"type": "client_response", "status": "ok",
+                    op: 1}
         elif op == "getex":
             # Get a key's value and optionally set, refresh, or
             # clear its expiry in the same atomic operation, Redis
