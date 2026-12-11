@@ -173,6 +173,9 @@ HSET_MAX_PAIRS = 1000
 # only rejects nonsense, never a real use — the same scale as
 # the hset cap above, for the same reason.
 LPUSH_MAX_ELEMENTS = 1000
+# Largest number of elements one ``rpush`` may carry — the
+# lpush cap above, for the same reason.
+RPUSH_MAX_ELEMENTS = 1000
 # Largest number of fields one ``hdel`` may carry. The fields
 # ride in one log entry and one frame, so an unbounded list would
 # let one entry grow without limit (and replicate that growth to
@@ -1928,16 +1931,41 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
-                elif (op == "lpush" and result is not None
+                elif (op in ("lpush", "rpush")
+                        and result is not None
                         and result.get("status") == "ok"):
-                    # A successful lpush fires like a set, with
-                    # the new (list blob) value: a failed lpush
+                    # A successful push fires like a set, with
+                    # the new (list blob) value: a failed push
                     # wrote nothing, so it fires nothing, like
                     # a failed hset.
                     self.watch.notify(entry["command"]["key"],
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
+                elif (op == "lpop" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("lpop") not in (None, [])):
+                    # An lpop that popped something fires like
+                    # the change it made: a ``del`` when the last
+                    # element took the key with it, a ``set``
+                    # with the new (list blob) value while
+                    # elements remain. A pop of a missing key (or
+                    # a count of 0) changed nothing — its ``lpop``
+                    # is None or [] — so it fires nothing, like
+                    # an hdel that removed nothing; an empty
+                    # string element is a real pop and fires,
+                    # since "" is neither None nor []. A failed
+                    # lpop wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op == "zadd" and result is not None
                         and result.get("status") == "ok"):
                     # A successful zadd fires like a set, with the
@@ -2370,7 +2398,7 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "lpush",
+                           "lpush", "rpush", "lpop",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -3706,7 +3734,7 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
-                      "lpush", "lrange",
+                      "lpush", "rpush", "lpop", "lrange", "llen",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
@@ -3746,7 +3774,7 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
-                             "lpush/lrange/"
+                             "lpush/rpush/lpop/lrange/llen/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
@@ -4107,6 +4135,24 @@ class RaftNode:
             return self._serve_read(lrange_key=key,
                                     lrange_start=start,
                                     lrange_stop=stop,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "llen":
+            # The size of a list: the number of elements at this
+            # key — 0 when the key does not exist, Redis LLEN.
+            # It rides the same ReadIndex/lease path as a
+            # ``get``, so the count reflects the committed state
+            # as of the read index it names, exactly as
+            # linearizable, and a session read carries the same
+            # watermark a get would. A non-list key is a client
+            # error, not a count: the payload carries its own
+            # "status": "error" (see _serve_read), like lrange's
+            # wrongtype.
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(llen_key=key,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -5379,6 +5425,38 @@ class RaftNode:
                                  "of 1 to "
                                  f"{LPUSH_MAX_ELEMENTS} strings"}
             command["elements"] = list(elements)
+        if op == "rpush":
+            # Append elements to a list: the lpush shape and cap
+            # mirrored — a non-empty list of at most
+            # RPUSH_MAX_ELEMENTS strings. Whether the key holds
+            # a list is decided at apply time, like a CAS.
+            elements = msg.get("elements")
+            if (not isinstance(elements, list) or not elements
+                    or len(elements) > RPUSH_MAX_ELEMENTS
+                    or any(not isinstance(e, str)
+                           for e in elements)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "rpush elements must be a list "
+                                 "of 1 to "
+                                 f"{RPUSH_MAX_ELEMENTS} strings"}
+            command["elements"] = list(elements)
+        if op == "lpop":
+            # Remove head element(s): the optional count must be
+            # a non-negative integer (a bool is not one) — Redis
+            # rejects a negative count, and a count of 0 pops
+            # nothing and answers an empty list. Whether the key
+            # holds a list, and what pops, is decided at apply
+            # time, like a CAS, not here.
+            count = msg.get("count")
+            if count is not None:
+                if (not isinstance(count, int)
+                        or isinstance(count, bool) or count < 0):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "lpop count must be a "
+                                     "non-negative integer"}
+                command["count"] = count
         if op == "hdel":
             # Delete fields from a hash: the fields must be a
             # non-empty list of at most HDEL_MAX_FIELDS strings
@@ -8177,6 +8255,7 @@ class RaftNode:
                     lrange_key: str | None = None,
                     lrange_start: int = 0,
                     lrange_stop: int = -1,
+                    llen_key: str | None = None,
                     hget_key: str | None = None,
                     hget_field: str | None = None,
                     hgetall_key: str | None = None,
@@ -8372,6 +8451,15 @@ class RaftNode:
         linearizable as a ``get``; a missing key or a member that
         is not in the set answers None, not an error, and a plain
         string value is a client error, not a distance.
+        ``lrange_key`` serves a slice of a list instead — the
+        elements from ``lrange_start`` to ``lrange_stop``
+        inclusive, negative indexes counting back from the tail,
+        Redis LRANGE — and ``llen_key`` its size, Redis LLEN,
+        both read off the applied state machine the same way,
+        so they are exactly as linearizable as a ``get``; a
+        non-list value is a client error, not a slice or a
+        count. The lrange reply carries ``elements``, head
+        first; the llen reply carries ``llen``.
         ``hget_key`` serves one field of a hash instead — the value
         of ``hget_field`` in the hash at that key, None for a
         missing key or a missing field, Redis HGET — read off the
@@ -8957,6 +9045,17 @@ class RaftNode:
                     return {"elements": self.sm.lrange(
                         lrange_key, lrange_start, lrange_stop)}
                 except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if llen_key is not None:
+                # The size of a list: the number of elements at
+                # this key — 0 for a missing key, Redis LLEN —
+                # with the same wrongtype rule as lrange: a
+                # non-list value is a client error, not a count,
+                # carried the same way, overriding the "ok" in
+                # the response literal.
+                try:
+                    return {"llen": self.sm.llen(llen_key)}
+                except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if hget_key is not None:
                 # One field of a hash: the value of the field at

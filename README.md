@@ -6553,9 +6553,55 @@ entries left in `log.jsonl` are dropped by their index on reload.
   list yet (the type now exists for it), and every push
   re-encodes the whole JSON blob, so a push is O(list), fine
   at this scale and not a quicklist.
+  Since v0.122.0 the list surface grows its other end:
+  `rpush key element [element ...]` (`Session.rpush(key,
+  elements)`, `client.rpush(addr, key, elements)`, `rpush` on
+  the CLI, and a pipeline write op) appends each element to
+  the tail in argument order — RPUSH k a b c leaves a, b, c —
+  and answers the new length in the `rpush` field, Redis
+  RPUSH, LPUSH mirrored: same 1000-element cap, same
+  apply-time decision and dedup, same `set` watch event with
+  the new blob, deadline kept, non-list key failing
+  `rpush_failed`/`wrongtype` writing nothing. `lpop key
+  [count]` (`Session.lpop(key, count=None)`,
+  `client.lpop(addr, key, count=...)`, `lpop` on the CLI, and
+  a pipeline write op) removes and returns the head element
+  in the `lpop` field — None for a missing key — or, with a
+  count (0 or more; a negative count is a client error
+  rejected before anything logs), the list of up to that many
+  head elements, head first, an empty list for a missing key
+  or a count of 0: Redis LPOP's reply-type switch. Popping
+  the last element deletes the key outright, deadlines and
+  all, and fires a `del` watch event; a pop that leaves
+  elements behind keeps the deadline and fires `set` with
+  the new blob; a missing-key pop changes nothing, fires
+  nothing, and still commits its entry, so its index is a
+  valid watermark and a dedup retry returns the first
+  attempt's element instead of popping the next one. `llen
+  key` (`Session.llen(key)`, `client.llen(addr, key)`, `llen`
+  on the CLI) counts the elements in the `llen` field, 0 for
+  a missing key, Redis LLEN, riding the same ReadIndex/lease
+  path as LRANGE — a non-list key is a client error, and it
+  is not a pipeline op, since the pipeline carries writes
+  only. The CLI's `--client-id`/`--request-id` dedup flags
+  now actually wire through for `lpush` too (they were
+  accepted but dropped), alongside `rpush` and `lpop`.
+  `tests/test_list.py` proves it: tail order and LPUSH/RPUSH
+  meeting in the middle, single/count/zero/over-count pops,
+  last-element deletion taking the deadline with it,
+  WRONGTYPE all three ways, bad args logging nothing,
+  deadline kept across push and pop and log-TTL expiry, the
+  watch set/set/del sequence with a missing-key pop firing
+  nothing, a dedup retry returning the first popped element,
+  stale follower-lease LLEN, and session/module/pipeline/CLI
+  end to end. The honest limits are the encoding's, as
+  before: every push and pop re-encodes the whole JSON blob,
+  so both are O(list) — fine at this scale, not a quicklist —
+  and there is still no RPOP/LINDEX/LREM or SORT STORE into a
+  list yet.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: the rest of the list surface
-  (RPUSH/LPOP/LLEN) or SORT STORE into a list, or OBJECT
-  IDLETIME/FREQ on top of last-access tracking designed for
-  it (which TOUCH would then feed).
+  by the next run — candidate: RPOP/LINDEX to finish the list
+  surface, SORT STORE into a list (the type now exists for
+  it), or OBJECT IDLETIME/FREQ on top of last-access tracking
+  designed for it (which TOUCH would then feed).

@@ -156,12 +156,13 @@ def _hash_value(fields: dict[str, str]) -> str:
                                     separators=(",", ":"))
 
 
-# Lists (LPUSH / LRANGE), Redis-style ordered string sequences. A
+# Lists (LPUSH / RPUSH / LPOP / LRANGE / LLEN), Redis-style
+# ordered string sequences. A
 # list rides in _data as a JSON array with a marker prefix, the
 # same trick the hash uses — one string in the same keyspace
 # every other value lives in, so snapshots, the sorted index,
 # TTL expiry, copy/rename, and DUMP/RESTORE all treat a list key
-# like any other key — with the prefix so an LPUSH / LRANGE can
+# like any other key — with the prefix so a list op can
 # tell a list apart from a plain string and answer WRONGTYPE on
 # the latter instead of parsing bytes as elements. The JSON is
 # dumped with no spaces, so the encoding is a pure function of
@@ -183,7 +184,7 @@ def is_list(value) -> bool:
     marker prefix and a JSON array of strings behind it. A plain
     string can only pass this by being hand-built to the exact
     shape — the same class of collision the hash check has — so
-    an LPUSH / LRANGE trusts the shape."""
+    a list op trusts the shape."""
     if not isinstance(value, str) or not value.startswith(LIST_PREFIX):
         return False
     try:
@@ -1542,6 +1543,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
+        "rpush", "lpop",
         "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -2678,6 +2680,104 @@ class KVStore:
             self._data[key] = _list_value(items)
             return {"type": "client_response", "status": "ok",
                     "lpush": len(items)}
+        elif op == "rpush":
+            # Append elements to a list, Redis RPUSH: each
+            # element goes on the tail in argument order, so
+            # RPUSH k a b c leaves a at the head, then b, then
+            # c at the tail, after whatever was already there —
+            # and the reply carries ``rpush``, the list's new
+            # length. Otherwise this is LPUSH mirrored: decided
+            # at apply time (dedup returns the first attempt's
+            # length), a missing key is created, a non-list key
+            # fails WRONGTYPE writing nothing, a successful push
+            # keeps the key's deadline, and the elements were
+            # validated on the leader (a non-empty list of at
+            # most RPUSH_MAX_ELEMENTS strings) — a hand-built
+            # log entry with bad elements still raises.
+            key = command["key"]
+            elements = command.get("elements")
+            if (not isinstance(elements, list) or not elements
+                    or any(not isinstance(e, str)
+                           for e in elements)):
+                raise ValueError(
+                    "rpush elements must be a non-empty list "
+                    "of strings")
+            current = self._data.get(key)
+            if current is not None and not is_list(current):
+                return {"type": "client_response",
+                        "status": "rpush_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "rpush failed: value of "
+                                 f"{key!r} is not a list"}
+            items = (_list_items(current)
+                     if current is not None else [])
+            items = items + list(elements)
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _list_value(items)
+            return {"type": "client_response", "status": "ok",
+                    "rpush": len(items)}
+        elif op == "lpop":
+            # Remove and return head element(s), Redis LPOP:
+            # without ``count`` the reply carries ``lpop`` — the
+            # head element, or None when the key does not exist;
+            # with a count (0 or more) it carries the list of up
+            # to that many head elements, head first, an empty
+            # list for a missing key or a count of 0 — Redis's
+            # reply-type switch. The outcome is decided here, at
+            # this exact point in the log, so a retry with the
+            # same session id returns the first attempt's element
+            # from the dedup table instead of popping the next
+            # one. Popping the last element deletes the key
+            # outright, like Redis (and like an hdel of the last
+            # field): the key leaves the sorted index, takes its
+            # deadlines with it, and the reply carries
+            # ``deleted`` so the apply path fires a ``del`` watch
+            # event; a pop that leaves elements behind keeps the
+            # deadline and fires ``set``. A missing key (or a
+            # count of 0) changes nothing and fires nothing, but
+            # the entry still committed, so its index is a valid
+            # watermark. A non-list key fails WRONGTYPE writing
+            # nothing. The count was validated on the leader
+            # (absent, or a non-negative integer) — a hand-built
+            # log entry with a bad count still raises.
+            key = command["key"]
+            count = command.get("count")
+            if count is not None and (
+                    not isinstance(count, int)
+                    or isinstance(count, bool) or count < 0):
+                raise ValueError(
+                    "lpop count must be a non-negative integer")
+            current = self._data.get(key)
+            if current is not None and not is_list(current):
+                return {"type": "client_response",
+                        "status": "lpop_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "lpop failed: value of "
+                                 f"{key!r} is not a list"}
+            items = (_list_items(current)
+                     if current is not None else [])
+            n = 1 if count is None else count
+            popped = items[:n]
+            remaining = items[len(popped):]
+            result = {"type": "client_response", "status": "ok",
+                      "lpop": (popped[0] if popped else None)
+                              if count is None else popped}
+            if not popped:
+                return result
+            if not remaining:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                result["deleted"] = True
+                return result
+            self._data[key] = _list_value(remaining)
+            return result
         elif op == "hdel":
             # Delete fields from a hash, Redis HDEL: each field
             # named is removed when present, and the reply
@@ -5790,6 +5890,21 @@ class KVStore:
         if start >= n or stop < 0 or start > stop:
             return []
         return items[start:min(stop, n - 1) + 1]
+
+    def llen(self, key: str) -> int:
+        """The number of elements in the list at ``key`` — 0
+        when the key does not exist, Redis LLEN. Raises
+        TypeError when the value is not a list: an LLEN reads
+        a list, not bytes, so any other kind is WRONGTYPE,
+        like an lrange on a plain string. Pure read: no log
+        entry, no state change."""
+        value = self._data.get(key)
+        if value is None:
+            return 0
+        if not is_list(value):
+            raise TypeError(
+                f"llen failed: value of {key!r} is not a list")
+        return len(_list_items(value))
 
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty

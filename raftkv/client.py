@@ -2651,6 +2651,76 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def rpush(self, key: str, elements: list[str]) -> dict:
+        """Append ``elements`` to the list at ``key``, Redis
+        RPUSH: each element goes on the tail in argument order,
+        so rpush(k, ["a", "b", "c"]) leaves a at the head and c
+        at the tail. A missing key is created as an empty list,
+        and the reply carries ``rpush`` — the list's new length.
+        The outcome is decided at apply time, at the entry's
+        position in the log, so a retry with the same session id
+        returns the first attempt's length instead of pushing
+        twice, and a successful rpush keeps the key's TTL
+        deadline, like an lpush. A non-list value fails with
+        ``rpush_failed`` and reason ``wrongtype`` instead of
+        writing. A successful rpush advances the write watermark
+        from the reply's index, like any other write — and so
+        does a failed one, since it still committed its entry."""
+        return self._write({"type": "client", "op": "rpush",
+                            "key": key,
+                            "elements": list(elements)})
+
+    def lpop(self, key: str, count: int | None = None) -> dict:
+        """Remove and return the head element(s) of the list at
+        ``key``, Redis LPOP: without ``count`` the reply carries
+        ``lpop`` — the head element, or None when the key does
+        not exist; with a count (0 or more) it carries the list
+        of up to that many head elements, head first, an empty
+        list for a missing key or a count of 0. Popping the last
+        element deletes the key, deadline and all; a pop that
+        leaves elements behind keeps the deadline, like an
+        lpush. The outcome is decided at apply time, at the
+        entry's position in the log, so a retry with the same
+        session id returns the first attempt's element instead
+        of popping the next one. A non-list value fails with
+        ``lpop_failed`` and reason ``wrongtype`` instead of
+        writing. The write watermark advances from the reply's
+        index, like any other write — a missing-key pop too,
+        since it still committed its entry."""
+        msg: dict = {"type": "client", "op": "lpop", "key": key}
+        if count is not None:
+            msg["count"] = count
+        return self._write(msg)
+
+    def llen(self, key: str) -> dict:
+        """Ask for the number of elements in the list at ``key``,
+        Redis LLEN: 0 when the key does not exist, and a client
+        error — not a count — when the key holds anything but a
+        list. It rides the same ReadIndex path as ``get``, so it
+        carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a length queried after your own push
+        counts the elements that push added, and a later read
+        never goes backwards past it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "llen", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def hget(self, key: str, field: str) -> dict:
         """Ask for the value of ``field`` in the hash at ``key``,
         Redis HGET: None when the key does not exist or the field
@@ -4543,7 +4613,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel", "lpush",
+                    "hset", "hdel", "lpush", "rpush", "lpop",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zmpop", "zunionstore", "zinterstore",
@@ -4564,7 +4634,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, lpush, zadd, zrem, zremrangebyscore, "
+                               "hdel, lpush, rpush, lpop, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -4849,7 +4919,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "one source key"}
         msg["operation"] = operation.upper()
         msg["keys"] = list(keys)
-    if name in ("pfadd", "lpush"):
+    if name in ("pfadd", "lpush", "rpush"):
         # ``elements`` rides along with a pipelined pfadd,
         # validated here so a malformed one never goes on the
         # wire: a non-empty list of at most 1000 strings — the
@@ -4864,6 +4934,20 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} elements must be "
                                    "a list of 1 to 1000 strings"}
         msg["elements"] = list(elements)
+    if name == "lpop":
+        # The optional ``count`` rides along with a pipelined
+        # lpop, validated here so a malformed one never goes on
+        # the wire: a non-negative integer — the same shape the
+        # server enforces.
+        count = op.get("count")
+        if count is not None:
+            if (not isinstance(count, int)
+                    or isinstance(count, bool) or count < 0):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline lpop count must "
+                                       "be a non-negative integer"}
+            msg["count"] = count
     if name == "geoadd":
         # ``members`` rides along with a pipelined geoadd,
         # validated here so a malformed one never goes on the
@@ -7773,6 +7857,65 @@ def lrange(node_addr: tuple[str, int], key: str, start: int = 0,
                                "stop": stop},
                    timeout=timeout)
 
+def rpush(node_addr: tuple[str, int], key: str,
+          elements: list[str], timeout: float = 12.0) -> dict:
+    """Append ``elements`` to the list at ``key``, following
+    leader redirects like ``request`` — Redis RPUSH.
+
+    One request appends the rpush entry, so the length it
+    returns is decided at the entry's position in the log: the
+    reply is the plain rpush response (``status`` ``ok`` with
+    ``rpush`` — the list's new length — or ``rpush_failed``
+    with reason ``wrongtype`` when the current value is not a
+    list). Each element goes on the tail in argument order, so
+    rpush(k, ["a", "b", "c"]) leaves c at the tail. A missing
+    key is created as an empty list; at most 1000 elements per
+    call. A successful rpush keeps the key's TTL deadline, like
+    an lpush."""
+    return request(node_addr, {"type": "client", "op": "rpush",
+                               "key": key,
+                               "elements": list(elements)},
+                   timeout=timeout)
+
+
+def lpop(node_addr: tuple[str, int], key: str,
+         count: int | None = None, timeout: float = 12.0) -> dict:
+    """Remove and return the head element(s) of the list at
+    ``key``, following leader redirects like ``request`` —
+    Redis LPOP.
+
+    One request appends the lpop entry, so what pops is decided
+    at the entry's position in the log: the reply is the plain
+    lpop response (``status`` ``ok`` with ``lpop`` — the head
+    element, or None for a missing key; with ``count`` given, a
+    list of up to that many head elements instead — or
+    ``lpop_failed`` with reason ``wrongtype`` when the current
+    value is not a list). Popping the last element deletes the
+    key; a pop that leaves elements behind keeps the key's TTL
+    deadline, like an lpush."""
+    msg: dict = {"type": "client", "op": "lpop", "key": key}
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
+
+
+def llen(node_addr: tuple[str, int], key: str,
+         timeout: float = 12.0) -> dict:
+    """Ask for the number of elements in the list at ``key``,
+    following leader redirects like ``request`` — Redis LLEN.
+
+    One request serves the count through the leader's ReadIndex
+    path, so it reflects the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is
+    the plain llen response (``status`` ``ok`` with ``llen`` —
+    the element count, 0 when the key does not exist — plus the
+    ``read_index`` / ``read_term`` it was measured at). A
+    non-list value is a client error, not a count."""
+    return request(node_addr, {"type": "client", "op": "llen",
+                               "key": key},
+                   timeout=timeout)
+
+
 
 def hget(node_addr: tuple[str, int], key: str, field: str,
          timeout: float = 12.0) -> dict:
@@ -10254,6 +10397,45 @@ def main(argv: list[str] | None = None) -> int:
     p_lrange.add_argument("key")
     p_lrange.add_argument("start", type=int)
     p_lrange.add_argument("stop", type=int)
+    p_rpush = sub.add_parser(
+        "rpush",
+        help="append elements to the list at key (each goes on "
+             "the tail in argument order) and print the list's "
+             "new length; a missing key is created as an empty "
+             "list")
+    p_rpush.add_argument("key")
+    p_rpush.add_argument("elements", nargs="+",
+                         help="elements to push (at most 1000)")
+    p_rpush.add_argument("--client-id", default=None,
+                         help="session id for at-most-once writes: a retry "
+                              "with the same client id + request id returns "
+                              "the first attempt's result instead of writing "
+                              "twice")
+    p_rpush.add_argument("--request-id", default=None,
+                         help="id of this write within the client session")
+    p_lpop = sub.add_parser(
+        "lpop",
+        help="remove and print the head element of the list at "
+             "key ((nil) when the key does not exist); with a "
+             "count, remove and print up to that many head "
+             "elements as a JSON list; popping the last element "
+             "deletes the key")
+    p_lpop.add_argument("key")
+    p_lpop.add_argument("count", nargs="?", type=int, default=None,
+                        help="how many head elements to pop "
+                             "(0 or more)")
+    p_lpop.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_lpop.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_llen = sub.add_parser(
+        "llen",
+        help="print the number of elements in the list at key "
+             "(0 when the key does not exist)")
+    p_llen.add_argument("key")
     p_hget = sub.add_parser(
         "hget",
         help="print the value of field in the hash at key (or (nil) "
@@ -11110,7 +11292,7 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
-              "lpush", "lrange",
+              "lpush", "rpush", "lpop", "lrange", "llen",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
@@ -11473,8 +11655,10 @@ def main(argv: list[str] | None = None) -> int:
                 msg["count"] = args.count
         elif args.full or args.count is not None:
             parser.error("xinfo --full / --count are only for STREAM")
-    if op in ("pfadd", "lpush"):
+    if op in ("pfadd", "lpush", "rpush"):
         msg["elements"] = args.elements
+    if op == "lpop" and args.count is not None:
+        msg["count"] = args.count
     if op == "lrange":
         msg["start"] = args.start
         msg["stop"] = args.stop
@@ -11644,6 +11828,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
+              "lpush", "rpush", "lpop",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -11843,6 +12028,16 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("estimate"))
         elif op == "lpush":
             print(resp.get("lpush"))
+        elif op == "rpush":
+            print(resp.get("rpush"))
+        elif op == "lpop":
+            popped = resp.get("lpop")
+            if isinstance(popped, list):
+                print(json.dumps(popped))
+            else:
+                print(popped if popped is not None else "(nil)")
+        elif op == "llen":
+            print(resp.get("llen"))
         elif op == "lrange":
             print(json.dumps(resp.get("elements")))
         elif op == "hset":

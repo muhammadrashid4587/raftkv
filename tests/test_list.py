@@ -1,16 +1,22 @@
-"""Tests for raftkv lists: LPUSH / LRANGE (v0.121.0).
+"""Tests for raftkv lists: LPUSH / LRANGE (v0.121.0),
+RPUSH / LPOP / LLEN (v0.122.0).
 
 ``lpush key element [element ...]`` prepends each element to
 the head in argument order (LPUSH k a b c leaves c, b, a) and
 answers the new length; ``lrange key start stop`` reads the
 inclusive slice, negative indexes counting back from the tail.
-A list rides in the keyspace as a marker-prefixed JSON blob,
-like a hash, so snapshots, TTL expiry, copy/rename, and
-DUMP/RESTORE treat it like any other key, and TYPE answers
-"list". LPUSH is a log write decided at apply time (dedup,
-watch event, deadline kept); LRANGE rides the ReadIndex/lease
-path like a get. There is no RPUSH/LPOP/LLEN yet, and no SORT
-STORE into a list yet.
+``rpush`` appends to the tail in argument order (RPUSH k a b c
+leaves a, b, c) and answers the new length; ``lpop key
+[count]`` removes and returns the head element (or, with a
+count, up to that many head elements as a list), deleting the
+key when the last element pops; ``llen key`` counts the
+elements. A list rides in the keyspace as a marker-prefixed
+JSON blob, like a hash, so snapshots, TTL expiry, copy/rename,
+and DUMP/RESTORE treat it like any other key, and TYPE answers
+"list". The pushes and the pop are log writes decided at apply
+time (dedup, watch event, deadline kept); LRANGE and LLEN ride
+the ReadIndex/lease path like a get. There is no RPOP/LINDEX
+yet, and no SORT STORE into a list yet.
 """
 
 import subprocess
@@ -20,8 +26,11 @@ import unittest
 
 from harness import Cluster, client_request
 from raftkv.client import Session
+from raftkv.client import llen as client_llen
+from raftkv.client import lpop as client_lpop
 from raftkv.client import lpush as client_lpush
 from raftkv.client import lrange as client_lrange
+from raftkv.client import rpush as client_rpush
 from raftkv.store import KVStore
 
 
@@ -94,6 +103,103 @@ class TestListStore(unittest.TestCase):
         store.expire_up_to(7)
         self.assertEqual(store.lrange("k", 0, -1), [])
         self.assertEqual(store.key_type("k"), "none")
+
+    def test_rpush_lpop_llen(self):
+        store = KVStore()
+        self.assertEqual(store.llen("nope"), 0)
+        self.assertIsNone(
+            store.apply({"op": "lpop", "key": "nope"}).get("lpop"))
+        self.assertEqual(
+            store.apply({"op": "lpop", "key": "nope",
+                         "count": 3}).get("lpop"), [])
+        resp = store.apply({"op": "rpush", "key": "k",
+                            "elements": ["a", "b", "c"]})
+        self.assertEqual(resp.get("rpush"), 3, resp)
+        self.assertEqual(store.lrange("k", 0, -1), ["a", "b", "c"])
+        resp = store.apply({"op": "rpush", "key": "k",
+                            "elements": ["d", "e"]})
+        self.assertEqual(resp.get("rpush"), 5, resp)
+        self.assertEqual(store.llen("k"), 5)
+        # LPUSH and RPUSH meet in the middle.
+        store.apply({"op": "lpush", "key": "k", "elements": ["z"]})
+        self.assertEqual(store.lrange("k", 0, -1),
+                         ["z", "a", "b", "c", "d", "e"])
+        # Single pop, count pop, count 0, over-count.
+        self.assertEqual(
+            store.apply({"op": "lpop", "key": "k"}).get("lpop"), "z")
+        self.assertEqual(
+            store.apply({"op": "lpop", "key": "k",
+                         "count": 0}).get("lpop"), [])
+        self.assertEqual(store.llen("k"), 5)
+        self.assertEqual(
+            store.apply({"op": "lpop", "key": "k",
+                         "count": 2}).get("lpop"), ["a", "b"])
+        resp = store.apply({"op": "lpop", "key": "k", "count": 99})
+        self.assertEqual(resp.get("lpop"), ["c", "d", "e"], resp)
+        self.assertTrue(resp.get("deleted"), resp)
+        # Popping the last element deletes the key outright.
+        self.assertEqual(store.key_type("k"), "none")
+        self.assertEqual(store.llen("k"), 0)
+        self.assertEqual(store.exists(["k"]), 0)
+        # An empty-string element is a real element.
+        store.apply({"op": "rpush", "key": "k", "elements": [""]})
+        resp = store.apply({"op": "lpop", "key": "k"})
+        self.assertEqual(resp.get("lpop"), "", resp)
+        self.assertTrue(resp.get("deleted"), resp)
+
+    def test_rpush_lpop_llen_wrongtype_and_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        for key in ("s", "h"):
+            resp = store.apply({"op": "rpush", "key": key,
+                                "elements": ["x"]})
+            self.assertEqual(resp.get("status"), "rpush_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            resp = store.apply({"op": "lpop", "key": key})
+            self.assertEqual(resp.get("status"), "lpop_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            with self.assertRaises(TypeError):
+                store.llen(key)
+        self.assertEqual(store.get("s"), "v")
+        for bad in ([], ["a", 1], "a", None):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "rpush", "key": "k",
+                             "elements": bad})
+        for bad in (-1, True, "2", 1.5):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "lpop", "key": "k",
+                             "count": bad})
+
+    def test_rpush_lpop_deadline_kept_and_expiry(self):
+        store = KVStore()
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b"]}, index=1)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=2)
+        # Push and pop are updates, not fresh sets: the
+        # deadline stays, so the key still purges at index 7.
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["c"]}, index=3)
+        store.apply({"op": "lpop", "key": "k"}, index=4)
+        self.assertEqual(store.lrange("k", 0, -1), ["b", "c"])
+        store.expire_up_to(7)
+        self.assertEqual(store.llen("k"), 0)
+        self.assertEqual(store.key_type("k"), "none")
+        # Popping the last element takes the deadline with it:
+        # a later push at the same name starts with no deadline.
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a"]}, index=8)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 2}, index=9)
+        store.apply({"op": "lpop", "key": "k"}, index=10)
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["b"]}, index=11)
+        store.expire_up_to(11)
+        self.assertEqual(store.lrange("k", 0, -1), ["b"])
 
 
 class TestListCluster(unittest.TestCase):
@@ -202,6 +308,139 @@ class TestListCluster(unittest.TestCase):
                     (["lpush", "k", "e"], "5"),
                     (["lrange", "k", "0", "1"], '["e", "d"]'),
                     (["type", "k"], "list")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+        finally:
+            cluster.stop_all()
+
+    def test_rpush_lpop_llen_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            follower = next(cluster.nodes[n] for n in cluster.live
+                            if n != leader.id)
+            events = []
+            leader.watch.watch("k", events.append)
+            follower.watch.watch("k", events.append)
+            resp = write(addr, "rpush", key="k",
+                         elements=["a", "b", "c"])
+            self.assertEqual(resp.get("rpush"), 3, resp)
+            resp = write(addr, "llen", key="k")
+            self.assertEqual(resp.get("llen"), 3, resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            resp = write(addr, "lpop", key="k")
+            self.assertEqual(resp.get("lpop"), "a", resp)
+            resp = write(addr, "lpop", key="k", count=5)
+            self.assertEqual(resp.get("lpop"), ["b", "c"], resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = write(addr, "llen", key="k")
+            self.assertEqual(resp.get("llen"), 0, resp)
+            # A missing-key pop answers nil / [] and fires
+            # nothing; the pushes and pops above fired set/set/
+            # del on both watched nodes (6 events).
+            resp = write(addr, "lpop", key="k")
+            self.assertIsNone(resp.get("lpop"), resp)
+            resp = write(addr, "lpop", key="k", count=2)
+            self.assertEqual(resp.get("lpop"), [], resp)
+            deadline = time.monotonic() + 5.0
+            while len(events) < 6 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual(len(events), 6, events)
+            self.assertEqual(
+                sorted(e["op"] for e in events),
+                ["del", "del", "set", "set", "set", "set"], events)
+            # Wrongtype and bad args.
+            write(addr, "set", key="s", value="v")
+            for op, fields in (("rpush", {"elements": ["x"]}),
+                               ("lpop", {})):
+                resp = write(addr, op, key="s", **fields)
+                self.assertEqual(resp.get("status"),
+                                 f"{op}_failed", resp)
+                self.assertEqual(resp.get("reason"), "wrongtype",
+                                 resp)
+            resp = write(addr, "llen", key="s")
+            self.assertEqual(resp.get("status"), "error", resp)
+            for bad in ([], ["a"] * 1001, [1], "a", None):
+                resp = write(addr, "rpush", key="k", elements=bad)
+                self.assertEqual(resp.get("status"), "error", resp)
+            for bad in (-1, True, "2"):
+                resp = write(addr, "lpop", key="k", count=bad)
+                self.assertEqual(resp.get("status"), "error", resp)
+            # Dedup: a retried pop with the same session id
+            # returns the first element, not the next one.
+            write(addr, "rpush", key="k", elements=["x", "y"])
+            first = write(addr, "lpop", key="k",
+                          client_id="popper", request_id="1")
+            retry = write(addr, "lpop", key="k",
+                          client_id="popper", request_id="1")
+            self.assertEqual(first.get("lpop"), "x", first)
+            self.assertEqual(retry.get("lpop"), "x", retry)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"), ["y"], resp)
+            # Stale llen from a follower lease.
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = write(cluster.addrs[follower.id], "llen",
+                             key="k", stale_ok=True)
+                if (resp.get("llen") == 1
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("llen"), 1, resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_rpush_lpop_llen_session_module_cli_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.rpush("k", ["a", "b"]).get("rpush"), 2)
+                self.assertEqual(session.llen("k").get("llen"), 2)
+                self.assertEqual(
+                    session.lpop("k").get("lpop"), "a")
+                replies = session.pipeline(
+                    [{"op": "rpush", "key": "k",
+                      "elements": ["c", "d"]},
+                     {"op": "lpop", "key": "k", "count": 2},
+                     {"op": "lpop", "key": "k", "count": -1},
+                     {"op": "llen", "key": "k"}])
+                self.assertEqual(replies[0].get("rpush"), 3,
+                                 replies[0])
+                self.assertEqual(replies[1].get("lpop"),
+                                 ["b", "c"], replies[1])
+                self.assertEqual(replies[2].get("status"),
+                                 "error", replies[2])
+                self.assertEqual(replies[3].get("status"),
+                                 "error", replies[3])
+                self.assertEqual(session.llen("k").get("llen"), 1)
+            self.assertEqual(
+                client_rpush(addr, "k", ["e"]).get("rpush"), 2)
+            self.assertEqual(client_llen(addr, "k").get("llen"), 2)
+            self.assertEqual(
+                client_lpop(addr, "k", count=2).get("lpop"),
+                ["d", "e"])
+            self.assertIsNone(client_lpop(addr, "k").get("lpop"))
+            host, port = addr
+            for argv, expected in (
+                    (["rpush", "k", "f", "g"], "2"),
+                    (["llen", "k"], "2"),
+                    (["lpop", "k"], "f"),
+                    (["lpop", "k", "5"], '["g"]'),
+                    (["lpop", "k"], "(nil)"),
+                    (["llen", "k"], "0")):
                 out = subprocess.run(
                     [sys.executable, "-m", "raftkv.client",
                      "--node", f"{host}:{port}"] + argv,
