@@ -194,6 +194,7 @@ class Session:
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
                     "zpopmax_failed",
+                    "zunionstore_failed", "zinterstore_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -485,7 +486,8 @@ class Session:
                             "zremrangebyrank_failed",
                             "zremrangebylex_failed",
                             "zincrby_failed", "zpopmin_failed",
-                            "zpopmax_failed")
+                            "zpopmax_failed",
+                            "zunionstore_failed", "zinterstore_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -3318,6 +3320,68 @@ class Session:
         last_resp["pages"] = pages
         return last_resp
 
+    def zunionstore(self, dest: str, keys: list[str],
+                    weights: list[float] | None = None,
+                    aggregate: str = "SUM") -> dict:
+        """Store the union of the sorted sets at ``keys`` at
+        ``dest``, Redis ZUNIONSTORE: every source contributes its
+        members with their scores multiplied by its weight (1 when
+        no weights are given), and the scores of a member present
+        in several sources combine by ``aggregate`` — SUM by
+        default, or MIN / MAX. A missing source counts as an empty
+        set, and the destination may be one of its own sources.
+        The reply carries ``zunionstore`` — the number of members
+        in the stored set (0 with ``deleted`` set when an empty
+        result took the destination with it). The outcome is
+        decided at apply time, at the entry's position in the log,
+        so a retry with the same session id returns the first
+        attempt's count instead of combining twice, and a
+        successful zunionstore clears the destination's TTL
+        deadline, like a fresh set. A source holding a plain
+        string fails with ``zunionstore_failed`` and reason
+        ``wrongtype`` instead of writing, and a combined score
+        that would not be finite fails with reason ``overflow``.
+        A successful zunionstore advances the write watermark
+        from the reply's index, like any other write — and so
+        does a failed one, since it still committed its entry."""
+        msg: dict = {"type": "client", "op": "zunionstore",
+                     "key": dest, "keys": list(keys),
+                     "aggregate": aggregate}
+        if weights is not None:
+            msg["weights"] = list(weights)
+        return self._write(msg)
+
+    def zinterstore(self, dest: str, keys: list[str],
+                    weights: list[float] | None = None,
+                    aggregate: str = "SUM") -> dict:
+        """Store the intersection of the sorted sets at ``keys``
+        at ``dest``, Redis ZINTERSTORE: only a member present in
+        every source is kept, with its scores multiplied by each
+        source's weight (1 when no weights are given) and combined
+        by ``aggregate`` — SUM by default, or MIN / MAX. A missing
+        source counts as an empty set, so an intersection with
+        one is empty, and the destination may be one of its own
+        sources. The reply carries ``zinterstore`` — the number
+        of members in the stored set (0 with ``deleted`` set when
+        an empty result took the destination with it). The outcome
+        is decided at apply time, at the entry's position in the
+        log, so a retry with the same session id returns the first
+        attempt's count instead of combining twice, and a
+        successful zinterstore clears the destination's TTL
+        deadline, like a fresh set. A source holding a plain
+        string fails with ``zinterstore_failed`` and reason
+        ``wrongtype`` instead of writing, and a combined score
+        that would not be finite fails with reason ``overflow``.
+        A successful zinterstore advances the write watermark
+        from the reply's index, like any other write — and so
+        does a failed one, since it still committed its entry."""
+        msg: dict = {"type": "client", "op": "zinterstore",
+                     "key": dest, "keys": list(keys),
+                     "aggregate": aggregate}
+        if weights is not None:
+            msg["weights"] = list(weights)
+        return self._write(msg)
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -3656,7 +3720,11 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     wall-clock TTL, whose absolute deadline the leader fixes at
     log time — ``expireat`` a string key and a positive integer
     ``timestamp`` (Unix seconds), ``pexpireat`` a string key and
-    a positive integer ``timestamp_ms`` (Unix milliseconds)."""
+    a positive integer ``timestamp_ms`` (Unix milliseconds),
+    ``zunionstore`` / ``zinterstore`` a string destination key
+    and a non-empty list of at most 1000 string source keys,
+    plus an optional list of one finite weight per key and an
+    optional ``aggregate`` of SUM / MIN / MAX."""
     if not isinstance(op, dict):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be an object with "
@@ -3674,7 +3742,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "hset", "hdel",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
-                    "zpopmax",
+                    "zpopmax", "zunionstore", "zinterstore",
                     "setex",
                     "expireat",
                     "pexpireat"):
@@ -3690,7 +3758,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_createconsumer, hset, "
                                "hdel, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
-                               "zpopmax, setex, expireat, or "
+                               "zpopmax, zunionstore, zinterstore, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
     if not isinstance(key, str):
@@ -4667,6 +4735,45 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} count must be a "
                                    "positive integer"}
         msg["count"] = count
+    if name in ("zunionstore", "zinterstore"):
+        # ``keys`` / ``weights`` / ``aggregate`` ride along with
+        # a pipelined zunionstore / zinterstore, validated here
+        # so a malformed one never goes on the wire: a non-empty
+        # list of at most 1000 string source keys, one finite
+        # weight per key when weights are given (a bool is not
+        # one), and an aggregate of SUM / MIN / MAX, matched
+        # case-insensitively — the same shapes the server
+        # enforces (the server also caps the keys, so a huge
+        # list is still a client error there, not a log entry).
+        keys = op.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return None, {"type": "client_response", "status": "error",
+                          "error": f"pipeline {name} keys must be a "
+                                   "list of 1 to 1000 strings"}
+        msg["keys"] = list(keys)
+        weights = op.get("weights")
+        if weights is not None:
+            if (not isinstance(weights, list)
+                    or len(weights) != len(keys)
+                    or any(not isinstance(w, (int, float))
+                           or isinstance(w, bool)
+                           or not math.isfinite(w)
+                           for w in weights)):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": f"pipeline {name} weights "
+                                       "must be a list of one "
+                                       "finite weight per key"}
+            msg["weights"] = [float(w) for w in weights]
+        aggregate = op.get("aggregate", "SUM")
+        if (not isinstance(aggregate, str)
+                or aggregate.upper() not in ("SUM", "MIN", "MAX")):
+            return None, {"type": "client_response", "status": "error",
+                          "error": f"pipeline {name} aggregate must "
+                                   "be SUM, MIN, or MAX"}
+        msg["aggregate"] = aggregate.upper()
     if name == "setex":
         # ``seconds`` rides along with a pipelined setex,
         # validated here so a malformed one never goes on the
@@ -7068,6 +7175,68 @@ def zscan_all(node_addr: tuple[str, int], key: str,
     return last_resp
 
 
+def zunionstore(node_addr: tuple[str, int], dest: str,
+                keys: list[str], weights: list[float] | None = None,
+                aggregate: str = "SUM",
+                timeout: float = 12.0) -> dict:
+    """Store the union of the sorted sets at ``keys`` at ``dest``,
+    following leader redirects like ``request`` — Redis
+    ZUNIONSTORE.
+
+    One request appends the zunionstore entry, so the count it
+    returns is decided at the entry's position in the log: the
+    reply is the plain zunionstore response (``status`` ``ok``
+    with ``zunionstore`` — the number of members in the stored
+    set — plus ``deleted`` when an empty result took the
+    destination with it — or ``zunionstore_failed`` with reason
+    ``wrongtype`` when a source value is a plain string, or
+    ``overflow`` when a combined score would not be finite).
+    Every source contributes its members with their scores
+    multiplied by its weight (1 when no weights are given), and
+    the scores of a member present in several sources combine by
+    ``aggregate`` — SUM by default, or MIN / MAX. A missing
+    source counts as an empty set; at most 1000 source keys per
+    call. A successful zunionstore clears the destination's TTL
+    deadline, like a fresh set."""
+    msg: dict = {"type": "client", "op": "zunionstore",
+                 "key": dest, "keys": list(keys),
+                 "aggregate": aggregate}
+    if weights is not None:
+        msg["weights"] = list(weights)
+    return request(node_addr, msg, timeout=timeout)
+
+
+def zinterstore(node_addr: tuple[str, int], dest: str,
+                keys: list[str], weights: list[float] | None = None,
+                aggregate: str = "SUM",
+                timeout: float = 12.0) -> dict:
+    """Store the intersection of the sorted sets at ``keys`` at
+    ``dest``, following leader redirects like ``request`` — Redis
+    ZINTERSTORE.
+
+    One request appends the zinterstore entry, so the count it
+    returns is decided at the entry's position in the log: the
+    reply is the plain zinterstore response (``status`` ``ok``
+    with ``zinterstore`` — the number of members in the stored
+    set — plus ``deleted`` when an empty result took the
+    destination with it — or ``zinterstore_failed`` with reason
+    ``wrongtype`` when a source value is a plain string, or
+    ``overflow`` when a combined score would not be finite).
+    Only a member present in every source is kept, with its
+    scores multiplied by each source's weight (1 when no weights
+    are given) and combined by ``aggregate`` — SUM by default,
+    or MIN / MAX. A missing source counts as an empty set, so an
+    intersection with one is empty; at most 1000 source keys per
+    call. A successful zinterstore clears the destination's TTL
+    deadline, like a fresh set."""
+    msg: dict = {"type": "client", "op": "zinterstore",
+                 "key": dest, "keys": list(keys),
+                 "aggregate": aggregate}
+    if weights is not None:
+        msg["weights"] = list(weights)
+    return request(node_addr, msg, timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -8666,6 +8835,65 @@ def main(argv: list[str] | None = None) -> int:
     p_zscan.add_argument("--count", type=int, default=10,
                          help="members examined per page "
                               "(default 10, at most 1000)")
+    p_zunionstore = sub.add_parser(
+        "zunionstore",
+        help="store the union of the sorted sets at KEYS at the "
+             "destination key and print the number of members in "
+             "the stored set; a missing source counts as an empty "
+             "set, and an empty result deletes the destination")
+    p_zunionstore.add_argument("key",
+                               help="destination key")
+    p_zunionstore.add_argument("keys", nargs="+",
+                               help="source keys: k1 k2 ... "
+                                    "(at most 1000 keys)")
+    p_zunionstore.add_argument("--weights", nargs="+", type=float,
+                               default=None, metavar="WEIGHT",
+                               help="one weight per source key, "
+                                    "multiplying its scores "
+                                    "(default 1 each)")
+    p_zunionstore.add_argument("--aggregate",
+                               choices=["SUM", "MIN", "MAX"],
+                               default="SUM",
+                               help="how to combine a member's "
+                                    "scores across sources "
+                                    "(default SUM)")
+    p_zunionstore.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zunionstore.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_zinterstore = sub.add_parser(
+        "zinterstore",
+        help="store the intersection of the sorted sets at KEYS at "
+             "the destination key and print the number of members "
+             "in the stored set; only a member present in every "
+             "source is kept, a missing source counts as an empty "
+             "set, and an empty result deletes the destination")
+    p_zinterstore.add_argument("key",
+                               help="destination key")
+    p_zinterstore.add_argument("keys", nargs="+",
+                               help="source keys: k1 k2 ... "
+                                    "(at most 1000 keys)")
+    p_zinterstore.add_argument("--weights", nargs="+", type=float,
+                               default=None, metavar="WEIGHT",
+                               help="one weight per source key, "
+                                    "multiplying its scores "
+                                    "(default 1 each)")
+    p_zinterstore.add_argument("--aggregate",
+                               choices=["SUM", "MIN", "MAX"],
+                               default="SUM",
+                               help="how to combine a member's "
+                                    "scores across sources "
+                                    "(default SUM)")
+    p_zinterstore.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zinterstore.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -8911,6 +9139,7 @@ def main(argv: list[str] | None = None) -> int:
               "zrevrangebylex", "zlexcount",
               "zrandmember",
               "zscan",
+              "zunionstore", "zinterstore",
               "xadd", "xtrim", "xdel", "xlen", "xrange",
               "xrevrange",
               "xgroup_create", "xreadgroup", "xack", "xclaim",
@@ -9305,6 +9534,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.match is not None:
             msg["match"] = args.match
         msg["count"] = args.count
+    if op in ("zunionstore", "zinterstore"):
+        msg["keys"] = args.keys
+        if args.weights is not None:
+            if len(args.weights) != len(args.keys):
+                parser.error(f"{op} takes one weight per source "
+                             f"key: {len(args.keys)} keys, "
+                             f"{len(args.weights)} weights")
+            msg["weights"] = args.weights
+        msg["aggregate"] = args.aggregate
     if op == "zrem":
         msg["members"] = args.members
     if op == "zremrangebyscore":
@@ -9328,6 +9566,7 @@ def main(argv: list[str] | None = None) -> int:
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax",
+              "zunionstore", "zinterstore",
               "setex",
               "expireat",
               "pexpireat", "xadd", "xtrim", "xdel", "xgroup_create",
@@ -9573,6 +9812,10 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "zscan":
             print(json.dumps({"cursor": resp.get("cursor"),
                               "pairs": resp.get("pairs")}))
+        elif op == "zunionstore":
+            print(resp.get("zunionstore"))
+        elif op == "zinterstore":
+            print(resp.get("zinterstore"))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

@@ -247,6 +247,12 @@ ZREM_MAX_MEMBERS = 1000
 # as the zadd cap, for the same reason.
 ZMSCORE_MAX_MEMBERS = 1000
 
+# Largest number of source keys one ``zunionstore`` /
+# ``zinterstore`` may carry. The keys ride in one log entry and
+# one frame, so an unbounded list would let one entry grow without
+# limit — the same scale as the bitop cap, for the same reason.
+ZUNIONSTORE_MAX_KEYS = 1000
+
 
 def is_zset(value) -> bool:
     """Whether ``value`` is a sorted-set blob: a string carrying
@@ -1411,7 +1417,11 @@ class KVStore:
         the deadline goes with it.) A bitop is a fresh set of its
         destination, so it clears the destination's deadline, like
         a plain set — and when every input is empty it deletes the
-        destination outright, deadline and all. A
+        destination outright, deadline and all. A zunionstore /
+        zinterstore is a fresh set of its destination too, like a
+        bitop — it clears the destination's deadline, and when the
+        result is empty it deletes the destination outright,
+        deadline and all. A
         ``setex`` carries an absolute wall-clock deadline
         (``wall_deadline``, fixed by the leader before the entry
         was logged) instead of a log distance: it is recorded
@@ -1424,7 +1434,8 @@ class KVStore:
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
-        "zremrangebyrank", "zremrangebylex", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
+        "zremrangebyrank", "zremrangebylex", "zunionstore",
+        "zinterstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", and "xgroup_createconsumer" —
@@ -2597,6 +2608,151 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     "zrem": removed}
+        elif op in ("zunionstore", "zinterstore"):
+            # Store the union (or the intersection) of several
+            # sorted sets at a destination key, Redis ZUNIONSTORE
+            # / ZINTERSTORE: every source contributes its members
+            # with their scores multiplied by its weight (1 when
+            # no WEIGHTS were given), and the scores of a member
+            # present in several sources combine by AGGREGATE —
+            # SUM by default, or MIN / MAX. A union keeps a member
+            # present in any source, an intersection only one
+            # present in every source, and a member's aggregate
+            # runs over the sources that hold it, not over the
+            # ones that do not — a member in one set keeps its
+            # (weighted) score there, whatever the other sets
+            # hold. The outcome is decided here, at this exact
+            # point in the log, so a retry with the same session
+            # id returns the first attempt's count from the dedup
+            # table instead of combining twice. All sources are
+            # read before anything is written, so the destination
+            # may be one of its own sources — Redis allows that —
+            # and the union is computed from the sources as they
+            # stood, not from a destination already overwritten.
+            # A missing source counts as an empty set, like
+            # Redis; a source holding a plain string fails with
+            # WRONGTYPE, like a zadd, and writes nothing at all
+            # — the destination is untouched even when it is
+            # also a source, since the failure is decided before
+            # anything is written. The destination is a fresh set
+            # of the result, like a bitop: any deadline it had is
+            # cleared, log-entry or wall-clock, and when the
+            # result is empty the destination is deleted outright
+            # instead of storing an empty set — the reply carries
+            # ``deleted`` so the apply path fires a ``del`` watch
+            # event for it instead of a ``set`` one — while an
+            # empty result with no destination key to delete
+            # changes nothing and fires nothing. The reply
+            # carries the op name — the number of members in the
+            # stored set. The keys, weights, and aggregate were
+            # validated on the leader before the entry was logged
+            # (1 to ZUNIONSTORE_MAX_KEYS string keys, one finite
+            # weight per key when given, SUM / MIN / MAX), so by
+            # apply time they are well-formed — a hand-built log
+            # entry with bad keys still raises rather than
+            # silently combining nonsense. A combined score that
+            # would not be finite fails with ``overflow`` instead
+            # of storing an infinity the sorted-set blob cannot
+            # hold — every score a zset stores is finite, like a
+            # zadd's — and writes nothing, like a failed zincrby.
+            key = command["key"]
+            keys = command.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                raise ValueError(
+                    "zunionstore keys must be a list of 1 to "
+                    f"{ZUNIONSTORE_MAX_KEYS} strings")
+            weights = command.get("weights")
+            if weights is None:
+                weights = [1.0] * len(keys)
+            elif (not isinstance(weights, list)
+                    or len(weights) != len(keys)
+                    or any(not isinstance(w, (int, float))
+                           or isinstance(w, bool)
+                           or not math.isfinite(w)
+                           for w in weights)):
+                raise ValueError(
+                    "zunionstore weights must be a list of one "
+                    "finite weight per key")
+            weights = [float(w) for w in weights]
+            aggregate = command.get("aggregate", "SUM")
+            if (not isinstance(aggregate, str)
+                    or aggregate.upper() not in ("SUM", "MIN", "MAX")):
+                raise ValueError(
+                    "zunionstore aggregate must be SUM, MIN, or MAX")
+            aggregate = aggregate.upper()
+            sources: list[dict[str, float]] = []
+            for source in keys:
+                current = self._data.get(source)
+                if current is None:
+                    sources.append({})
+                    continue
+                if not is_zset(current):
+                    return {"type": "client_response",
+                            "status": f"{op}_failed",
+                            "reason": "wrongtype",
+                            "current": current,
+                            "error": f"{op} failed: value of "
+                                     f"{source!r} is not a sorted set"}
+                sources.append(_zset_members(current))
+            combined: dict[str, float] = {}
+            if op == "zunionstore":
+                for members, weight in zip(sources, weights):
+                    for member, score in members.items():
+                        weighted = score * weight
+                        if member in combined:
+                            if aggregate == "SUM":
+                                combined[member] += weighted
+                            elif aggregate == "MIN":
+                                combined[member] = min(
+                                    combined[member], weighted)
+                            else:
+                                combined[member] = max(
+                                    combined[member], weighted)
+                        else:
+                            combined[member] = weighted
+            else:
+                for member in sources[0]:
+                    weighted = [members[member] * weight
+                                for members, weight
+                                in zip(sources, weights)
+                                if member in members]
+                    if len(weighted) != len(sources):
+                        continue
+                    if aggregate == "SUM":
+                        combined[member] = sum(weighted)
+                    elif aggregate == "MIN":
+                        combined[member] = min(weighted)
+                    else:
+                        combined[member] = max(weighted)
+            if any(not math.isfinite(score)
+                   for score in combined.values()):
+                return {"type": "client_response",
+                        "status": f"{op}_failed",
+                        "reason": "overflow",
+                        "error": f"{op} failed: combined score "
+                                 "is not finite"}
+            if not combined:
+                # An empty result deletes the destination, like
+                # Redis — no empty set is stored.
+                deleted = key in self._data
+                if deleted:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if idx < len(self._keys) and self._keys[idx] == key:
+                        del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        op: 0, "deleted": deleted}
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _zset_value(combined)
+            self._expiry.pop(key, None)
+            self._wall_expiry.pop(key, None)
+            return {"type": "client_response", "status": "ok",
+                    op: len(combined)}
         elif op == "zremrangebyscore":
             # Delete the members of a sorted set whose scores fall
             # in [min, max], Redis ZREMRANGEBYSCORE: the bounds

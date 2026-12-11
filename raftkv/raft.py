@@ -148,6 +148,12 @@ PFADD_MAX_ELEMENTS = 1000
 # never a real use — the same scale as the pfadd cap above, for the
 # same reason.
 BITOP_MAX_KEYS = 1000
+# Largest number of source keys one ``zunionstore`` /
+# ``zinterstore`` may carry. The keys ride in one log entry and
+# one frame, so an unbounded list would let one entry grow without
+# limit — the same scale as the bitop cap above, for the same
+# reason.
+ZUNIONSTORE_MAX_KEYS = 1000
 # Largest number of field-value pairs one ``hset`` may carry. The
 # pairs ride in one log entry and one frame, so an unbounded list
 # would let one entry grow without limit (and replicate that growth
@@ -1670,6 +1676,7 @@ class RaftNode:
                 # getset, append, getdel, setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
+                # zunionstore, zinterstore,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -1992,6 +1999,30 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+                elif (op in ("zunionstore", "zinterstore")
+                        and result is not None
+                        and result.get("status") == "ok"
+                        and (result.get("deleted")
+                             or result.get(op, 0) > 0)):
+                    # A zunionstore / zinterstore that stored
+                    # members fires like the change it made: a
+                    # ``del`` when an empty result took the
+                    # destination with it, a ``set`` with the new
+                    # (sorted-set blob) value while members
+                    # remain. An empty result with no destination
+                    # key to delete changed nothing, so it fires
+                    # nothing, like a zrem — and a failed one
+                    # wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op == "hdel" and result is not None
                         and result.get("status") == "ok"
                         and result.get("hdel", 0) > 0):
@@ -2246,6 +2277,7 @@ class RaftNode:
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
                            "zincrby", "zpopmin", "zpopmax",
+                           "zunionstore", "zinterstore",
                            "xadd", "xtrim", "xdel",
                            "xgroup_create",
                            "xreadgroup", "xreadgroup_multi", "xack",
@@ -2337,7 +2369,8 @@ class RaftNode:
         zremrangebylex; the member's new
         score, or wrongtype / overflow for a zincrby; the popped
         [member, score] pairs, or wrongtype for a zpopmin /
-        zpopmax; the entry
+        zpopmax; the count of members in the stored set, or
+        wrongtype / overflow for a zunionstore / zinterstore; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3342,6 +3375,7 @@ class RaftNode:
                       "zrevrangebylex", "zlexcount",
                       "zrandmember",
                       "zscan",
+                      "zunionstore", "zinterstore",
                       "xadd", "xtrim", "xdel", "xlen", "xrange",
                       "xrevrange",
                       "xgroup_create", "xreadgroup",
@@ -3371,7 +3405,7 @@ class RaftNode:
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/zmscore/zrangebylex/"
                              "zrevrangebylex/zlexcount/zrandmember/"
-                             "zscan/"
+                             "zscan/zunionstore/zinterstore/"
                              "xadd/xtrim/xdel/xlen/xrange/xrevrange/"
                              "xgroup_create/xreadgroup/"
                              "xreadgroup_multi/xack/"
@@ -4757,6 +4791,52 @@ class RaftNode:
                                  f"{ZADD_MAX_MEMBERS} [member, score] "
                                  "pairs with a finite score"}
             command["pairs"] = [[m, float(s)] for m, s in pairs]
+        if op in ("zunionstore", "zinterstore"):
+            # Store the union / intersection of several sorted
+            # sets at the destination (this message's key): the
+            # sources must be a non-empty list of at most
+            # ZUNIONSTORE_MAX_KEYS string keys, so one entry
+            # never carries an unbounded key list. WEIGHTS, when
+            # given, is one finite number per key (a bool is not
+            # one) — normalized to float here, on the leader,
+            # before the entry is logged, so every node stores
+            # the same JSON number for it — and AGGREGATE, when
+            # given, is SUM / MIN / MAX, matched
+            # case-insensitively and normalized to upper case
+            # before it is logged, so every node applies the
+            # same spelling. Whether each source holds a sorted
+            # set (and what the combined scores are) is decided
+            # at apply time, like a CAS, not here.
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} keys must be a list of 1 to "
+                                 f"{ZUNIONSTORE_MAX_KEYS} strings"}
+            weights = msg.get("weights")
+            if weights is not None:
+                if (not isinstance(weights, list)
+                        or len(weights) != len(keys)
+                        or any(not isinstance(w, (int, float))
+                               or isinstance(w, bool)
+                               or not math.isfinite(w)
+                               for w in weights)):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"{op} weights must be a list "
+                                     "of one finite weight per key"}
+                weights = [float(w) for w in weights]
+            aggregate = msg.get("aggregate", "SUM")
+            if (not isinstance(aggregate, str)
+                    or aggregate.upper() not in ("SUM", "MIN", "MAX")):
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} aggregate must be SUM, MIN, "
+                                 "or MAX"}
+            command["keys"] = list(keys)
+            if weights is not None:
+                command["weights"] = weights
+            command["aggregate"] = aggregate.upper()
         if op == "zrem":
             # Delete members from a sorted set: the members must
             # be a non-empty list of at most ZREM_MAX_MEMBERS

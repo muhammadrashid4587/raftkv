@@ -58,7 +58,14 @@ created as an empty sorted set and a missing member starts at 0.
 A zpopmin / zpopmax removes and returns the lowest- /
 highest-scored members as [member, score] pairs, at most count
 of them — and popping the last member deletes the key outright,
-like a zrem.
+like a zrem. A zunionstore / zinterstore stores the union /
+intersection of several sorted sets at a destination key and
+answers how many members the stored set holds — every source
+contributing its members with their scores multiplied by its
+weight and combined by an aggregate (SUM by default, or MIN /
+MAX) — a missing source counting as an empty set, an empty
+result deleting the destination outright, and a plain-string
+source failing with wrongtype instead of writing.
 """
 
 import threading
@@ -205,6 +212,36 @@ def zscan(addr, key="board", cursor=0, match=None, count=10):
            "cursor": cursor, "count": count}
     if match is not None:
         msg["match"] = match
+    return client_request(addr, msg)
+
+
+def zunionstore(addr, dest="union", keys=None, weights=None,
+                aggregate=None, client_id=None, request_id=None):
+    msg = {"type": "client", "op": "zunionstore", "key": dest,
+           "keys": keys if keys is not None else ["a", "b"]}
+    if weights is not None:
+        msg["weights"] = weights
+    if aggregate is not None:
+        msg["aggregate"] = aggregate
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zinterstore(addr, dest="inter", keys=None, weights=None,
+                aggregate=None, client_id=None, request_id=None):
+    msg = {"type": "client", "op": "zinterstore", "key": dest,
+           "keys": keys if keys is not None else ["a", "b"]}
+    if weights is not None:
+        msg["weights"] = weights
+    if aggregate is not None:
+        msg["aggregate"] = aggregate
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
     return client_request(addr, msg)
 
 
@@ -521,6 +558,205 @@ class TestSortedSetStore(unittest.TestCase):
                 store.zscan("b", 0, count=bad)
         with self.assertRaises(ValueError):
             store.zscan("b", 0, match=123)
+
+    def test_zunionstore_sums_scores(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 3.0]]})
+        # SUM by default: a member in both sets adds its scores,
+        # a member in one keeps its score there.
+        resp = store.apply({"op": "zunionstore", "key": "u",
+                            "keys": ["a", "b"]})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zunionstore"), 3, resp)
+        self.assertEqual(store.zrange("u", 0, -1, True),
+                         [["alice", 1.0], ["carol", 3.0],
+                          ["bob", 12.0]])
+        # A missing source counts as an empty set.
+        resp = store.apply({"op": "zunionstore", "key": "u2",
+                            "keys": ["a", "nope"]})
+        self.assertEqual(resp.get("zunionstore"), 2, resp)
+        self.assertEqual(store.zrange("u2", 0, -1, True),
+                         [["alice", 1.0], ["bob", 2.0]])
+        # The union of nothing but missing keys is empty — and
+        # with no destination key to delete, nothing changes.
+        resp = store.apply({"op": "zunionstore", "key": "u3",
+                            "keys": ["nope", "alsono"]})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zunionstore"), 0, resp)
+        self.assertFalse(resp.get("deleted"))
+        self.assertEqual(store.zcard("u3"), 0)
+
+    def test_zunionstore_weights_and_aggregate(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 3.0]]})
+        # WEIGHTS multiply each source's scores before combining.
+        resp = store.apply({"op": "zunionstore", "key": "u",
+                            "keys": ["a", "b"],
+                            "weights": [2.0, 0.5]})
+        self.assertEqual(resp.get("zunionstore"), 3, resp)
+        self.assertEqual(store.zrange("u", 0, -1, True),
+                         [["carol", 1.5], ["alice", 2.0],
+                          ["bob", 9.0]])
+        # MIN takes the smallest weighted score per member — a
+        # member in one set keeps its (weighted) score there.
+        resp = store.apply({"op": "zunionstore", "key": "u",
+                            "keys": ["a", "b"],
+                            "weights": [2.0, 0.5],
+                            "aggregate": "MIN"})
+        self.assertEqual(store.zrange("u", 0, -1, True),
+                         [["carol", 1.5], ["alice", 2.0],
+                          ["bob", 4.0]])
+        # MAX takes the largest, and the aggregate spelling is
+        # case-insensitive.
+        resp = store.apply({"op": "zunionstore", "key": "u",
+                            "keys": ["a", "b"],
+                            "weights": [2.0, 0.5],
+                            "aggregate": "max"})
+        self.assertEqual(store.zrange("u", 0, -1, True),
+                         [["carol", 1.5], ["alice", 2.0],
+                          ["bob", 5.0]])
+
+    def test_zinterstore_keeps_only_shared_members(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 3.0]]})
+        # Only bob is in both sets.
+        resp = store.apply({"op": "zinterstore", "key": "i",
+                            "keys": ["a", "b"]})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(resp.get("zinterstore"), 1, resp)
+        self.assertEqual(store.zrange("i", 0, -1, True),
+                         [["bob", 12.0]])
+        # With weights and MIN the shared member takes the
+        # smallest weighted score.
+        resp = store.apply({"op": "zinterstore", "key": "i",
+                            "keys": ["a", "b"],
+                            "weights": [2.0, 0.5],
+                            "aggregate": "MIN"})
+        self.assertEqual(store.zrange("i", 0, -1, True),
+                         [["bob", 4.0]])
+        # An intersection with a missing source is empty.
+        resp = store.apply({"op": "zinterstore", "key": "i",
+                            "keys": ["a", "nope"]})
+        self.assertEqual(resp.get("zinterstore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("i"), 0)
+
+    def test_zunionstore_empty_result_deletes_destination(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "u",
+                     "pairs": [["old", 1.0]]}, index=5)
+        store.apply({"op": "expire", "key": "u",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["u"], 15)
+        # Every source missing: the destination goes, deadline
+        # and all, like a zrem of the last member.
+        resp = store.apply({"op": "zunionstore", "key": "u",
+                            "keys": ["nope"]})
+        self.assertEqual(resp.get("zunionstore"), 0, resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("u"), 0)
+        self.assertNotIn("u", store._expiry)
+        keys, _ = store.keys("")
+        self.assertNotIn("u", keys)
+
+    def test_zunionstore_destination_may_be_a_source(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 3.0]]})
+        # The union is computed from the sources as they stood,
+        # not from a destination already overwritten.
+        resp = store.apply({"op": "zunionstore", "key": "a",
+                            "keys": ["a", "b"]})
+        self.assertEqual(resp.get("zunionstore"), 3, resp)
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0], ["carol", 3.0],
+                          ["bob", 12.0]])
+
+    def test_zunionstore_wrongtype_and_overflow(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        # A plain-string source fails distinctly and writes
+        # nothing — the destination is untouched even when it
+        # is also a source.
+        resp = store.apply({"op": "zunionstore", "key": "a",
+                            "keys": ["a", "s"]})
+        self.assertEqual(resp.get("status"), "zunionstore_failed",
+                         resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(resp.get("current"), "plain", resp)
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0]])
+        resp = store.apply({"op": "zinterstore", "key": "i",
+                            "keys": ["s", "a"]})
+        self.assertEqual(resp.get("status"), "zinterstore_failed",
+                         resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.zcard("i"), 0)
+        # A combined score that would not be finite fails with
+        # overflow instead of storing an infinity — and writes
+        # nothing either.
+        store.apply({"op": "zadd", "key": "big",
+                     "pairs": [["x", 1.7976931348623157e308]]})
+        store.apply({"op": "zadd", "key": "big2",
+                     "pairs": [["x", 1.7976931348623157e308]]})
+        resp = store.apply({"op": "zunionstore", "key": "u",
+                            "keys": ["big", "big2"]})
+        self.assertEqual(resp.get("status"), "zunionstore_failed",
+                         resp)
+        self.assertEqual(resp.get("reason"), "overflow", resp)
+        self.assertEqual(store.zcard("u"), 0)
+
+    def test_zunionstore_clears_ttl_deadline(self):
+        # A zunionstore is a fresh set of its destination, not an
+        # update: the deadline is cleared, like a bitop.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]}, index=5)
+        store.apply({"op": "zadd", "key": "u",
+                     "pairs": [["old", 9.0]]}, index=5)
+        store.apply({"op": "expire", "key": "u",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["u"], 15)
+        store.apply({"op": "zunionstore", "key": "u",
+                     "keys": ["a"]}, index=6)
+        self.assertEqual(store.zrange("u", 0, -1, True),
+                         [["alice", 1.0]])
+        self.assertNotIn("u", store._expiry)
+        self.assertEqual(store.ttl("u", 6), (-1, None))
+
+    def test_zunionstore_rejects_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        for bad_keys in ([], "a", [1], ["a"] * 1001):
+            with self.assertRaises(ValueError, msg=repr(bad_keys)):
+                store.apply({"op": "zunionstore", "key": "u",
+                             "keys": bad_keys})
+        for bad_weights in ([1.0, 2.0], ["x"],
+                            [float("inf")], [True]):
+            with self.assertRaises(ValueError,
+                                   msg=repr(bad_weights)):
+                store.apply({"op": "zunionstore", "key": "u",
+                             "keys": ["a"],
+                             "weights": bad_weights})
+        for bad_agg in ("SUMX", 5, None):
+            with self.assertRaises(ValueError, msg=repr(bad_agg)):
+                store.apply({"op": "zunionstore", "key": "u",
+                             "keys": ["a"],
+                             "aggregate": bad_agg})
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -3693,6 +3929,343 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(json.loads(out.stdout),
                              {"cursor": 0,
                               "pairs": [["carol", 2.0]]})
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["carol", 3.0]])
+                .get("zadd"), 2)
+            # A zunionstore that stores members fires a ``set``
+            # watch event with the new blob value.
+            t, slot = watch_in_thread(addr, "union", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zunionstore(addr, keys=["a", "b"],
+                               weights=[2.0, 0.5],
+                               aggregate="MIN")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zunionstore"), 3, resp)
+            self.assertNotIn("deleted", resp)
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "set")
+            self.assertTrue(
+                events[0]["value"].startswith(ZSET_PREFIX))
+            self.assertEqual(
+                zrange(addr, key="union", withscores=True)
+                .get("members"),
+                [["carol", 1.5], ["alice", 2.0], ["bob", 4.0]])
+            # Every follower holds the same stored set: the range
+            # comes from the replicated blob, not the leader alone.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "union", ["carol", "alice", "bob"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zinterstore_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["carol", 3.0]])
+                .get("zadd"), 2)
+            resp = zinterstore(addr, keys=["a", "b"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zinterstore"), 1, resp)
+            self.assertEqual(
+                zrange(addr, key="inter", withscores=True)
+                .get("members"), [["bob", 12.0]])
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "inter", ["bob"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_on_plain_string_is_client_error(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a", pairs=[["alice", 1.0]])
+                .get("zadd"), 1)
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            resp = zunionstore(addr, keys=["a", "s"])
+            self.assertEqual(resp.get("status"), "zunionstore_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            # The destination was never written, anywhere.
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "s",
+                                 "plain"))
+                self.assertEqual(
+                    cluster.nodes[node_id].sm.zcard("union"), 0)
+            resp = zinterstore(addr, keys=["s", "a"])
+            self.assertEqual(resp.get("status"), "zinterstore_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_rejects_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zunionstore(addr, keys=[]),
+                         zunionstore(addr, keys=["a"] * 1001),
+                         zunionstore(addr, keys=["a", "b"],
+                                     weights=[1.0]),
+                         zunionstore(addr, keys=["a"],
+                                     weights=["x"]),
+                         zunionstore(addr, keys=["a"],
+                                     aggregate="SUMX"),
+                         zinterstore(addr, keys=[]),
+                         zinterstore(addr, keys=["a"],
+                                     aggregate=5)):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_dedup(self):
+        # A retry with the same session id returns the first
+        # attempt's count instead of combining twice — the stored
+        # scores prove it: a second combine would double them.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            resp = zunionstore(addr, keys=["a", "b"],
+                               client_id="c1", request_id="r1")
+            self.assertEqual(resp.get("zunionstore"), 2, resp)
+            resp = zunionstore(addr, keys=["a", "b"],
+                               client_id="c1", request_id="r1")
+            self.assertEqual(resp.get("zunionstore"), 2, resp)
+            self.assertEqual(
+                zrange(addr, key="union", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["bob", 12.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_empty_result_deletes_dest(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="union", pairs=[["old", 1.0]])
+                .get("zadd"), 1)
+            # An empty result fires a ``del`` watch event and
+            # deletes the destination outright.
+            t, slot = watch_in_thread(addr, "union", timeout=5.0)
+            time.sleep(0.3)  # let the watch register before the write
+            resp = zunionstore(addr, keys=["nope"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zunionstore"), 0, resp)
+            self.assertTrue(resp.get("deleted"))
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "del")
+            self.assertIsNone(events[0]["value"])
+            self.assertEqual(zcard(addr, key="union").get("zcard"), 0)
+            self.assertEqual(
+                zrange(addr, key="union").get("members"), [])
+        finally:
+            cluster.stop_all()
+
+    def test_session_zunionstore_read_your_writes(self):
+        # A Session union after its own writes unions the members
+        # those writes added, through the same watermark a get
+        # uses — and a later read through the same session sees
+        # the stored set.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("a", {"alice": 1.0,
+                                          "bob": 2.0})
+                self.assertEqual(resp.get("zadd"), 2, resp)
+                resp = session.zadd("b", {"bob": 10.0,
+                                          "carol": 3.0})
+                self.assertEqual(resp.get("zadd"), 2, resp)
+                resp = session.zunionstore("union", ["a", "b"])
+                self.assertEqual(resp.get("zunionstore"), 3, resp)
+                resp = session.zrange("union", withscores=True)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("members"),
+                                 [["alice", 1.0], ["carol", 3.0],
+                                  ["bob", 12.0]])
+                resp = session.zinterstore("inter", ["a", "b"],
+                                           weights=[2.0, 0.5],
+                                           aggregate="MAX")
+                self.assertEqual(resp.get("zinterstore"), 1, resp)
+                resp = session.zrange("inter", withscores=True)
+                self.assertEqual(resp.get("members"),
+                                 [["bob", 5.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_pipelined(self):
+        # A pipelined zunionstore / zinterstore appends its own
+        # entry and returns its own count, aligned with the ops
+        # around it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]},
+                    {"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 3.0]]},
+                    {"op": "zunionstore", "key": "union",
+                     "keys": ["a", "b"]},
+                    {"op": "zinterstore", "key": "inter",
+                     "keys": ["a", "b"],
+                     "weights": [2.0, 1.0], "aggregate": "MIN"},
+                ])
+            self.assertEqual(len(replies), 4)
+            self.assertEqual(replies[0].get("zadd"), 2, replies[0])
+            self.assertEqual(replies[1].get("zadd"), 2, replies[1])
+            self.assertEqual(replies[2].get("zunionstore"), 3,
+                             replies[2])
+            self.assertEqual(replies[3].get("zinterstore"), 1,
+                             replies[3])
+            self.assertEqual(
+                zrange(addr, key="union", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["carol", 3.0], ["bob", 12.0]])
+            self.assertEqual(
+                zrange(addr, key="inter", withscores=True)
+                .get("members"), [["bob", 4.0]])
+            # A malformed pipelined zunionstore never goes on the
+            # wire: its position comes back an error and the ops
+            # around it still run.
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "zunionstore", "key": "union2",
+                     "keys": ["a", "b"], "weights": [1.0]},
+                    {"op": "zunionstore", "key": "union2",
+                     "keys": ["a", "b"]},
+                ])
+            self.assertEqual(replies[0].get("status"), "error",
+                             replies[0])
+            self.assertEqual(replies[1].get("zunionstore"), 3,
+                             replies[1])
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_survives_restart(self):
+        # The stored set is a plain blob in _data, so a restart
+        # reloads it from the snapshot / log exactly like any
+        # other value.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            self.assertEqual(
+                zunionstore(addr, keys=["a", "b"])
+                .get("zunionstore"), 2)
+            node_id = leader.id
+            cluster.stop_node(node_id)
+            cluster.restart_node(node_id)
+            cluster.wait_for_stable_leader()
+            self.assertEqual(
+                zrange(addr, key="union", withscores=True)
+                .get("members"),
+                [["alice", 1.0], ["bob", 12.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zunionstore_cli(self):
+        # The ``zunionstore`` / ``zinterstore`` CLI subcommands
+        # print the number of members in the stored set.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["carol", 3.0]])
+                .get("zadd"), 2)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zunionstore",
+                 "union", "a", "b"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "3")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zinterstore",
+                 "inter", "a", "b", "--weights", "2", "0.5",
+                 "--aggregate", "MIN"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "1")
+            self.assertEqual(
+                zrange(addr, key="inter", withscores=True)
+                .get("members"), [["bob", 4.0]])
         finally:
             cluster.stop_all()
 

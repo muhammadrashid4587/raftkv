@@ -5761,7 +5761,65 @@ entries left in `log.jsonl` are dropped by their index on reload.
   each page is linearizable on its own, but the scan as a whole
   is not a snapshot — a member written or deleted between pages
   can be missed, or appear in a later page if it sorts ahead of
-  the cursor, like the keys scan. The roadmap is exhausted
-  again, so the next real thing is a new roadmap item grounded
-  in this project's purpose, proposed by the next run —
-  candidates: ZUNIONSTORE / ZINTERSTORE.
+  the cursor, like the keys scan.
+  Since v0.105.0 the surface has it: `zunionstore dest key
+  [key ...] [--weights w ...] [--aggregate SUM|MIN|MAX]` and
+  `zinterstore` the same way (`zunionstore` / `zinterstore` on
+  the CLI, or the `zunionstore` / `zinterstore` client ops on the
+  wire) store the union / intersection of the sorted sets at the
+  source keys at the destination — Redis ZUNIONSTORE /
+  ZINTERSTORE — and answer with the number of members in the
+  stored set. Every source contributes its members with their
+  scores multiplied by its weight (1 when no WEIGHTS are given),
+  and the scores of a member present in several sources combine
+  by AGGREGATE — SUM by default, or MIN / MAX — where the
+  aggregate runs over the sources that hold the member, not the
+  ones that do not, so a member in one set keeps its (weighted)
+  score there. A union keeps a member present in any source, an
+  intersection only one present in every source, and a missing
+  source counts as an empty set, so an intersection with one is
+  empty. All sources are read before anything is written, so the
+  destination may be one of its own sources. The destination is
+  a fresh set of the result, like a bitop: any deadline it had is
+  cleared, and when the result is empty the destination is
+  deleted outright instead of storing an empty set — the reply
+  carries `deleted` so the apply path fires a `del` watch event
+  for it, while an empty result with no destination key to delete
+  changes nothing and fires nothing, and a stored result fires a
+  `set` event with the new blob value. A source holding a plain
+  string fails with WRONGTYPE instead of writing, and a combined
+  score that would not be finite fails with `overflow` — every
+  score a sorted set stores is finite, like a zadd's — and both
+  write nothing at all. The outcome is decided at apply time, at
+  the entry's exact position in the log, so a retry with the same
+  session id returns the first attempt's count instead of
+  combining twice, and the ops ride the same write path as a
+  `set` (group-commit batching, dedup, session watermark);
+  `{"op": "zunionstore", "key": d, "keys": [k1, ...]}` /
+  `{"op": "zinterstore", ...}` are pipeline ops too.
+  `Session.zunionstore` / `Session.zinterstore`,
+  `client.zunionstore` / `client.zinterstore`, and `zunionstore`
+  / `zinterstore` on the CLI expose them.
+  `tests/test_sorted_set.py` proves them: the union summing
+  scores with a member in one set only and a missing source
+  counting as empty, the weights and the MIN / MAX aggregates
+  with the aggregate running over the sources that hold the
+  member, the intersection keeping only the shared members with
+  an empty result on a missing source, the empty result deleting
+  the destination with its deadline, the destination as one of
+  its own sources, WRONGTYPE on a string source at the wire and
+  in the store with the destination untouched, the overflow
+  failure on scores that would sum past finite, the destination's
+  TTL deadline cleared by a store, bad keys, weights, and
+  aggregates rejected, replication to every node, the watch
+  events on leader and follower with a `set` on a store and a
+  `del` on an empty result, dedup of a retry returning the first
+  attempt's count without combining twice, surviving a restart
+  keeping the stored set, session read-your-writes, pipelined zunionstore
+  and zinterstore ops with a malformed one in position, and the
+  CLI end to end. The honest limit is the same growth as xadd:
+  the whole stored set is one blob, so a union of large sets
+  rewrites the blob whole — there is no index over members. The
+  roadmap is exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose, proposed by
+  the next run — candidates: ZRANGESTORE / ZDIFFSTORE.
