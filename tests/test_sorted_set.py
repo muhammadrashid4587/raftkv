@@ -312,6 +312,18 @@ def zdiff(addr, keys=None, withscores=False):
                                  "withscores": withscores})
 
 
+def zcombine(addr, op, keys=None, weights=None, aggregate=None,
+             withscores=False):
+    msg = {"type": "client", "op": op,
+           "keys": keys if keys is not None else ["a", "b"],
+           "withscores": withscores}
+    if weights is not None:
+        msg["weights"] = weights
+    if aggregate is not None:
+        msg["aggregate"] = aggregate
+    return client_request(addr, msg)
+
+
 def zremrangebyscore(addr, key="board", min_score="-inf",
                      max_score="+inf", client_id=None,
                      request_id=None):
@@ -1263,6 +1275,101 @@ class TestSortedSetStore(unittest.TestCase):
         for bad_keys in ([], "a", [1], ["a"] * 1001):
             with self.assertRaises(ValueError, msg=repr(bad_keys)):
                 store.zdiff(bad_keys)
+
+    def test_zunion_and_zinter_combine_scores(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["dan", 4.0]]})
+        # Union SUM (the default): bob combines 2 + 10, members
+        # in score order, ties lexicographic.
+        self.assertEqual(store.zunion(["a", "b"]),
+                         ["alice", "carol", "dan", "bob"])
+        self.assertEqual(
+            store.zunion(["a", "b"], withscores=True),
+            [["alice", 1.0], ["carol", 3.0], ["dan", 4.0],
+             ["bob", 12.0]])
+        # Weights multiply each source first; MIN / MAX then
+        # combine over the sources holding the member (aggregate
+        # is case-insensitive, like the store forms).
+        self.assertEqual(
+            store.zunion(["a", "b"], weights=[2.0, 0.5],
+                         aggregate="min", withscores=True),
+            [["alice", 2.0], ["dan", 2.0], ["bob", 4.0],
+             ["carol", 6.0]])
+        self.assertEqual(
+            store.zunion(["a", "b"], aggregate="MAX",
+                         withscores=True),
+            [["alice", 1.0], ["carol", 3.0], ["dan", 4.0],
+             ["bob", 10.0]])
+        # Intersection keeps only members in every source.
+        self.assertEqual(store.zinter(["a", "b"]), ["bob"])
+        self.assertEqual(
+            store.zinter(["a", "b"], weights=[2.0, 0.5],
+                         withscores=True),
+            [["bob", 9.0]])
+        self.assertEqual(
+            store.zinter(["a", "b"], aggregate="MIN",
+                         withscores=True),
+            [["bob", 2.0]])
+        # A missing source is an empty set: union keeps the
+        # rest whole, intersection is empty, one source alone
+        # is itself weighted, all-missing is [].
+        self.assertEqual(store.zunion(["a", "nope"]),
+                         ["alice", "bob", "carol"])
+        self.assertEqual(store.zinter(["a", "nope"]), [])
+        self.assertEqual(
+            store.zunion(["b"], weights=[0.5], withscores=True),
+            [["dan", 2.0], ["bob", 5.0]])
+        self.assertEqual(store.zunion(["nope"]), [])
+        self.assertEqual(store.zinter(["nope"]), [])
+        # Pure reads: sources untouched, nothing stored.
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0], ["bob", 2.0],
+                          ["carol", 3.0]])
+        self.assertEqual(store.zcard("union"), 0)
+
+    def test_zunion_zinter_wrongtype_and_overflow(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1e308]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        for combine in (store.zunion, store.zinter):
+            with self.assertRaises(TypeError):
+                combine(["s", "a"])
+            with self.assertRaises(TypeError):
+                combine(["a", "s"])
+            # A combined score that would not be finite is an
+            # error, like a zunionstore overflow — never an
+            # infinity in the reply.
+            with self.assertRaises(ValueError):
+                combine(["a"], weights=[10.0])
+
+    def test_zunion_zinter_reject_bad_args(self):
+        store = KVStore()
+        # Bad arguments error before any lookup, so they error
+        # on missing keys too.
+        for combine in (store.zunion, store.zinter):
+            for bad_keys in ([], "a", [1], ["a"] * 1001):
+                with self.assertRaises(ValueError,
+                                       msg=repr(bad_keys)):
+                    combine(bad_keys)
+            for bad_weights in ([1.0], [1.0, 1.0, 1.0],
+                                [True, 1.0], [float("inf"), 1.0],
+                                [float("nan"), 1.0], ["1", 1.0],
+                                "weights"):
+                with self.assertRaises(ValueError,
+                                       msg=repr(bad_weights)):
+                    combine(["nope", "alsono"],
+                            weights=bad_weights)
+            for bad_agg in ("MEDIAN", "", 1, None):
+                with self.assertRaises(ValueError,
+                                       msg=repr(bad_agg)):
+                    combine(["nope"], aggregate=bad_agg)
+            with self.assertRaises(ValueError):
+                combine(["nope"], withscores="yes")
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -5751,6 +5858,182 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 cli("zrank", "nope", "alice", "--withscore"),
                 "(nil)")
+        finally:
+            cluster.stop_all()
+
+
+    def test_zunion_zinter_succeed_and_replicate(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]]).get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["dan", 4.0]])
+                .get("zadd"), 2)
+            resp = zcombine(addr, "zunion", withscores=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             [["alice", 1.0], ["carol", 3.0],
+                              ["dan", 4.0], ["bob", 12.0]], resp)
+            resp = zcombine(addr, "zunion", weights=[2.0, 0.5],
+                            aggregate="min", withscores=True)
+            self.assertEqual(resp.get("members"),
+                             [["alice", 2.0], ["dan", 2.0],
+                              ["bob", 4.0], ["carol", 6.0]], resp)
+            resp = zcombine(addr, "zinter")
+            self.assertEqual(resp.get("members"), ["bob"], resp)
+            resp = zcombine(addr, "zinter", keys=["a", "nope"])
+            self.assertEqual(resp.get("members"), [], resp)
+            resp = zcombine(addr, "zunion", keys=["a", "nope"])
+            self.assertEqual(resp.get("members"),
+                             ["alice", "bob", "carol"], resp)
+            # Every node's state machine answers the same
+            # combination once the zadds reach it.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "b", ["dan", "bob"]))
+                self.assertEqual(node.sm.zunion(["a", "b"]),
+                                 ["alice", "carol", "dan", "bob"])
+                self.assertEqual(node.sm.zinter(["a", "b"]),
+                                 ["bob"])
+        finally:
+            cluster.stop_all()
+
+    def test_zunion_zinter_plain_string_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a", pairs=[["alice", 1.0]])
+                .get("zadd"), 1)
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            for op in ("zunion", "zinter"):
+                for keys in (["s", "a"], ["a", "s"]):
+                    resp = zcombine(addr, op, keys=keys)
+                    self.assertEqual(resp.get("status"), "error",
+                                     resp)
+                    self.assertIn("not a sorted set",
+                                  resp.get("error", ""), resp)
+                for resp in (
+                        zcombine(addr, op, keys=[]),
+                        zcombine(addr, op, keys=["a"] * 1001),
+                        zcombine(addr, op, keys=[1]),
+                        zcombine(addr, op, weights=[1.0]),
+                        zcombine(addr, op, weights=[True, 1.0]),
+                        zcombine(addr, op, aggregate="MEDIAN"),
+                        zcombine(addr, op, withscores="yes")):
+                    self.assertEqual(resp.get("status"), "error",
+                                     resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zadd_then_zunion_zinter_see_it(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.zadd("a", {"alice": 1.0,
+                                       "bob": 2.0}).get("zadd"),
+                    2)
+                self.assertEqual(
+                    session.zadd("b", {"bob": 10.0,
+                                       "dan": 4.0}).get("zadd"),
+                    2)
+                self.assertEqual(
+                    session.zunion(["a", "b"]).get("members"),
+                    ["alice", "dan", "bob"])
+                self.assertEqual(
+                    session.zinter(["a", "b"], withscores=True)
+                    .get("members"),
+                    [["bob", 12.0]])
+                self.assertEqual(
+                    session.zunion([], ).get("status"), "error")
+        finally:
+            cluster.stop_all()
+
+    def test_zunion_stale_lease_read(self):
+        # A stale zunion is served from a follower lease, like
+        # a stale get — sent directly so a redirect cannot hide
+        # who served it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            self.assertTrue(wait_for_members(
+                follower, "b", ["bob"]))
+            faddr = cluster.addrs[follower.id]
+            resp = send_rpc(
+                faddr[0], faddr[1],
+                {"type": "client", "op": "zunion",
+                 "keys": ["a", "b"], "withscores": True,
+                 "stale_ok": True}, timeout=5.0)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             [["alice", 1.0], ["bob", 12.0]], resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zunion_zinter_cli(self):
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]]).get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["dan", 4.0]])
+                .get("zadd"), 2)
+            host, port = addr
+
+            def cli(*args):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", *args],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return json.loads(out.stdout)
+
+            self.assertEqual(cli("zunion", "a", "b"),
+                             ["alice", "carol", "dan", "bob"])
+            self.assertEqual(
+                cli("zunion", "a", "b", "--weights", "2", "0.5",
+                    "--aggregate", "MIN", "--withscores"),
+                [["alice", 2.0], ["dan", 2.0], ["bob", 4.0],
+                 ["carol", 6.0]])
+            self.assertEqual(
+                cli("zinter", "a", "b", "--withscores"),
+                [["bob", 12.0]])
         finally:
             cluster.stop_all()
 

@@ -3026,6 +3026,66 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_zcombine(self, msg: dict, op: str) -> dict:
+        """Serve a sorted-set union / intersection: the combined
+        members of the sources, scores weighted and aggregated
+        exactly as zunionstore / zinterstore combine them —
+        Redis ZUNION / ZINTER, the read-only counterparts —
+        through the same ReadIndex/lease path as a ``get``, so
+        the members reflect the committed state as of the read
+        index it names, exactly as linearizable, a session read
+        carries the same watermark a get would, and a stale read
+        is served from a follower lease like a stale ``get``.
+        Keys (1 to ZUNIONSTORE_MAX_KEYS strings), weights (one
+        finite number per key when given), aggregate (SUM / MIN
+        / MAX, case-insensitive, normalized to upper case), and
+        withscores (a bool) are validated here, so a malformed
+        request is a client error, not a list of nonsense; the
+        store validates them itself too. A missing source
+        counts as an empty set and a plain-string source is a
+        client error, both decided at serve time."""
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > ZUNIONSTORE_MAX_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} takes a list of 1-"
+                             f"{ZUNIONSTORE_MAX_KEYS} keys"}
+        weights = msg.get("weights")
+        if weights is not None:
+            if (not isinstance(weights, list)
+                    or len(weights) != len(keys)
+                    or any(not isinstance(w, (int, float))
+                           or isinstance(w, bool)
+                           or not math.isfinite(w)
+                           for w in weights)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"{op} weights must be a list "
+                                 "of one finite weight per key"}
+            weights = [float(w) for w in weights]
+        aggregate = msg.get("aggregate", "SUM")
+        if (not isinstance(aggregate, str)
+                or aggregate.upper() not in ("SUM", "MIN", "MAX")):
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} aggregate must be SUM, MIN, "
+                             "or MAX"}
+        withscores = msg.get("withscores", False)
+        if not isinstance(withscores, bool):
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} withscores must be a bool"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(zcombine_op=op,
+                                zcombine_keys=keys,
+                                zcombine_weights=weights,
+                                zcombine_aggregate=aggregate.upper(),
+                                zcombine_withscores=withscores,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_mset(self, msg: dict) -> dict:
         """Serve a multi-set: many key/value pairs in one request,
         appended as ONE log entry and applied atomically at that
@@ -3137,6 +3197,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_zdiff(msg)
+        if op in ("zunion", "zinter"):
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_zcombine(msg, op)
         if op == "keys":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -7574,6 +7639,11 @@ class RaftNode:
                     zscan_count: int = 10,
                     zdiff_keys: list[str] | None = None,
                     zdiff_withscores: bool = False,
+                    zcombine_op: str | None = None,
+                    zcombine_keys: list[str] | None = None,
+                    zcombine_weights: list[float] | None = None,
+                    zcombine_aggregate: str = "SUM",
+                    zcombine_withscores: bool = False,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -8300,6 +8370,27 @@ class RaftNode:
                 try:
                     return {"members": self.sm.zdiff(
                         zdiff_keys, zdiff_withscores)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zcombine_op is not None:
+                # The union / intersection of several sorted
+                # sets, weighted and aggregated as the store
+                # forms combine, in score order — or the
+                # [member, score] pairs with withscores, Redis
+                # ZUNION / ZINTER — with the same wrongtype rule
+                # as zdiff: a plain string source is a client
+                # error, not a list. Bad keys / weights /
+                # aggregate / withscores and a non-finite
+                # combined score are the same kind of error,
+                # from the store's own validation. A missing
+                # source counts as an empty set.
+                try:
+                    combine = (self.sm.zunion
+                               if zcombine_op == "zunion"
+                               else self.sm.zinter)
+                    return {"members": combine(
+                        zcombine_keys, zcombine_weights,
+                        zcombine_aggregate, zcombine_withscores)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if zscore_key is not None:

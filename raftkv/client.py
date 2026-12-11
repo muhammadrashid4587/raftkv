@@ -3559,6 +3559,70 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def zunion(self, keys: list[str],
+               weights: list[float] | None = None,
+               aggregate: str = "SUM",
+               withscores: bool = False) -> dict:
+        """Ask for the union of the sorted sets at ``keys`` —
+        Redis ZUNION, the read-only counterpart of zunionstore.
+        See _zcombine_read."""
+        return self._zcombine_read("zunion", keys, weights,
+                                   aggregate, withscores)
+
+    def zinter(self, keys: list[str],
+               weights: list[float] | None = None,
+               aggregate: str = "SUM",
+               withscores: bool = False) -> dict:
+        """Ask for the intersection of the sorted sets at
+        ``keys`` — Redis ZINTER, the read-only counterpart of
+        zinterstore. See _zcombine_read."""
+        return self._zcombine_read("zinter", keys, weights,
+                                   aggregate, withscores)
+
+    def _zcombine_read(self, op: str, keys: list[str],
+                       weights: list[float] | None,
+                       aggregate: str, withscores: bool) -> dict:
+        """Ask for the union / intersection of the sorted sets
+        at ``keys``, combined exactly as the store forms
+        combine: scores multiplied by each source's weight (1
+        when no weights are given) and combined by
+        ``aggregate`` — SUM by default, or MIN / MAX. A missing
+        source counts as an empty set, and a source holding a
+        plain string is a client error, not a list. With
+        ``withscores`` each member rides along with its combined
+        score as a [member, score] pair. It rides the same
+        ReadIndex path as ``get``, so it carries the same
+        session watermark and advances the read watermark from
+        the reply's ``read_index`` exactly the same way. An
+        empty key list is a client error — the server rejects
+        it — so this returns the error response instead of
+        sending it."""
+        if not keys:
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} takes a list of 1-1000 keys"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": op,
+                     "keys": list(keys), "aggregate": aggregate,
+                     "withscores": withscores,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if weights is not None:
+            msg["weights"] = list(weights)
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -7677,6 +7741,62 @@ def zdiff(node_addr: tuple[str, int], keys: list[str],
     return request(node_addr, msg, timeout=timeout)
 
 
+
+def zunion(node_addr: tuple[str, int], keys: list[str],
+           weights: list[float] | None = None,
+           aggregate: str = "SUM", withscores: bool = False,
+           timeout: float = 12.0) -> dict:
+    """Ask for the union of the sorted sets at ``keys``,
+    following leader redirects like ``request`` — Redis ZUNION,
+    the read-only counterpart of ZUNIONSTORE. See
+    _zcombine_request."""
+    return _zcombine_request(node_addr, "zunion", keys, weights,
+                             aggregate, withscores, timeout)
+
+
+def zinter(node_addr: tuple[str, int], keys: list[str],
+           weights: list[float] | None = None,
+           aggregate: str = "SUM", withscores: bool = False,
+           timeout: float = 12.0) -> dict:
+    """Ask for the intersection of the sorted sets at ``keys``,
+    following leader redirects like ``request`` — Redis ZINTER,
+    the read-only counterpart of ZINTERSTORE. See
+    _zcombine_request."""
+    return _zcombine_request(node_addr, "zinter", keys, weights,
+                             aggregate, withscores, timeout)
+
+
+def _zcombine_request(node_addr: tuple[str, int], op: str,
+                      keys: list[str],
+                      weights: list[float] | None,
+                      aggregate: str, withscores: bool,
+                      timeout: float) -> dict:
+    """Ask for the union / intersection of the sorted sets at
+    ``keys``, combined exactly as the store forms combine:
+    scores multiplied by each source's weight (1 when no
+    weights are given) and combined by ``aggregate`` — SUM by
+    default, or MIN / MAX. One request serves the members
+    through the leader's ReadIndex path, so they reflect the
+    committed state as of one read index, exactly as
+    linearizable as a ``get``. The reply is the plain response
+    (``status`` ``ok`` with ``members`` — member names in score
+    order, or [member, score] pairs with withscores, an empty
+    list when nothing combines — plus the ``read_index`` /
+    ``read_term`` it was measured at). A missing source counts
+    as an empty set; at most 1000 source keys per call. A plain
+    string source, bad weights / aggregate / withscores, or a
+    non-finite combined score is a client error, not a list. An
+    empty key list never goes on the wire and returns the
+    server's error shape instead."""
+    if not keys:
+        return {"type": "client_response", "status": "error",
+                "error": f"{op} takes a list of 1-1000 keys"}
+    msg: dict = {"type": "client", "op": op, "keys": list(keys),
+                 "aggregate": aggregate, "withscores": withscores}
+    if weights is not None:
+        msg["weights"] = list(weights)
+    return request(node_addr, msg, timeout=timeout)
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -9453,6 +9573,33 @@ def main(argv: list[str] | None = None) -> int:
     p_zdiff.add_argument("--withscores", action="store_true",
                          help="print [member, score] pairs instead "
                               "of bare member names")
+    for _op, _help in (
+            ("zunion",
+             "print the union of the sorted sets at KEYS, in "
+             "score order, as JSON ([] when no source holds a "
+             "member; a missing source counts as an empty set)"),
+            ("zinter",
+             "print the intersection of the sorted sets at "
+             "KEYS — only members present in every source — in "
+             "score order, as JSON ([] when nothing is in every "
+             "source; a missing source counts as an empty set)")):
+        _p = sub.add_parser(_op, help=_help)
+        _p.add_argument("keys", nargs="+",
+                        help="source keys: k1 k2 ... "
+                             "(at most 1000 keys)")
+        _p.add_argument("--weights", nargs="+", type=float,
+                        default=None, metavar="WEIGHT",
+                        help="one weight per source key, "
+                             "multiplying its scores "
+                             "(default 1 each)")
+        _p.add_argument("--aggregate",
+                        choices=["SUM", "MIN", "MAX"],
+                        default="SUM",
+                        help="how to combine a member's scores "
+                             "across sources (default SUM)")
+        _p.add_argument("--withscores", action="store_true",
+                        help="print [member, score] pairs "
+                             "instead of bare member names")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -9732,7 +9879,7 @@ def main(argv: list[str] | None = None) -> int:
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
         msg["keys"] = args.keys
-    elif op == "zdiff":
+    elif op in ("zdiff", "zunion", "zinter"):
         msg["keys"] = args.keys
         msg["withscores"] = args.withscores
     elif op == "keys":
@@ -10136,7 +10283,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.match is not None:
             msg["match"] = args.match
         msg["count"] = args.count
-    if op in ("zunionstore", "zinterstore"):
+    if op in ("zunionstore", "zinterstore", "zunion", "zinter"):
         msg["keys"] = args.keys
         if args.weights is not None:
             if len(args.weights) != len(args.keys):
@@ -10454,7 +10601,7 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zrangestore"))
         elif op == "zdiffstore":
             print(resp.get("zdiffstore"))
-        elif op == "zdiff":
+        elif op in ("zdiff", "zunion", "zinter"):
             print(json.dumps(resp.get("members")))
         elif op == "mget":
             print(json.dumps(resp.get("values")))

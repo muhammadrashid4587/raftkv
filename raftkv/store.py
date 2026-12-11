@@ -7036,6 +7036,126 @@ class KVStore:
             return [[member, score] for member, score in ordered]
         return [member for member, _ in ordered]
 
+    def zunion(self, keys: list[str],
+               weights: list[float] | None = None,
+               aggregate: str = "SUM",
+               withscores: bool = False) -> list:
+        """The union of several sorted sets — Redis ZUNION, the
+        read-only counterpart of zunionstore. See _zcombine."""
+        return self._zcombine("zunion", keys, weights, aggregate,
+                              withscores)
+
+    def zinter(self, keys: list[str],
+               weights: list[float] | None = None,
+               aggregate: str = "SUM",
+               withscores: bool = False) -> list:
+        """The intersection of several sorted sets — Redis
+        ZINTER, the read-only counterpart of zinterstore. See
+        _zcombine."""
+        return self._zcombine("zinter", keys, weights, aggregate,
+                              withscores)
+
+    def _zcombine(self, op: str, keys: list[str],
+                  weights: list[float] | None,
+                  aggregate: str, withscores: bool) -> list:
+        """Combine several sorted sets without storing the
+        result, Redis ZUNION / ZINTER: every source contributes
+        its members with scores multiplied by its weight (1 when
+        no weights are given), and a member present in several
+        sources combines by ``aggregate`` — SUM by default, or
+        MIN / MAX, matched case-insensitively, exactly as
+        zunionstore / zinterstore combine. A union keeps a member
+        present in any source (its aggregate runs over the
+        sources that hold it); an intersection only one present
+        in every source. A missing source counts as an empty
+        set, so a union with one keeps the other sets whole and
+        an intersection with one is empty; one source alone is
+        that set with its scores weighted. Members come back in
+        the score order zrange reads, ties lexicographic, or as
+        [member, score] pairs with ``withscores``. Raises
+        TypeError when a source is not a sorted set, and
+        ValueError for a bad key list (not a list, empty, longer
+        than ZUNIONSTORE_MAX_KEYS, or holding a non-string), bad
+        weights (not one finite number per key; a bool is not
+        one), a bad aggregate, a non-bool withscores — all
+        checked before any source is looked up, so they error
+        even when every source is missing — or a combined score
+        that would not be finite, like a zunionstore overflow.
+        Pure read: no log entry, no state change."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > ZUNIONSTORE_MAX_KEYS
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                f"{op} keys must be a list of 1 to "
+                f"{ZUNIONSTORE_MAX_KEYS} strings")
+        if weights is None:
+            weights = [1.0] * len(keys)
+        elif (not isinstance(weights, list)
+              or len(weights) != len(keys)
+              or any(not isinstance(w, (int, float))
+                     or isinstance(w, bool)
+                     or not math.isfinite(w) for w in weights)):
+            raise ValueError(
+                f"{op} weights must be a list of one finite "
+                "weight per key")
+        weights = [float(w) for w in weights]
+        if (not isinstance(aggregate, str)
+                or aggregate.upper() not in ("SUM", "MIN", "MAX")):
+            raise ValueError(
+                f"{op} aggregate must be SUM, MIN, or MAX")
+        aggregate = aggregate.upper()
+        if not isinstance(withscores, bool):
+            raise ValueError(f"{op} withscores must be a bool")
+        sources: list[dict[str, float]] = []
+        for source in keys:
+            current = self._data.get(source)
+            if current is None:
+                sources.append({})
+                continue
+            if not is_zset(current):
+                raise TypeError(
+                    f"{op} failed: value of {source!r} is not "
+                    "a sorted set")
+            sources.append(_zset_members(current))
+        combined: dict[str, float] = {}
+        if op == "zunion":
+            for members, weight in zip(sources, weights):
+                for member, score in members.items():
+                    weighted = score * weight
+                    if member in combined:
+                        if aggregate == "SUM":
+                            combined[member] += weighted
+                        elif aggregate == "MIN":
+                            combined[member] = min(
+                                combined[member], weighted)
+                        else:
+                            combined[member] = max(
+                                combined[member], weighted)
+                    else:
+                        combined[member] = weighted
+        else:
+            for member in sources[0]:
+                weighted = [members[member] * weight
+                            for members, weight
+                            in zip(sources, weights)
+                            if member in members]
+                if len(weighted) != len(sources):
+                    continue
+                if aggregate == "SUM":
+                    combined[member] = sum(weighted)
+                elif aggregate == "MIN":
+                    combined[member] = min(weighted)
+                else:
+                    combined[member] = max(weighted)
+        if any(not math.isfinite(score)
+               for score in combined.values()):
+            raise ValueError(
+                f"{op} failed: combined score is not finite")
+        ordered = _zset_ordered(combined)
+        if withscores:
+            return [[member, score] for member, score in ordered]
+        return [member for member, _ in ordered]
+
     def zrangebylex(self, key: str, min_name, max_name,
                     offset: int = 0,
                     count: int | None = None) -> list:

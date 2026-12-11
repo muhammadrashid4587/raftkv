@@ -6049,8 +6049,51 @@ entries left in `log.jsonl` are dropped by their index on reload.
   a zrank: the rank is counted over the whole blob, so a rank
   in a large set reads the blob whole — there is no index over
   members.
+  Since v0.110.0 the read-only half is complete:
+  `zunion key [key ...] [--weights w ...] [--aggregate SUM|MIN|MAX]
+  [--withscores]` and `zinter` the same way (`zunion` / `zinter`
+  on the CLI, or the `zunion` / `zinter` client ops on the wire)
+  answer the union / intersection of the sources without storing
+  it — Redis ZUNION / ZINTER, the non-store counterparts of
+  zunionstore / zinterstore, mirroring the read-only ZDIFF.
+  Scores are multiplied by each source's weight (1 by default)
+  and combined by AGGREGATE — SUM by default, or MIN / MAX,
+  case-insensitive — exactly as the store forms combine: a union
+  keeps a member present in any source, its aggregate running
+  over the sources that hold it, an intersection only one present
+  in every source. Members come back in score order, ties
+  lexicographic, or as [member, score] pairs with WITHSCORES. A
+  missing source counts as an empty set, so a union with one
+  keeps the other sets whole and an intersection with one is
+  empty; one source alone is itself, weighted. Both are pure
+  reads: no log entry, no state change, no watch event — they
+  ride the same ReadIndex/lease path as a `get`, so the members
+  reflect the committed state as of the read index the reply
+  names, exactly as linearizable, a session read carries the
+  same watermark a get would, and a stale zunion is served from
+  a follower lease exactly like a stale `get`. A plain-string
+  source is a client error, not a list; bad keys (at most 1000
+  sources, the same cap as a zunionstore), weights (one finite
+  number per key), aggregate, or withscores are client errors
+  checked before any source is looked up, and a combined score
+  that would not be finite is an error, like a zunionstore
+  overflow, never an infinity in the reply. `Session.zunion` /
+  `Session.zinter`, `client.zunion` / `client.zinter`, and
+  `zunion` / `zinter` on the CLI expose them; like the other
+  sorted-set reads they are not pipeline ops.
+  `tests/test_sorted_set.py` proves it: union and intersection
+  with SUM / MIN / MAX, weights, and WITHSCORES in the store, at
+  the wire, and on every node's state machine once replicated,
+  the missing-source and single-source cases, WRONGTYPE on a
+  string source at the wire and in the store, bad keys /
+  weights / aggregate / withscores rejected, overflow rejected,
+  session read-your-writes, a stale follower-lease read, and
+  the CLI end to end. The honest limit is the same growth as a
+  zunionstore: the combination is computed from the whole
+  blobs, so a union over large sets reads the blobs whole —
+  there is no index over members.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: read-only ZUNION / ZINTER, the
-  non-store forms of the existing zunionstore / zinterstore,
-  mirroring the read-only ZDIFF.
+  by the next run — candidate: ZINTERCARD, the cardinality of
+  an intersection with an optional LIMIT, the counting
+  counterpart of the read-only ZINTER.
