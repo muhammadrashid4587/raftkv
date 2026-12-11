@@ -3877,36 +3877,99 @@ class RaftNode:
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "zrange":
-            # The members of a sorted set in a score-order range:
-            # the members from ``start`` to ``stop`` inclusive, in
-            # score order — score first, member name second — Redis
-            # ZRANGE. It rides the same ReadIndex/lease path as a
-            # ``get`` — one leadership confirmation, one apply
-            # wait — so the members reflect the committed state as
-            # of the read index it names, exactly as linearizable,
-            # and a session read carries the same watermark a get
-            # would. A string key is a client error, not a list:
-            # the payload carries its own "status": "error" (see
-            # _serve_read), like hget's wrongtype. The bounds must
-            # be integers (a bool is not one) — negative counts
-            # back from the end, out-of-range bounds are clamped
-            # at serve time — and ``withscores`` must be a bool
-            # when one is given, so a malformed range is a client
-            # error, not a list of nonsense; the store validates
-            # the bounds itself too, so a hand-built request is
-            # an error there as well.
-            start = msg.get("start", 0)
-            stop = msg.get("stop", -1)
+            # The members of a sorted set in a range, Redis's
+            # unified ZRANGE: by rank by default (``start`` /
+            # ``stop`` indexes into score order — score first,
+            # member name second), by score with ``by`` SCORE /
+            # BYSCORE (score bounds, numbers or Redis bound
+            # strings), or by lex with ``by`` LEX / BYLEX (Redis
+            # lex bound strings). ``rev`` reads in reverse and,
+            # like Redis, swaps the bound order for score / lex
+            # (max first); ``offset`` / ``count`` are LIMIT,
+            # legal only by score or lex; ``withscores`` rides
+            # [member, score] pairs, never by lex. Bounds left
+            # out mean the whole range in the order read (rank
+            # 0..-1, score -inf..+inf, lex "-".."+", swapped
+            # under REV). It rides the same ReadIndex/lease path
+            # as a ``get`` — one leadership confirmation, one
+            # apply wait — so the members reflect the committed
+            # state as of the read index it names, exactly as
+            # linearizable, a session read carries the same
+            # watermark a get would, and a stale zrange is served
+            # from a follower lease exactly like a stale ``get``.
+            # A string key is a client error, not a list: the
+            # payload carries its own "status": "error" (see
+            # _serve_read), like hget's wrongtype. The option
+            # shapes are checked here so a malformed range is a
+            # client error, not a list of nonsense; the store
+            # validates everything itself too (bound parsing
+            # included), so a hand-built request is an error
+            # there as well.
+            by = msg.get("by", "RANK")
+            if not isinstance(by, str) or by.upper() not in (
+                    "RANK", "SCORE", "LEX", "BYSCORE", "BYLEX"):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange by must be RANK, SCORE, "
+                                 "or LEX"}
+            by = {"BYSCORE": "SCORE", "BYLEX": "LEX"}.get(
+                by.upper(), by.upper())
+            rev = msg.get("rev", False)
+            if not isinstance(rev, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange rev must be a bool"}
             withscores = msg.get("withscores", False)
-            if (not isinstance(start, int) or isinstance(start, bool)
+            if not isinstance(withscores, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange withscores must be a bool"}
+            offset = msg.get("offset")
+            count = msg.get("count")
+            if offset is not None and (
+                    not isinstance(offset, int)
+                    or isinstance(offset, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange offset must be an integer"}
+            if count is not None and (
+                    not isinstance(count, int)
+                    or isinstance(count, bool)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange count must be an integer"}
+            if by == "RANK" and (offset is not None
+                                 or count is not None):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange LIMIT is only valid with "
+                                 "BYSCORE or BYLEX"}
+            if by == "LEX" and withscores:
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange WITHSCORES is not valid "
+                                 "with BYLEX"}
+            defaults = {"RANK": (0, -1),
+                        "SCORE": (("-inf", "+inf") if not rev
+                                  else ("+inf", "-inf")),
+                        "LEX": (("-", "+") if not rev
+                                else ("+", "-"))}[by]
+            start = msg.get("start", defaults[0])
+            stop = msg.get("stop", defaults[1])
+            if by == "RANK" and (
+                    not isinstance(start, int)
+                    or isinstance(start, bool)
                     or not isinstance(stop, int)
                     or isinstance(stop, bool)):
                 return {"type": "client_response", "status": "error",
                         "error": "zrange start and stop must be "
                                  "integers"}
-            if not isinstance(withscores, bool):
+            if by == "SCORE" and any(
+                    isinstance(b, bool)
+                    or not isinstance(b, (str, int, float))
+                    for b in (start, stop)):
                 return {"type": "client_response", "status": "error",
-                        "error": "zrange withscores must be a bool"}
+                        "error": "zrange BYSCORE bounds must be "
+                                 "numbers or strings"}
+            if by == "LEX" and any(
+                    not isinstance(b, str)
+                    for b in (start, stop)):
+                return {"type": "client_response", "status": "error",
+                        "error": "zrange BYLEX bounds must be "
+                                 "strings"}
             min_index, session_term, error = self._parse_read_params(msg)
             if error is not None:
                 return error
@@ -3914,6 +3977,10 @@ class RaftNode:
                                     zrange_start=start,
                                     zrange_stop=stop,
                                     zrange_withscores=withscores,
+                                    zrange_by=by,
+                                    zrange_rev=rev,
+                                    zrange_offset=offset,
+                                    zrange_count=count,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -7427,9 +7494,13 @@ class RaftNode:
                     hscan_match: str | None = None,
                     hscan_count: int = 10,
                     zrange_key: str | None = None,
-                    zrange_start: int = 0,
-                    zrange_stop: int = -1,
+                    zrange_start=0,
+                    zrange_stop=-1,
                     zrange_withscores: bool = False,
+                    zrange_by: str = "RANK",
+                    zrange_rev: bool = False,
+                    zrange_offset: int | None = None,
+                    zrange_count: int | None = None,
                     zscore_key: str | None = None,
                     zscore_member: str | None = None,
                     zcard_key: str | None = None,
@@ -7613,16 +7684,22 @@ class RaftNode:
         ``cursor`` — the offset to resume from, 0 when the scan
         is done — and ``pairs``, the page in sorted field order.
         ``zrange_key`` serves the members of a sorted set in a
-        range instead — the members from ``zrange_start`` to
-        ``zrange_stop`` inclusive, in score order — score first,
-        member name second — Redis ZRANGE — read off the applied
-        state machine the same way, so it is exactly as
-        linearizable as a ``get``; a plain string value is a
-        client error, not a list, and a bad bound is one too.
-        Negative bounds count back from the end and out-of-range
-        bounds are clamped, like a getrange. The reply carries
+        range instead — Redis's unified ZRANGE: by rank by
+        default (``zrange_start`` / ``zrange_stop`` indexes into
+        score order — score first, member name second —
+        negative counting back from the end, out-of-range
+        bounds clamped, like a getrange), by score with
+        ``zrange_by`` SCORE, or by lex with LEX, ``zrange_rev``
+        reading in reverse (bound order swapped for score /
+        lex, like Redis) and ``zrange_offset`` /
+        ``zrange_count`` capping the page like LIMIT, legal
+        only by score or lex — read off the applied state
+        machine the same way, so it is exactly as linearizable
+        as a ``get``, stale lease reads included; a plain
+        string value is a client error, not a list, and a bad
+        bound or option is one too. The reply carries
         ``members`` — the member names, or the [member, score]
-        pairs when ``zrange_withscores`` is set.
+        pairs when ``zrange_withscores`` is set (never by lex).
         ``zscore_key`` serves one member's score instead — the
         score of ``zscore_member`` in the sorted set at that key,
         None for a missing key or a missing member, Redis ZSCORE
@@ -8156,20 +8233,22 @@ class RaftNode:
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if zrange_key is not None:
-                # The members of a sorted set in a range: the
-                # members from start to stop inclusive, in score
-                # order — score first, member name second — or
-                # the [member, score] pairs with withscores,
-                # Redis ZRANGE — with the same wrongtype rule as
-                # hscan: a plain string value is a client error,
-                # not a list, carried the same way, overriding
-                # the "ok" in the response literal. A bad bound
-                # is the same kind of error, from the store's
-                # own validation.
+                # The members of a sorted set in a range,
+                # Redis's unified ZRANGE: by rank, score, or
+                # lex, reversed under rev, capped by the LIMIT
+                # offset / count, or the [member, score] pairs
+                # with withscores — with the same wrongtype rule
+                # as hscan: a plain string value is a client
+                # error, not a list, carried the same way,
+                # overriding the "ok" in the response literal.
+                # A bad bound or option is the same kind of
+                # error, from the store's own validation.
                 try:
                     return {"members": self.sm.zrange(
                         zrange_key, zrange_start, zrange_stop,
-                        zrange_withscores)}
+                        zrange_withscores, by=zrange_by,
+                        rev=zrange_rev, offset=zrange_offset,
+                        count=zrange_count)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if zdiff_keys is not None:

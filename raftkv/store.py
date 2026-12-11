@@ -6568,31 +6568,90 @@ class KVStore:
                 "sorted set")
         return len(_zset_members(value))
 
-    def zrange(self, key: str, start: int, stop: int,
-               withscores: bool = False) -> list:
-        """The members of the sorted set at ``key`` from ``start``
-        to ``stop`` inclusive, in score order — score first,
+    def zrange(self, key: str, start=0, stop=-1,
+               withscores: bool = False, by: str = "RANK",
+               rev: bool = False, offset: int | None = None,
+               count: int | None = None) -> list:
+        """The members of the sorted set at ``key`` in a range,
+        Redis's unified ZRANGE: by rank by default (``start`` /
+        ``stop`` are indexes into score order — score first,
         member name second, so ties break lexicographically —
-        Redis ZRANGE. A negative index counts back from the end
-        of the set (-1 is the highest-scored member), and an
-        index past either end is clamped to the set — so a range
-        past the end, or with start past stop, is [] rather than
-        an error, like a getrange with start past end. A missing
-        key holds no members, so any range of it is []. With
-        ``withscores`` each member rides along with its score as
-        a [member, score] pair, like Redis's WITHSCORES, instead
-        of a bare member. Raises TypeError when the value is not
-        a sorted set, like zscore on a plain string, and
-        ValueError for a bad bound: both must be integers (a bool
-        is not one) — the bounds are checked before the key is
-        looked up, so a bad bound is an error even on a missing
-        key, like xrange parsing its bounds first. Pure read: no
-        log entry, no state change."""
-        if (not isinstance(start, int) or isinstance(start, bool)
-                or not isinstance(stop, int)
-                or isinstance(stop, bool)):
+        negative counting back from the end, out-of-range bounds
+        clamped, like a getrange), by score with ``by="SCORE"``
+        (``start`` / ``stop`` are score bounds, numbers or Redis
+        bound strings: "-inf" / "+inf" for the ends, "(N" for an
+        exclusive bound, like a zrangebyscore), or by lex with
+        ``by="LEX"`` (``start`` / ``stop`` are Redis lex bound
+        strings: "-" / "+" for the ends, "[name" inclusive,
+        "(name" exclusive, like a zrangebylex; ``by`` also
+        accepts the Redis spellings "BYSCORE" / "BYLEX", any
+        case). ``rev`` reads the range in reverse order —
+        highest score first by rank or score, highest name
+        first by lex — and, like Redis, swaps which bound is
+        which: with ``rev`` a score range rides (max, min) and
+        a lex range ("+", "-") ends first, while a rank range
+        indexes into the reversed order, exactly like a
+        zrevrange. ``offset`` / ``count`` are Redis's LIMIT,
+        counted into the selected members in the order they are
+        read (so a REV LIMIT takes the highest first): a
+        negative offset counts as 0, a negative count means no
+        cap, and LIMIT is only legal by score or lex, like
+        Redis. With ``withscores`` each member rides along with
+        its score as a [member, score] pair — legal by rank or
+        score, never by lex, like Redis. A missing key holds no
+        members, so any range of it is [], and a range matching
+        nothing is [] rather than an error. Raises TypeError
+        when the value is not a sorted set, like zscore on a
+        plain string, and ValueError for a bad ``by``, a
+        non-bool ``rev`` / ``withscores``, a bad bound, a bad
+        limit, LIMIT by rank, or WITHSCORES by lex — all
+        checked before the key is looked up, so a bad range is
+        an error even on a missing key, like a zrangebyscore.
+        Pure read: no log entry, no state change."""
+        if not isinstance(by, str) or by.upper() not in (
+                "RANK", "SCORE", "LEX", "BYSCORE", "BYLEX"):
             raise ValueError(
-                "zrange start and stop must be integers")
+                "zrange by must be RANK, SCORE, or LEX")
+        by = {"BYSCORE": "SCORE", "BYLEX": "LEX"}.get(
+            by.upper(), by.upper())
+        if not isinstance(rev, bool):
+            raise ValueError("zrange rev must be a bool")
+        if not isinstance(withscores, bool):
+            raise ValueError("zrange withscores must be a bool")
+        if offset is not None and (
+                not isinstance(offset, int)
+                or isinstance(offset, bool)):
+            raise ValueError("zrange offset must be an integer")
+        if count is not None and (
+                not isinstance(count, int)
+                or isinstance(count, bool)):
+            raise ValueError("zrange count must be an integer")
+        if by == "RANK" and (offset is not None
+                             or count is not None):
+            raise ValueError(
+                "zrange LIMIT is only valid with BYSCORE or "
+                "BYLEX")
+        if by == "LEX" and withscores:
+            raise ValueError(
+                "zrange WITHSCORES is not valid with BYLEX")
+        if by == "RANK":
+            if (not isinstance(start, int)
+                    or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                raise ValueError(
+                    "zrange start and stop must be integers")
+        elif by == "SCORE":
+            # Redis order: (min, max), or (max, min) with REV.
+            low_raw, high_raw = ((stop, start) if rev
+                                 else (start, stop))
+            low, low_exclusive = _parse_zscore_bound(low_raw)
+            high, high_exclusive = _parse_zscore_bound(high_raw)
+        else:
+            low_raw, high_raw = ((stop, start) if rev
+                                 else (start, stop))
+            low, low_exclusive = _parse_zlex_bound(low_raw)
+            high, high_exclusive = _parse_zlex_bound(high_raw)
         value = self._data.get(key)
         if value is None:
             return []
@@ -6600,24 +6659,56 @@ class KVStore:
             raise TypeError(
                 f"zrange failed: value of {key!r} is not a "
                 "sorted set")
-        ordered = _zset_ordered(_zset_members(value))
-        n = len(ordered)
-        if start < 0:
-            start += n
-        if stop < 0:
-            stop += n
-        if start < 0:
-            start = 0
-        if stop < 0:
-            stop = 0
-        if stop >= n:
-            stop = n - 1
-        if start > stop or n == 0:
-            return []
-        page = ordered[start:stop + 1]
+        members = _zset_members(value)
+        if by == "LEX":
+            names = _zset_in_lex_range(
+                sorted(members), low, low_exclusive,
+                high, high_exclusive)
+            if rev:
+                names.reverse()
+            page_names = self._zrange_limit(names, offset, count)
+            return page_names
+        ordered = _zset_ordered(members)
+        if by == "SCORE":
+            selected = _zset_in_score_range(
+                ordered, low, low_exclusive,
+                high, high_exclusive)
+            if rev:
+                selected.reverse()
+            page = self._zrange_limit(selected, offset, count)
+        else:
+            if rev:
+                ordered.reverse()
+            n = len(ordered)
+            lo, hi = start, stop
+            if lo < 0:
+                lo += n
+            if hi < 0:
+                hi += n
+            if lo < 0:
+                lo = 0
+            if hi < 0:
+                hi = 0
+            if hi >= n:
+                hi = n - 1
+            if lo > hi or n == 0:
+                return []
+            page = ordered[lo:hi + 1]
         if withscores:
             return [[member, score] for member, score in page]
         return [member for member, _ in page]
+
+    @staticmethod
+    def _zrange_limit(selected: list, offset: int | None,
+                      count: int | None) -> list:
+        """One LIMIT page of ``selected``: ``offset`` counts
+        into it (None or negative counts as 0) and ``count``
+        caps it (None or negative means no cap), like a
+        zrangebyscore LIMIT."""
+        start = 0 if offset is None or offset < 0 else offset
+        if count is None or count < 0:
+            return selected[start:]
+        return selected[start:start + count]
 
     def zrank(self, key: str, member: str) -> int | None:
         """The 0-based rank of ``member`` in the sorted set at

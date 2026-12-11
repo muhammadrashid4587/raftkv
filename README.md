@@ -5479,6 +5479,25 @@ entries left in `log.jsonl` are dropped by their index on reload.
   WRONGTYPE at the wire and in the store, bad keys rejected,
   replication to every node, session read-your-writes, and the
   CLI end to end.
+- **Unified ZRANGE (BYSCORE / BYLEX / REV / LIMIT /
+  WITHSCORES)** — done in v0.108.0: `zrange key [start] [stop]
+  [--byscore | --bylex] [--rev] [--limit offset count]
+  [--withscores]` is Redis's one range command over the sorted
+  set — by rank by default, by score or lex with the flags,
+  REV reading in reverse with the bound order swapped for
+  score / lex like Redis, LIMIT only by score / lex, and
+  WITHSCORES never by lex. It is a pure read through the
+  ReadIndex/lease path, like a `get`, with the same session
+  watermark, and `Session.zrange` / `client.zrange` / `zrange`
+  on the CLI expose it; the older zrangebyscore / zrangebylex /
+  zrevrange spellings keep working unchanged.
+  `tests/test_sorted_set.py` proves it: rank REV, BYSCORE and
+  BYLEX with exclusive bounds, REV bound order, LIMIT into the
+  order read, WITHSCORES, omitted bounds meaning the whole
+  range, missing key, WRONGTYPE at the wire and in the store,
+  bad options rejected (LIMIT by rank, WITHSCORES by lex),
+  replication to every node, session read-your-writes, a stale
+  follower-lease read, and the CLI end to end.
 - **Sorted sets (ZADD / ZRANGE / ZSCORE / ZCARD)** — since v0.95.0
   `zadd key member score [member score ...]` (`zadd` on the CLI, or
   the `zadd` client op on the wire) adds members with scores to the
@@ -5931,7 +5950,62 @@ entries left in `log.jsonl` are dropped by their index on reload.
   limit is the same growth as a zunionstore: the difference is
   computed from the whole blobs, so a difference over large
   sets reads the blobs whole — there is no index over members.
+  Since v0.108.0 the sorted-set surface has Redis's unified
+  range read too: `zrange key [start] [stop] [--byscore |
+  --bylex] [--rev] [--limit offset count] [--withscores]`
+  (`zrange` on the CLI, or the `zrange` client op on the wire
+  with `by` RANK / SCORE / LEX — BYSCORE / BYLEX accepted —
+  `rev`, `offset`, `count`) reads one sorted set by rank by
+  default (indexes into score order, negative counting back
+  from the end, clamped like a getrange), by score with
+  BYSCORE (numbers or Redis bound strings, "(N" exclusive,
+  like a zrangebyscore), or by lex with BYLEX (Redis lex bound
+  strings, like a zrangebylex). REV reads in reverse —
+  highest score first by rank or score, highest name first by
+  lex — and, like Redis, swaps which bound is which for score
+  and lex, so a REV score range rides (max, min) and a REV lex
+  range ("+", "-") ends first, while a REV rank range indexes
+  into the reversed order exactly like a zrevrange; that bound
+  swap is deliberately unlike this store's zrangestore, whose
+  min / max keep their low / high meaning under REV, because
+  ZRANGE's start / stop are positional in Redis and the swap
+  is the documented meaning of the command. LIMIT rides as
+  offset / count counted into the selected members in the
+  order they are read, so a REV LIMIT takes the highest
+  first, a negative offset counts as 0 and a negative count
+  means no cap — and LIMIT is only legal with BYSCORE or
+  BYLEX, WITHSCORES only by rank or score, both like Redis,
+  rejected as client errors rather than silently ignored.
+  Bounds left out mean the whole range in the order read
+  (rank 0..-1, score -inf..+inf, lex "-".."+", swapped under
+  REV), a missing key answers an empty list in every mode,
+  and a plain-string key is a client error, not a list. It is
+  a pure read: no log entry, no state change, no watch event
+  — it rides the same ReadIndex/lease path as a `get`, so the
+  members reflect the committed state as of the read index it
+  names, exactly as linearizable, a session read carries the
+  same watermark a get would, and a stale unified zrange is
+  served from a follower lease exactly like a stale `get`.
+  `Session.zrange`, `client.zrange`, and `zrange` on the CLI
+  expose it, and the older zrangebyscore / zrevrangebyscore /
+  zrangebylex / zrevrangebylex / zrevrange spellings keep
+  working unchanged — the unified form is one more spelling
+  of the same reads, not a replacement. `tests/
+  test_sorted_set.py` proves it: rank REV with WITHSCORES,
+  BYSCORE with an exclusive bound and WITHSCORES, REV score
+  bound order with LIMIT into the reversed order, BYLEX and
+  REV BYLEX with LIMIT, omitted bounds, a missing key in every
+  mode, WRONGTYPE on a string key at the wire and in the
+  store, bad options rejected (a bad `by`, a non-bool REV,
+  LIMIT by rank, WITHSCORES by lex, bad bounds and limits,
+  checked before the lookup so they error on a missing key
+  too), replication to every node, session read-your-writes,
+  a stale follower-lease read, and the CLI end to end. The
+  honest limit is the same growth as a zrangebyscore: the
+  range is computed from the whole blob, so a range over a
+  large set reads the blob whole — there is no index over
+  members.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: the unified ZRANGE with BYSCORE
-  / BYLEX / REV / LIMIT / WITHSCORES.
+  by the next run — candidate: ZREVRANK, with ZRANK's
+  WITHSCORE option.

@@ -2749,20 +2749,32 @@ class Session:
         return self._write({"type": "client", "op": "zpopmax",
                             "key": key, "count": count})
 
-    def zrange(self, key: str, start: int = 0, stop: int = -1,
-               withscores: bool = False) -> dict:
-        """Ask for the members of the sorted set at ``key`` from
-        ``start`` to ``stop`` inclusive, in score order — score
-        first, member name second — Redis ZRANGE: an empty list
-        when the key does not exist or the range is empty, and a
-        client error — not a list — when the key holds a plain
-        string. With ``withscores`` each member rides along with
-        its score as a [member, score] pair. It rides the same
-        ReadIndex path as ``get``, so it carries the same session
-        watermark and advances the read watermark from the reply's
-        ``read_index`` exactly the same way: a range queried
-        after your own write shows the members that write added,
-        and a later read never goes backwards past it."""
+    def zrange(self, key: str, start=None, stop=None,
+               withscores: bool = False, by: str = "RANK",
+               rev: bool = False, offset: int | None = None,
+               count: int | None = None) -> dict:
+        """Ask for the members of the sorted set at ``key`` in a
+        range, Redis's unified ZRANGE: by rank by default
+        (``start`` / ``stop`` indexes into score order — score
+        first, member name second — negative counting back
+        from the end), by score with ``by="SCORE"`` (or
+        "BYSCORE"; score bounds, numbers or Redis bound
+        strings), or by lex with ``by="LEX"`` (or "BYLEX"; lex
+        bound strings). ``rev`` reads in reverse and swaps the
+        bound order for score / lex, like Redis (max first);
+        ``offset`` / ``count`` are LIMIT, legal only by score
+        or lex; ``withscores`` rides [member, score] pairs,
+        never by lex. Bounds left out mean the whole range in
+        the order read. An empty list when the key does not
+        exist or the range matches nothing, and a client error
+        — not a list — when the key holds a plain string or
+        the options are malformed. It rides the same ReadIndex
+        path as ``get``, so it carries the same session
+        watermark and advances the read watermark from the
+        reply's ``read_index`` exactly the same way: a range
+        queried after your own write shows the members that
+        write added, and a later read never goes backwards
+        past it."""
         if self.last_read_index > self.last_write_index:
             min_index = self.last_read_index
             term = self.last_read_term
@@ -2770,11 +2782,19 @@ class Session:
             min_index = self.last_write_index
             term = self.last_write_term
         msg: dict = {"type": "client", "op": "zrange", "key": key,
-                     "start": start, "stop": stop,
-                     "withscores": withscores,
+                     "withscores": withscores, "by": by,
+                     "rev": rev,
                      "client_id": self.client_id,
                      "min_commit_index": min_index,
                      "session_term": term}
+        if start is not None:
+            msg["start"] = start
+        if stop is not None:
+            msg["stop"] = stop
+        if offset is not None:
+            msg["offset"] = offset
+        if count is not None:
+            msg["count"] = count
         resp = request(self.node_addr, msg, pool=self._pooled)
         if (resp.get("status") == "ok"
                 and resp.get("read_index") is not None):
@@ -7015,12 +7035,21 @@ def zpopmax(node_addr: tuple[str, int], key: str, count: int = 1,
                    timeout=timeout)
 
 
-def zrange(node_addr: tuple[str, int], key: str, start: int = 0,
-           stop: int = -1, withscores: bool = False,
+def zrange(node_addr: tuple[str, int], key: str, start=None,
+           stop=None, withscores: bool = False, by: str = "RANK",
+           rev: bool = False, offset: int | None = None,
+           count: int | None = None,
            timeout: float = 12.0) -> dict:
-    """Ask for the members of the sorted set at ``key`` from
-    ``start`` to ``stop`` inclusive, in score order, following
-    leader redirects like ``request`` — Redis ZRANGE.
+    """Ask for the members of the sorted set at ``key`` in a
+    range, following leader redirects like ``request`` —
+    Redis's unified ZRANGE: by rank by default (``start`` /
+    ``stop`` indexes into score order), by score with
+    ``by="SCORE"``, or by lex with ``by="LEX"``; ``rev`` reads
+    in reverse (bound order swapped for score / lex, like
+    Redis), ``offset`` / ``count`` are LIMIT (score / lex
+    only), and ``withscores`` rides [member, score] pairs
+    (never by lex). Bounds left out mean the whole range in
+    the order read.
 
     One request serves the members through the leader's ReadIndex
     path, so it reflects the committed state as of one read index,
@@ -7031,11 +7060,17 @@ def zrange(node_addr: tuple[str, int], key: str, start: int = 0,
     empty — plus the ``read_index`` / ``read_term`` it was
     measured at). A plain string value is a client error, not a
     list."""
-    return request(node_addr, {"type": "client", "op": "zrange",
-                               "key": key, "start": start,
-                               "stop": stop,
-                               "withscores": withscores},
-                   timeout=timeout)
+    msg: dict = {"type": "client", "op": "zrange", "key": key,
+                 "withscores": withscores, "by": by, "rev": rev}
+    if start is not None:
+        msg["start"] = start
+    if stop is not None:
+        msg["stop"] = stop
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
 
 
 def zrevrange(node_addr: tuple[str, int], key: str, start: int = 0,
@@ -8968,19 +9003,45 @@ def main(argv: list[str] | None = None) -> int:
                         help="id of this write within the client session")
     p_zrange = sub.add_parser(
         "zrange",
-        help="print the members of the sorted set at key from start "
-             "to stop inclusive, in score order, as JSON ([] when "
-             "the key does not exist or the range is empty)")
+        help="print the members of the sorted set at key in a "
+             "range as JSON ([] when the key does not exist or "
+             "the range is empty): by rank by default (start / "
+             "stop indexes into score order), --byscore for a "
+             "score range, --bylex for a lex range, --rev to "
+             "read in reverse (bounds then ride max first, "
+             "like Redis), --limit OFFSET COUNT with --byscore "
+             "/ --bylex, --withscores for [member, score] pairs "
+             "(not with --bylex); bounds left out mean the "
+             "whole range")
     p_zrange.add_argument("key")
-    p_zrange.add_argument("start", type=int, nargs="?", default=0,
-                          help="first index, 0-based, negative counts "
-                               "back from the end (default 0)")
-    p_zrange.add_argument("stop", type=int, nargs="?", default=-1,
-                          help="last index inclusive, 0-based, negative "
-                               "counts back from the end (default -1)")
+    p_zrange.add_argument("start", nargs="?", default=None,
+                          help="first bound: a rank index "
+                               "(negative counts back from the "
+                               "end), a score bound with "
+                               "--byscore (\"-inf\", \"(N\" "
+                               "excludes N), or a lex bound "
+                               "with --bylex (\"-\", \"[name\", "
+                               "\"(name\" excludes it); with "
+                               "--rev it is the high bound")
+    p_zrange.add_argument("stop", nargs="?", default=None,
+                          help="last bound, same forms as start; "
+                               "with --rev it is the low bound")
+    p_zrange.add_argument("--byscore", action="store_true",
+                          help="start / stop are score bounds")
+    p_zrange.add_argument("--bylex", action="store_true",
+                          help="start / stop are lex bounds")
+    p_zrange.add_argument("--rev", action="store_true",
+                          help="read in reverse order")
+    p_zrange.add_argument("--limit", nargs=2, type=int,
+                          metavar=("OFFSET", "COUNT"),
+                          help="return at most COUNT members "
+                               "starting at OFFSET (a negative "
+                               "COUNT means no cap); only with "
+                               "--byscore / --bylex")
     p_zrange.add_argument("--withscores", action="store_true",
                           help="print [member, score] pairs instead of "
-                               "bare member names")
+                               "bare member names (not with "
+                               "--bylex)")
     p_zrevrange = sub.add_parser(
         "zrevrange",
         help="print the members of the sorted set at key from start "
@@ -9469,7 +9530,20 @@ def main(argv: list[str] | None = None) -> int:
     p_ms.add_argument("--json", action="store_true",
                       help="print the membership object as JSON "
                            "instead of the human-readable summary")
+    # A zrange score bound of "-inf" (or "-infinity") looks like
+    # an option to argparse, which would reject the exact bound
+    # Redis spells that way: swap it for a placeholder no shell
+    # argv can contain, parse, then swap it back below.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "zrange" in argv:
+        argv = ["\x00-inf" if tok in ("-inf", "-infinity")
+                else tok for tok in argv]
     args = parser.parse_args(argv)
+    if getattr(args, "op", None) == "zrange":
+        for field in ("start", "stop"):
+            raw = getattr(args, field, None)
+            if isinstance(raw, str) and raw.startswith("\x00-"):
+                setattr(args, field, raw[1:])
     # Subcommand names keep their hyphens (add-server), but the wire
     # protocol and the server use underscores (add_server): normalize
     # once here so every branch below can compare against the
@@ -9899,9 +9973,34 @@ def main(argv: list[str] | None = None) -> int:
             pairs.append([args.pairs[i], score])
         msg["pairs"] = pairs
     if op == "zrange":
-        msg["start"] = args.start
-        msg["stop"] = args.stop
+        if args.byscore and args.bylex:
+            parser.error("zrange takes at most one of --byscore "
+                         "and --bylex")
+        by = ("SCORE" if args.byscore
+              else "LEX" if args.bylex else "RANK")
+        msg["by"] = by
+        msg["rev"] = args.rev
         msg["withscores"] = args.withscores
+        if by == "RANK":
+            for field, raw, fallback in (
+                    ("start", args.start, 0),
+                    ("stop", args.stop, -1)):
+                if raw is None:
+                    msg[field] = fallback
+                else:
+                    try:
+                        msg[field] = int(raw)
+                    except ValueError:
+                        parser.error(
+                            f"zrange {field} must be an integer "
+                            f"rank: {raw!r}")
+        else:
+            if args.start is not None:
+                msg["start"] = args.start
+            if args.stop is not None:
+                msg["stop"] = args.stop
+        if args.limit is not None:
+            msg["offset"], msg["count"] = args.limit
     if op == "zrevrange":
         msg["start"] = args.start
         msg["stop"] = args.stop

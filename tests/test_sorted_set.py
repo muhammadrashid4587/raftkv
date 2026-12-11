@@ -34,7 +34,9 @@ None where a member is not in the set. A zrangebylex reads the
 members whose names fall in [min, max] — "-" / "+" for the ends,
 "[name" for an inclusive bound, "(name" for an exclusive one —
 in lexicographic order, with a LIMIT riding as offset / count.
-A zremrangebyscore deletes the
+A unified zrange reads the same set by rank, by score
+(BYSCORE), or by lex (BYLEX), reversed under REV and capped by
+LIMIT, with WITHSCORES by rank or score. A zremrangebyscore deletes the
 members whose scores fall in [min, max] and answers how many it
 removed; a zremrangebyrank deletes the members from start to
 stop inclusive, in score order, with the same negative-index and
@@ -90,11 +92,19 @@ def zadd(addr, key="board", pairs=None, client_id=None,
     return client_request(addr, msg)
 
 
-def zrange(addr, key="board", start=0, stop=-1, withscores=False):
-    return client_request(addr, {"type": "client", "op": "zrange",
-                                 "key": key, "start": start,
-                                 "stop": stop,
-                                 "withscores": withscores})
+def zrange(addr, key="board", start=0, stop=-1, withscores=False,
+           by=None, rev=None, offset=None, count=None):
+    msg = {"type": "client", "op": "zrange", "key": key,
+           "start": start, "stop": stop, "withscores": withscores}
+    if by is not None:
+        msg["by"] = by
+    if rev is not None:
+        msg["rev"] = rev
+    if offset is not None:
+        msg["offset"] = offset
+    if count is not None:
+        msg["count"] = count
+    return client_request(addr, msg)
 
 
 def zscore(addr, key="board", member="alice"):
@@ -476,6 +486,97 @@ class TestSortedSetStore(unittest.TestCase):
         for start, stop in ((0.5, -1), (0, "x"), (True, -1)):
             with self.assertRaises(ValueError):
                 store.zrange("b", start, stop)
+
+    def test_zrange_unified_byscore_bylex_rev_limit(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 2.0], ["dan", 3.0]]})
+        # REV by rank indexes into the reversed order.
+        self.assertEqual(store.zrange("b", 0, 1, rev=True),
+                         ["dan", "carol"])
+        self.assertEqual(
+            store.zrange("b", 0, -1, rev=True, withscores=True),
+            [["dan", 3.0], ["carol", 2.0], ["bob", 2.0],
+             ["alice", 1.0]])
+        # BYSCORE: (min, max) ascending, exclusive bound, LIMIT,
+        # WITHSCORES; the Redis spelling and case are accepted.
+        self.assertEqual(
+            store.zrange("b", "(1", "2", by="BYSCORE",
+                         withscores=True),
+            [["bob", 2.0], ["carol", 2.0]])
+        self.assertEqual(
+            store.zrange("b", "-inf", "+inf", by="score",
+                         offset=1, count=2),
+            ["bob", "carol"])
+        # REV swaps the bound order, like Redis: (max, min),
+        # and LIMIT counts into the reversed order.
+        self.assertEqual(
+            store.zrange("b", "+inf", "(1", by="SCORE", rev=True),
+            ["dan", "carol", "bob"])
+        self.assertEqual(
+            store.zrange("b", "2", "-inf", by="SCORE", rev=True,
+                         offset=1, count=1),
+            ["bob"])
+        # A score range whose low sits past its high is empty.
+        self.assertEqual(
+            store.zrange("b", "3", "1", by="SCORE"), [])
+        # BYLEX: (min, max) by name, REV rides ("+", "-") ends
+        # first with LIMIT into the reversed order.
+        self.assertEqual(
+            store.zrange("b", "[bob", "+", by="BYLEX"),
+            ["bob", "carol", "dan"])
+        self.assertEqual(
+            store.zrange("b", "+", "(bob", by="lex", rev=True,
+                         offset=0, count=2),
+            ["dan", "carol"])
+        self.assertEqual(
+            store.zrange("b", "-", "[bob", by="LEX"),
+            ["alice", "bob"])
+        # Missing key: every mode answers [].
+        self.assertEqual(
+            store.zrange("nope", "-inf", "+inf", by="SCORE"), [])
+        self.assertEqual(
+            store.zrange("nope", "-", "+", by="LEX"), [])
+        self.assertEqual(store.zrange("nope", 0, -1, rev=True), [])
+
+    def test_zrange_unified_rejects_bad_options(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        for args, kwargs in (
+                (("b", 0, -1), {"by": "nope"}),
+                (("b", 0, -1), {"by": 1}),
+                (("b", 0, -1), {"rev": "yes"}),
+                (("b", 0, -1), {"withscores": "yes"}),
+                # LIMIT is BYSCORE / BYLEX only, like Redis.
+                (("b", 0, -1), {"offset": 0, "count": 1}),
+                (("b", 0, -1), {"count": 1}),
+                # WITHSCORES never rides BYLEX.
+                (("b", "-", "+"), {"by": "LEX",
+                                   "withscores": True}),
+                (("b", "-inf", "+inf"), {"by": "SCORE",
+                                         "offset": True}),
+                (("b", "-inf", "+inf"), {"by": "SCORE",
+                                         "count": 1.5}),
+                (("b", "x", "2"), {"by": "SCORE"}),
+                (("b", "alice", "+"), {"by": "LEX"}),
+                # Bad options are errors even on a missing key:
+                # validation runs before the lookup.
+                (("nope", "x", "2"), {"by": "SCORE"}),
+                (("nope", 0, -1), {"offset": 0})):
+            with self.assertRaises(ValueError,
+                                   msg=f"{args} {kwargs}"):
+                store.zrange(*args, **kwargs)
+        for kwargs in ({"by": "SCORE"}, {"by": "LEX"},
+                       {"rev": True}):
+            start, stop = (("-inf", "+inf") if kwargs.get("by")
+                           == "SCORE" else
+                           ("-", "+") if kwargs.get("by") == "LEX"
+                           else (0, -1))
+            with self.assertRaises(TypeError, msg=str(kwargs)):
+                store.zrange("s", start, stop, **kwargs)
 
     def test_zrandmember_draws_from_the_set(self):
         store = KVStore()
@@ -4875,6 +4976,219 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(json.loads(out.stdout),
                              [["alice", 1.0], ["carol", 3.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrange_unified_reads_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 2.0], ["dan", 3.0]])
+                .get("zadd"), 4)
+            resp = zrange(addr, key="b", start=0, stop=1, rev=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             ["dan", "carol"], resp)
+            resp = zrange(addr, key="b", start="(1", stop="2",
+                          by="BYSCORE", withscores=True)
+            self.assertEqual(resp.get("members"),
+                             [["bob", 2.0], ["carol", 2.0]], resp)
+            resp = zrange(addr, key="b", start="+inf", stop="(1",
+                          by="SCORE", rev=True, offset=1, count=1)
+            self.assertEqual(resp.get("members"), ["carol"], resp)
+            resp = zrange(addr, key="b", start="[bob", stop="+",
+                          by="BYLEX")
+            self.assertEqual(resp.get("members"),
+                             ["bob", "carol", "dan"], resp)
+            resp = zrange(addr, key="b", start="+", stop="(bob",
+                          by="LEX", rev=True, offset=0, count=2)
+            self.assertEqual(resp.get("members"),
+                             ["dan", "carol"], resp)
+            # Bounds left out mean the whole range, even REV.
+            resp = client_request(
+                addr, {"type": "client", "op": "zrange",
+                       "key": "b", "by": "SCORE", "rev": True})
+            self.assertEqual(resp.get("members"),
+                             ["dan", "carol", "bob", "alice"],
+                             resp)
+            # A missing key is an empty list in every mode.
+            resp = zrange(addr, key="nope", start="-", stop="+",
+                          by="LEX")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"), [], resp)
+            # Every node's own state machine answers the same
+            # unified range once the zadd has replicated.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "b",
+                    ["alice", "bob", "carol", "dan"]))
+                self.assertEqual(
+                    node.sm.zrange("b", "+inf", "-inf",
+                                   by="SCORE", rev=True,
+                                   offset=0, count=2),
+                    ["dan", "carol"])
+        finally:
+            cluster.stop_all()
+
+    def test_zrange_unified_on_plain_string_is_client_error(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            for resp in (
+                    zrange(addr, key="s", start="-inf", stop="+inf",
+                           by="SCORE"),
+                    zrange(addr, key="s", start="-", stop="+",
+                           by="LEX"),
+                    zrange(addr, key="s", start=0, stop=-1,
+                           rev=True)):
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrange_unified_rejects_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (
+                    zrange(addr, key="b", by="nope"),
+                    zrange(addr, key="b", rev="yes"),
+                    # LIMIT by rank, WITHSCORES by lex.
+                    zrange(addr, key="b", offset=0, count=1),
+                    zrange(addr, key="b", start="-", stop="+",
+                           by="LEX", withscores=True),
+                    zrange(addr, key="b", start="x", stop="2",
+                           by="SCORE"),
+                    zrange(addr, key="b", start="alice", stop="+",
+                           by="LEX"),
+                    zrange(addr, key="b", start="-inf", stop="+inf",
+                           by="SCORE", offset=True),
+                    zrange(addr, key="b", start=1, stop="+",
+                           by="LEX")):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zadd_then_zrange_unified_sees_it(self):
+        # Session read-your-writes through the unified form,
+        # and the module-level function with it.
+        from raftkv.client import zrange as client_zrange
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd(
+                    "b", {"alice": 1.0, "bob": 2.0,
+                          "carol": 2.0, "dan": 3.0})
+                self.assertEqual(resp.get("zadd"), 4, resp)
+                self.assertEqual(
+                    session.zrange("b", by="SCORE", rev=True,
+                                   offset=0, count=2)
+                    .get("members"),
+                    ["dan", "carol"])
+                self.assertEqual(
+                    session.zrange("b", "[bob", "+", by="LEX")
+                    .get("members"),
+                    ["bob", "carol", "dan"])
+                self.assertEqual(
+                    session.zrange("b", 0, -1, withscores=True)
+                    .get("members"),
+                    [["alice", 1.0], ["bob", 2.0],
+                     ["carol", 2.0], ["dan", 3.0]])
+            resp = client_zrange(addr, "b", "+inf", "(1",
+                                 by="BYSCORE", rev=True)
+            self.assertEqual(resp.get("members"),
+                             ["dan", "carol", "bob"], resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrange_unified_stale_lease_read(self):
+        # A stale unified zrange is served from a follower
+        # lease, like a stale get — sent directly so a redirect
+        # cannot hide who served it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["dan", 3.0]]).get("zadd"), 3)
+            self.assertTrue(wait_for_members(
+                follower, "b", ["alice", "bob", "dan"]))
+            faddr = cluster.addrs[follower.id]
+            resp = send_rpc(
+                faddr[0], faddr[1],
+                {"type": "client", "op": "zrange", "key": "b",
+                 "start": "+inf", "stop": "-inf", "by": "SCORE",
+                 "rev": True, "offset": 0, "count": 2,
+                 "stale_ok": True}, timeout=5.0)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             ["dan", "bob"], resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrange_unified_cli(self):
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 2.0], ["dan", 3.0]])
+                .get("zadd"), 4)
+            host, port = addr
+
+            def cli(*args):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", "zrange", *args],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return json.loads(out.stdout)
+
+            self.assertEqual(cli("b"), ["alice", "bob", "carol",
+                                        "dan"])
+            self.assertEqual(cli("b", "0", "1", "--rev"),
+                             ["dan", "carol"])
+            self.assertEqual(
+                cli("b", "(1", "2", "--byscore", "--withscores"),
+                [["bob", 2.0], ["carol", 2.0]])
+            self.assertEqual(
+                cli("b", "+inf", "-inf", "--byscore", "--rev",
+                    "--limit", "1", "2"),
+                ["carol", "bob"])
+            self.assertEqual(cli("b", "[bob", "+", "--bylex"),
+                             ["bob", "carol", "dan"])
+            self.assertEqual(
+                cli("b", "+", "(bob", "--bylex", "--rev",
+                    "--limit", "0", "2"),
+                ["dan", "carol"])
         finally:
             cluster.stop_all()
 
