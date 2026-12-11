@@ -7055,6 +7055,64 @@ class KVStore:
         return self._zcombine("zinter", keys, weights, aggregate,
                               withscores)
 
+    def zintercard(self, keys: list[str],
+                   limit: int = 0) -> int:
+        """The cardinality of the intersection of several sorted
+        sets — Redis ZINTERCARD, the counting counterpart of
+        zinter: how many members are present in every source,
+        without returning them or combining any scores, so there
+        are no weights or aggregate. ``limit`` caps the count:
+        counting stops as soon as it reaches a positive limit
+        and answers the limit, so an answer equal to the limit
+        means "at least limit", while one below it is exact;
+        0 (the default) means no limit, exactly as Redis. A
+        missing source counts as an empty set, so an
+        intersection with one is 0, and one source alone answers
+        its own cardinality (capped by the limit). Counting
+        walks the smallest source and probes the rest, so a
+        small set against large ones stays cheap. Raises
+        TypeError when a source value is not a sorted set, like
+        zinter on a plain string — every source is checked, even
+        one after an empty source — and ValueError for a bad key
+        list (not a list, empty, longer than
+        ZUNIONSTORE_MAX_KEYS, or holding a non-string) or a bad
+        limit (not an integer, a bool, or negative), checked
+        before any source is looked up, so they error even when
+        every source is missing, like zinter. Pure read: no log
+        entry, no state change."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > ZUNIONSTORE_MAX_KEYS
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                "zintercard keys must be a list of 1 to "
+                f"{ZUNIONSTORE_MAX_KEYS} strings")
+        if (not isinstance(limit, int) or isinstance(limit, bool)
+                or limit < 0):
+            raise ValueError(
+                "zintercard limit must be a non-negative integer "
+                "(0 means no limit)")
+        sources: list[dict[str, float]] = []
+        for source in keys:
+            current = self._data.get(source)
+            if current is None:
+                sources.append({})
+                continue
+            if not is_zset(current):
+                raise TypeError(
+                    f"zintercard failed: value of {source!r} is "
+                    "not a sorted set")
+            sources.append(_zset_members(current))
+        smallest = min(sources, key=len)
+        rest = [members for members in sources
+                if members is not smallest]
+        count = 0
+        for member in smallest:
+            if all(member in other for other in rest):
+                count += 1
+                if limit and count >= limit:
+                    return count
+        return count
+
     def _zcombine(self, op: str, keys: list[str],
                   weights: list[float] | None,
                   aggregate: str, withscores: bool) -> list:

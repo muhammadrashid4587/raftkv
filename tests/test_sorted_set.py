@@ -324,6 +324,14 @@ def zcombine(addr, op, keys=None, weights=None, aggregate=None,
     return client_request(addr, msg)
 
 
+def zintercard(addr, keys=None, limit=None):
+    msg = {"type": "client", "op": "zintercard",
+           "keys": keys if keys is not None else ["a", "b"]}
+    if limit is not None:
+        msg["limit"] = limit
+    return client_request(addr, msg)
+
+
 def zremrangebyscore(addr, key="board", min_score="-inf",
                      max_score="+inf", client_id=None,
                      request_id=None):
@@ -1370,6 +1378,57 @@ class TestSortedSetStore(unittest.TestCase):
                     combine(["nope"], aggregate=bad_agg)
             with self.assertRaises(ValueError):
                 combine(["nope"], withscores="yes")
+
+    def test_zintercard_counts_intersection_with_limit(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0], ["dan", 4.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["carol", 20.0],
+                               ["dan", 30.0], ["eve", 40.0]]})
+        # Only bob / carol / dan are in both; scores never
+        # combine, so this is a count, not a zinter.
+        self.assertEqual(store.zintercard(["a", "b"]), 3)
+        self.assertEqual(store.zintercard(["b", "a"]), 3)
+        # A positive limit stops counting there: an answer at
+        # the limit means "at least limit", below it is exact,
+        # and 0 means no limit, like Redis.
+        self.assertEqual(store.zintercard(["a", "b"], limit=1), 1)
+        self.assertEqual(store.zintercard(["a", "b"], limit=2), 2)
+        self.assertEqual(store.zintercard(["a", "b"], limit=3), 3)
+        self.assertEqual(store.zintercard(["a", "b"], limit=99), 3)
+        self.assertEqual(store.zintercard(["a", "b"], limit=0), 3)
+        # One source alone is its own cardinality, capped; a
+        # missing source is an empty set, so the count is 0.
+        self.assertEqual(store.zintercard(["a"]), 4)
+        self.assertEqual(store.zintercard(["a"], limit=2), 2)
+        self.assertEqual(store.zintercard(["a", "nope"]), 0)
+        self.assertEqual(store.zintercard(["nope"]), 0)
+        self.assertEqual(store.zintercard(["a", "a"]), 4)
+        # Pure read: sources untouched.
+        self.assertEqual(store.zcard("a"), 4)
+        self.assertEqual(store.zcard("b"), 4)
+
+    def test_zintercard_wrongtype_and_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        # A plain-string source fails whichever position it is
+        # in — even after a missing (empty) source, since every
+        # source is checked before counting.
+        for keys in (["s", "a"], ["a", "s"], ["nope", "s"]):
+            with self.assertRaises(TypeError, msg=repr(keys)):
+                store.zintercard(keys)
+        # Bad keys / limit error before any lookup, so they
+        # error on missing keys too.
+        for bad_keys in ([], "a", [1], ["a"] * 1001):
+            with self.assertRaises(ValueError, msg=repr(bad_keys)):
+                store.zintercard(bad_keys)
+        for bad_limit in (-1, True, 1.5, "2", None):
+            with self.assertRaises(ValueError, msg=repr(bad_limit)):
+                store.zintercard(["nope"], limit=bad_limit)
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -6034,6 +6093,169 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 cli("zinter", "a", "b", "--withscores"),
                 [["bob", 12.0]])
+        finally:
+            cluster.stop_all()
+
+
+    def test_zintercard_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0], ["dan", 4.0]])
+                .get("zadd"), 4)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["carol", 20.0],
+                            ["dan", 30.0], ["eve", 40.0]])
+                .get("zadd"), 4)
+            resp = zintercard(addr)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zintercard"), 3, resp)
+            self.assertEqual(
+                zintercard(addr, limit=1).get("zintercard"), 1)
+            self.assertEqual(
+                zintercard(addr, limit=0).get("zintercard"), 3)
+            self.assertEqual(
+                zintercard(addr, keys=["a", "nope"])
+                .get("zintercard"), 0)
+            self.assertEqual(
+                zintercard(addr, keys=["a"]).get("zintercard"), 4)
+            # Every node's state machine answers the same count
+            # once the zadds reach it.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "b", ["bob", "carol", "dan", "eve"]))
+                self.assertEqual(node.sm.zintercard(["a", "b"]), 3)
+                self.assertEqual(
+                    node.sm.zintercard(["a", "b"], limit=2), 2)
+        finally:
+            cluster.stop_all()
+
+    def test_zintercard_plain_string_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a", pairs=[["alice", 1.0]])
+                .get("zadd"), 1)
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            for keys in (["s", "a"], ["a", "s"], ["nope", "s"]):
+                resp = zintercard(addr, keys=keys)
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+            for resp in (
+                    zintercard(addr, keys=[]),
+                    zintercard(addr, keys=["a"] * 1001),
+                    zintercard(addr, keys=[1]),
+                    zintercard(addr, limit=-1),
+                    zintercard(addr, limit=True),
+                    zintercard(addr, limit=1.5),
+                    zintercard(addr, limit="2")):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zadd_then_zintercard_sees_it(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.zadd("a", {"alice": 1.0, "bob": 2.0,
+                                       "carol": 3.0})
+                    .get("zadd"), 3)
+                self.assertEqual(
+                    session.zadd("b", {"bob": 10.0,
+                                       "carol": 20.0})
+                    .get("zadd"), 2)
+                self.assertEqual(
+                    session.zintercard(["a", "b"])
+                    .get("zintercard"), 2)
+                self.assertEqual(
+                    session.zintercard(["a", "b"], limit=1)
+                    .get("zintercard"), 1)
+                self.assertEqual(
+                    session.zintercard([]).get("status"), "error")
+        finally:
+            cluster.stop_all()
+
+    def test_zintercard_stale_lease_read(self):
+        # A stale zintercard is served from a follower lease,
+        # like a stale get — sent directly so a redirect cannot
+        # hide who served it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]]).get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["carol", 20.0]])
+                .get("zadd"), 2)
+            self.assertTrue(wait_for_members(
+                follower, "b", ["bob", "carol"]))
+            faddr = cluster.addrs[follower.id]
+            resp = send_rpc(
+                faddr[0], faddr[1],
+                {"type": "client", "op": "zintercard",
+                 "keys": ["a", "b"], "limit": 1,
+                 "stale_ok": True}, timeout=5.0)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("zintercard"), 1, resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zintercard_cli(self):
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]]).get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["carol", 20.0],
+                            ["dan", 4.0]]).get("zadd"), 3)
+            host, port = addr
+
+            def cli(*args):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", *args],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return out.stdout.strip()
+
+            self.assertEqual(cli("zintercard", "a", "b"), "2")
+            self.assertEqual(
+                cli("zintercard", "a", "b", "--limit", "1"), "1")
+            self.assertEqual(
+                cli("zintercard", "a", "b", "--limit", "0"), "2")
+            self.assertEqual(cli("zintercard", "a", "nope"), "0")
         finally:
             cluster.stop_all()
 

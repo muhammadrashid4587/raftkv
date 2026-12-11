@@ -6092,8 +6092,47 @@ entries left in `log.jsonl` are dropped by their index on reload.
   zunionstore: the combination is computed from the whole
   blobs, so a union over large sets reads the blobs whole —
   there is no index over members.
+  Since v0.111.0 the counting counterpart is here too:
+  `zintercard key [key ...] [--limit n]` (`zintercard` on the
+  CLI, or the `zintercard` client op on the wire) answers how
+  many members are present in every source — Redis ZINTERCARD
+  — without returning them or combining any scores, so there
+  are no weights or aggregate. A positive LIMIT caps the
+  count: counting stops as soon as it reaches the limit and
+  answers the limit, so an answer equal to the limit means
+  "at least limit" while one below it is exact, and LIMIT 0
+  (the default) means no limit, exactly as Redis. Counting
+  walks the smallest source and probes the rest, so a small
+  set against large ones stays cheap. A missing source counts
+  as an empty set, so an intersection with one counts 0, and
+  one source alone answers its own cardinality, capped by
+  the limit. It is a pure read: no log entry, no state
+  change, no watch event — it rides the same ReadIndex/lease
+  path as a `get`, so the count reflects the committed state
+  as of the read index the reply names, exactly as
+  linearizable, a session read carries the same watermark a
+  get would, and a stale zintercard is served from a follower
+  lease exactly like a stale `get`. A plain-string source is
+  a client error, not a count — every source is checked, even
+  one after a missing source — and bad keys (at most 1000
+  sources, the same cap as a zinter) or a bad limit (not an
+  integer, a bool, or negative) are client errors checked
+  before any source is looked up. `Session.zintercard`,
+  `client.zintercard`, and `zintercard` on the CLI expose
+  it; like the other sorted-set reads it is not a pipeline
+  op. `tests/test_sorted_set.py` proves it: the count with
+  LIMIT below, at, and above the true cardinality and LIMIT
+  0, the missing-source and single-source cases, WRONGTYPE
+  on a string source at the wire and in the store (including
+  after a missing source), bad keys / limit rejected,
+  replication to every node, session read-your-writes, a
+  stale follower-lease read, and the CLI end to end. The
+  honest limit is the same growth as a zinter: the sources
+  are whole blobs, so a count over large sets reads the
+  blobs whole before counting — the LIMIT early exit saves
+  the probing, not the parsing, and there is no index over
+  members.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: ZINTERCARD, the cardinality of
-  an intersection with an optional LIMIT, the counting
-  counterpart of the read-only ZINTER.
+  by the next run — candidate: ZMPOP, popping members from
+  the first non-empty sorted set among several keys.

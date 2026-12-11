@@ -3579,6 +3579,48 @@ class Session:
         return self._zcombine_read("zinter", keys, weights,
                                    aggregate, withscores)
 
+    def zintercard(self, keys: list[str],
+                   limit: int = 0) -> dict:
+        """Ask how many members are present in every sorted set
+        at ``keys`` — Redis ZINTERCARD, the counting counterpart
+        of zinter: the reply carries ``zintercard``, the
+        cardinality, capped by ``limit`` when a positive one is
+        given (counting stops at the limit, so an answer equal
+        to it means "at least limit"; 0, the default, means no
+        limit). A missing source counts as an empty set, so an
+        intersection with one counts 0, and a source holding a
+        plain string is a client error, not a count. It rides
+        the same ReadIndex path as ``get``, so it carries the
+        same session watermark and advances the read watermark
+        from the reply's ``read_index`` exactly the same way: a
+        count queried after your own write includes the members
+        that write added, and a later read never goes backwards
+        past it. An empty list is a client error — the server
+        rejects it — so this returns the error response instead
+        of sending it."""
+        if not keys:
+            return {"type": "client_response", "status": "error",
+                    "error": "zintercard takes a list of 1-1000 keys"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zintercard",
+                     "keys": list(keys), "limit": limit,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def _zcombine_read(self, op: str, keys: list[str],
                        weights: list[float] | None,
                        aggregate: str, withscores: bool) -> dict:
@@ -7797,6 +7839,33 @@ def _zcombine_request(node_addr: tuple[str, int], op: str,
         msg["weights"] = list(weights)
     return request(node_addr, msg, timeout=timeout)
 
+def zintercard(node_addr: tuple[str, int], keys: list[str],
+               limit: int = 0, timeout: float = 12.0) -> dict:
+    """Ask how many members are present in every sorted set at
+    ``keys``, following leader redirects like ``request`` —
+    Redis ZINTERCARD, the counting counterpart of ZINTER.
+
+    One request serves the count through the leader's ReadIndex
+    path, so it reflects the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is
+    the plain zintercard response (``status`` ``ok`` with
+    ``zintercard`` — the cardinality, 0 when any source does
+    not exist or nothing is in every source — plus the
+    ``read_index`` / ``read_term`` it was measured at). A
+    positive ``limit`` caps the count: counting stops at the
+    limit, so an answer equal to it means "at least limit";
+    0 (the default) means no limit. At most 1000 source keys
+    per call. A plain string source, or a bad limit, is a
+    client error, not a count. An empty list never goes on the
+    wire and returns the server's error shape instead."""
+    if not keys:
+        return {"type": "client_response", "status": "error",
+                "error": "zintercard takes a list of 1-1000 keys"}
+    msg: dict = {"type": "client", "op": "zintercard",
+                 "keys": list(keys), "limit": limit}
+    return request(node_addr, msg, timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -9600,6 +9669,20 @@ def main(argv: list[str] | None = None) -> int:
         _p.add_argument("--withscores", action="store_true",
                         help="print [member, score] pairs "
                              "instead of bare member names")
+    p_zintercard = sub.add_parser(
+        "zintercard",
+        help="print how many members are present in every "
+             "sorted set at KEYS (0 when any source does not "
+             "exist or nothing is in every source; a missing "
+             "source counts as an empty set)")
+    p_zintercard.add_argument("keys", nargs="+",
+                              help="source keys: k1 k2 ... "
+                                   "(at most 1000 keys)")
+    p_zintercard.add_argument("--limit", type=int, default=0,
+                              help="stop counting at this "
+                                   "cardinality and print it "
+                                   "(0, the default, means no "
+                                   "limit)")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -9882,6 +9965,9 @@ def main(argv: list[str] | None = None) -> int:
     elif op in ("zdiff", "zunion", "zinter"):
         msg["keys"] = args.keys
         msg["withscores"] = args.withscores
+    elif op == "zintercard":
+        msg["keys"] = args.keys
+        msg["limit"] = args.limit
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -10603,6 +10689,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zdiffstore"))
         elif op in ("zdiff", "zunion", "zinter"):
             print(json.dumps(resp.get("members")))
+        elif op == "zintercard":
+            print(resp.get("zintercard"))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

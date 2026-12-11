@@ -3086,6 +3086,46 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_zintercard(self, msg: dict) -> dict:
+        """Serve a sorted-set intersection cardinality: how many
+        members are present in every source, capped by ``limit``
+        when one is given (0, the default, means no limit) —
+        Redis ZINTERCARD, the counting counterpart of zinter —
+        through the same ReadIndex/lease path as a ``get``, so
+        the count reflects the committed state as of the read
+        index it names, exactly as linearizable, a session read
+        carries the same watermark a get would, and a stale read
+        is served from a follower lease like a stale ``get``.
+        Keys (1 to ZUNIONSTORE_MAX_KEYS strings, the same cap as
+        a zinter) and limit (a non-negative integer, a bool is
+        not one) are validated here, so a malformed request is a
+        client error, not a count of nonsense; the store
+        validates them itself too. A missing source counts as an
+        empty set and a plain-string source is a client error,
+        both decided at serve time."""
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > ZUNIONSTORE_MAX_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "zintercard takes a list of 1-"
+                             f"{ZUNIONSTORE_MAX_KEYS} keys"}
+        limit = msg.get("limit", 0)
+        if (not isinstance(limit, int) or isinstance(limit, bool)
+                or limit < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "zintercard limit must be a "
+                             "non-negative integer "
+                             "(0 means no limit)"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(zintercard_keys=keys,
+                                zintercard_limit=limit,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_mset(self, msg: dict) -> dict:
         """Serve a multi-set: many key/value pairs in one request,
         appended as ONE log entry and applied atomically at that
@@ -3202,6 +3242,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_zcombine(msg, op)
+        if op == "zintercard":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_zintercard(msg)
         if op == "keys":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -7644,6 +7689,8 @@ class RaftNode:
                     zcombine_weights: list[float] | None = None,
                     zcombine_aggregate: str = "SUM",
                     zcombine_withscores: bool = False,
+                    zintercard_keys: list[str] | None = None,
+                    zintercard_limit: int = 0,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -8391,6 +8438,22 @@ class RaftNode:
                     return {"members": combine(
                         zcombine_keys, zcombine_weights,
                         zcombine_aggregate, zcombine_withscores)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zintercard_keys is not None:
+                # The cardinality of an intersection: how many
+                # members are present in every source, capped
+                # by the limit (0 means no limit), Redis
+                # ZINTERCARD — with the same wrongtype rule as
+                # zdiff: a plain string source is a client
+                # error, not a count, carried the same way,
+                # overriding the "ok" in the response literal.
+                # Bad keys / limit are the same kind of error,
+                # from the store's own validation. A missing
+                # source counts as an empty set.
+                try:
+                    return {"zintercard": self.sm.zintercard(
+                        zintercard_keys, zintercard_limit)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if zscore_key is not None:
