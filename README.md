@@ -6321,7 +6321,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   `rename_to` keyspace notifications, here the move is a
   `set` plus a `del`, so a watcher cannot tell a rename from
   a set-then-delete pair at the same index.
+  Since v0.117.0 COPY, the non-destructive sibling, is here
+  too: `copy key newkey [--replace]` (`Session.copy(key,
+  newkey, replace=False)`, `client.copy(addr, key, newkey,
+  replace=...)`, `copy` on the CLI) duplicates a key's value
+  — whatever kind it is — under a new name and leaves the
+  source exactly as it was, Redis COPY. Without REPLACE an
+  existing destination answers `copy` 0 and touches neither
+  key, like a losing renamenx; with it the destination is
+  overwritten, value and deadline alike. A missing source
+  also answers 0 — a no-op, unlike RENAME's error — and
+  naming the source itself is a client error rejected before
+  anything logs, Redis's "source and destination objects are
+  the same". The source's deadline is copied with the value,
+  log-entry and wall-clock alike, replacing whatever deadline
+  an overwritten destination had, and the source keeps its
+  own — so both copies purge at the same deadline. Every
+  value kind rides in the store as an immutable string blob,
+  so the copy can never alias state the source later mutates:
+  an hset on either key rewrites only that key's blob. The
+  outcome is decided at apply time, at the entry's position
+  in the log, so a retry with the same session id returns the
+  first attempt's result instead of copying whatever a later
+  write put at the source, and a 0 copy still committed its
+  entry, so its index is a valid watermark. A copy that lands
+  fires one watch event — a `set` on the destination with the
+  copied value at the entry's index — while a 0 copy fires
+  nothing. It is a pipeline op (`{"op": "copy", "key": k,
+  "newkey": k2, "replace": True}`), validated client-side
+  like every other, `replace` a bare boolean. `tests/
+  test_copy.py` proves it: copy and REPLACE win/lose, missing
+  source answering 0, same-name and bad-args client errors, a
+  hash copying verbatim and staying independent under later
+  mutation, log and wall deadlines copying (and both copies
+  purging), replication, dedup retries of both a 1 and a 0,
+  the single watch event, and session/module/pipeline/CLI
+  end to end. The honest limits: Redis COPY also takes a
+  `DB destination-db` option, and this store has one keyspace
+  and no logical databases, so there is nowhere else to copy
+  to; and the watch vocabulary is the rename one — a `set`,
+  so a watcher cannot tell a copy from a plain set of the
+  same value at the same index.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: COPY, the non-destructive
-  sibling of RENAME (`copy key newkey [REPLACE]`).
+  by the next run — candidate: DUMP / RESTORE, serializing a
+  value out and back in (`dump key`, `restore key ttl
+  serialized [REPLACE]`), the portable sibling of COPY.

@@ -243,7 +243,7 @@ class Session:
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
-                    "rename_failed", "renamenx_failed",
+                    "rename_failed", "renamenx_failed", "copy_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
                     "xgroup_create_failed", "xreadgroup_failed",
@@ -439,6 +439,8 @@ class Session:
             {"op": "getdel", "key": k}
             {"op": "rename", "key": k, "newkey": k2}
             {"op": "renamenx", "key": k, "newkey": k2}
+            {"op": "copy", "key": k, "newkey": k2}
+            {"op": "copy", "key": k, "newkey": k2, "replace": True}
             {"op": "getex", "key": k}
             {"op": "getex", "key": k, "ex": n}
             {"op": "getex", "key": k, "persist": True}
@@ -540,7 +542,8 @@ class Session:
                             "zpopmax_failed", "zmpop_failed",
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
-                            "rename_failed", "renamenx_failed")
+                            "rename_failed", "renamenx_failed",
+                            "copy_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -789,6 +792,29 @@ class Session:
         session id exactly like ``rename``."""
         return self._write({"type": "client", "op": "renamenx",
                             "key": key, "newkey": newkey})
+
+    def copy(self, key: str, newkey: str,
+             replace: bool = False) -> dict:
+        """Copy ``key``'s value to ``newkey``, Redis COPY: the
+        source stays exactly as it was and the reply carries
+        ``copy`` 1 when the value was copied. Without
+        ``replace`` an existing ``newkey`` answers ``copy`` 0
+        and neither key is touched, like a losing renamenx;
+        with it the destination is overwritten, value and
+        deadline alike — the source's deadline (log-entry or
+        wall-clock) is copied with the value, and the source
+        keeps its own. A missing source also answers ``copy``
+        0, a no-op unlike rename's error, and naming the
+        source itself is a client error the server rejects
+        before anything logs. Decided at apply time and
+        deduped by session id exactly like ``rename``, so a
+        retry returns the first attempt's result instead of
+        copying whatever a later write put at ``key``."""
+        msg: dict = {"type": "client", "op": "copy",
+                     "key": key, "newkey": newkey}
+        if replace:
+            msg["replace"] = True
+        return self._write(msg)
 
     def getex(self, key: str, ex: int | None = None,
               px: int | None = None, exat: int | None = None,
@@ -4216,8 +4242,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     key and a finite number ``by`` (default 1.0), ``setnx`` a string key
     and value, ``getset`` a string key and value, ``append`` a
     string key and value, ``getdel`` a string key, ``rename`` /
-    ``renamenx`` a string key and a string ``newkey`` different
-    from it, ``getex`` a
+    ``renamenx`` / ``copy`` a string key and a string ``newkey``
+    different from it (``copy`` also an optional boolean
+    ``replace``), ``getex`` a
     string key and at most one expiry option (``ex`` / ``px`` a
     relative count of log entries, ``exat`` / ``pxat`` an absolute
     log index, ``persist`` a bare flag), ``setrange`` a
@@ -4293,7 +4320,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     name = op.get("op")
     if name not in ("set", "del", "cas", "incr", "incrbyfloat",
                     "setnx", "getset",
-                    "append", "getdel", "rename", "renamenx",
+                    "append", "getdel", "rename", "renamenx", "copy",
                     "getex", "setrange", "setbit",
                     "bitop",
                     "pfadd", "geoadd", "xadd", "xtrim", "xdel",
@@ -4312,7 +4339,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be set, del, cas, "
                                "incr, incrbyfloat, setnx, getset, append, "
-                               "getdel, rename, renamenx, getex, "
+                               "getdel, rename, renamenx, copy, "
+                               "getex, "
                                "setrange, setbit, bitop, "
                                "pfadd, geoadd, xadd, xtrim, xdel, "
                                "xgroup_create, xreadgroup, xack, xclaim, "
@@ -4464,8 +4492,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline cas needs a string "
                                    "expected value"}
         msg["expected"] = expected
-    if name in ("rename", "renamenx"):
-        # ``newkey`` rides along with a pipelined rename,
+    if name in ("rename", "renamenx", "copy"):
+        # ``newkey`` rides along with a pipelined rename/copy,
         # validated here so a malformed one never goes on the
         # wire: a string different from the source key — the
         # same shapes the server enforces.
@@ -4481,6 +4509,14 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} source and "
                                    "destination are the same"}
         msg["newkey"] = newkey
+        if name == "copy" and "replace" in op:
+            if not isinstance(op["replace"], bool):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": "pipeline copy replace "
+                                       "must be a boolean"}
+            if op["replace"]:
+                msg["replace"] = True
     if name == "incr":
         # ``by`` rides along with a pipelined incr, validated here
         # so a malformed one never goes on the wire: an integer,
@@ -5604,7 +5640,7 @@ def pipeline(node_addr: tuple[str, int], ops: list,
 
     One ``set`` / ``del`` / ``cas`` / ``incr`` / ``setnx`` /
     ``getset`` / ``append`` / ``getdel`` / ``rename`` / ``renamenx`` /
-    ``getex`` / ``setrange`` /
+    ``copy`` / ``getex`` / ``setrange`` /
     ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``expireat`` /
     ``pexpireat``
     op per
@@ -6015,6 +6051,25 @@ def renamenx(node_addr: tuple[str, int], key: str, newkey: str,
     return request(node_addr, {"type": "client", "op": "renamenx",
                                "key": key, "newkey": newkey},
                    timeout=timeout)
+
+def copy(node_addr: tuple[str, int], key: str, newkey: str,
+         replace: bool = False, timeout: float = 12.0) -> dict:
+    """Copy ``key``'s value to ``newkey``, following leader
+    redirects like ``request`` — Redis COPY.
+
+    One request appends the copy entry, so the outcome is
+    decided at the entry's position in the log: the reply is
+    the plain copy response (``status`` ``ok`` with ``copy`` 1
+    when the value was copied, 0 when the source did not exist
+    or the destination already existed without ``replace``).
+    The source is untouched, and its deadline is copied with
+    the value."""
+    msg: dict = {"type": "client", "op": "copy",
+                 "key": key, "newkey": newkey}
+    if replace:
+        msg["replace"] = True
+    return request(node_addr, msg, timeout=timeout)
+
 
 
 def getex(node_addr: tuple[str, int], key: str,
@@ -9032,6 +9087,26 @@ def main(argv: list[str] | None = None) -> int:
         _p.add_argument("--request-id", default=None,
                         help="id of this write within the client "
                              "session")
+
+    p_copy = sub.add_parser(
+        "copy",
+        help="copy key to newkey, leaving key in place (prints "
+             "1 when copied, 0 when key is missing or newkey "
+             "already exists without --replace)")
+    p_copy.add_argument("key")
+    p_copy.add_argument("newkey")
+    p_copy.add_argument("--replace", action="store_true",
+                        help="overwrite newkey when it exists "
+                             "(Redis COPY ... REPLACE)")
+    p_copy.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a "
+                             "retry with the same client id + "
+                             "request id returns the first "
+                             "attempt's result instead of writing "
+                             "twice")
+    p_copy.add_argument("--request-id", default=None,
+                        help="id of this write within the client "
+                             "session")
     p_getex = sub.add_parser(
         "getex",
         help="print the value at key and optionally set, refresh, "
@@ -10560,7 +10635,7 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type",
-              "getdel", "rename", "renamenx",
+              "getdel", "rename", "renamenx", "copy",
               "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
@@ -10681,8 +10756,10 @@ def main(argv: list[str] | None = None) -> int:
         msg["value"] = args.value
     if op == "append":
         msg["value"] = args.value
-    if op in ("rename", "renamenx"):
+    if op in ("rename", "renamenx", "copy"):
         msg["newkey"] = args.newkey
+    if op == "copy" and args.replace:
+        msg["replace"] = True
     if op == "getrange":
         msg["start"] = args.start
         msg["end"] = args.end
@@ -11074,7 +11151,7 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
-              "getex", "setrange",
+              "copy", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -11163,6 +11240,8 @@ def main(argv: list[str] | None = None) -> int:
             print(old if old is not None else "(nil)")
         elif op == "renamenx":
             print(resp.get("renamenx"))
+        elif op == "copy":
+            print(resp.get("copy"))
         elif op == "getex":
             value = resp.get("value")
             print(value if value is not None else "(nil)")

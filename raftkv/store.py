@@ -1434,7 +1434,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel",
-        "rename", "renamenx",
+        "rename", "renamenx", "copy",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
         "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
@@ -2009,6 +2009,67 @@ class KVStore:
                 self._wall_expiry[newkey] = wall
             return {"type": "client_response", "status": "ok",
                     op: 1}
+        elif op == "copy":
+            # Duplicate a key's value under a new name, Redis
+            # COPY: the source stays exactly as it was — value
+            # and deadline — and ``newkey`` gains a verbatim
+            # copy of the value, whatever kind it is (every
+            # kind rides in ``_data`` as an immutable string
+            # blob, so the copy can never alias mutable state
+            # the source later mutates; a later hset on either
+            # key rewrites only that key's blob). Without
+            # ``replace`` an existing destination answers
+            # ``copy`` 0 and writes nothing, like a losing
+            # renamenx; with it the destination is overwritten,
+            # value and deadline alike. A missing source also
+            # answers ``copy`` 0 — Redis COPY is a no-op there,
+            # unlike RENAME's error — while naming the source
+            # itself fails with ``copy_failed`` / ``same_key``
+            # (the dispatch rejects that before it ever logs;
+            # this is the same check for a hand-built entry,
+            # and it wins over a missing source because it
+            # depends only on the names). The source's deadline
+            # is copied with the value — log-entry and
+            # wall-clock alike, at most one kind as ever —
+            # replacing whatever deadline an overwritten
+            # destination had, exactly as Redis carries the TTL
+            # across; a source with no deadline leaves the
+            # destination with none, and the source keeps its
+            # own deadline either way. Decided at apply time,
+            # at this entry's position in the log, so a retry
+            # with the same session id returns the first
+            # attempt's result instead of copying whatever a
+            # later write put at the source.
+            key = command["key"]
+            newkey = command["newkey"]
+            if key == newkey:
+                return {"type": "client_response",
+                        "status": "copy_failed",
+                        "reason": "same_key",
+                        "error": "copy failed: source and "
+                                 "destination objects are "
+                                 "the same"}
+            if key not in self._data:
+                return {"type": "client_response", "status": "ok",
+                        "copy": 0}
+            if newkey in self._data and not command.get("replace"):
+                return {"type": "client_response", "status": "ok",
+                        "copy": 0}
+            if newkey not in self._data:
+                bisect.insort(self._keys, newkey)
+            self._data[newkey] = self._data[key]
+            deadline = self._expiry.get(key)
+            if deadline is None:
+                self._expiry.pop(newkey, None)
+            else:
+                self._expiry[newkey] = deadline
+            wall = self._wall_expiry.get(key)
+            if wall is None:
+                self._wall_expiry.pop(newkey, None)
+            else:
+                self._wall_expiry[newkey] = wall
+            return {"type": "client_response", "status": "ok",
+                    "copy": 1}
         elif op == "getex":
             # Get a key's value and optionally set, refresh, or
             # clear its expiry in the same atomic operation, Redis
