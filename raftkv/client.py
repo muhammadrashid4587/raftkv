@@ -668,6 +668,77 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def exists(self, keys: list[str]) -> dict:
+        """Ask how many of ``keys`` exist: the reply carries
+        ``exists`` — a key named twice counts twice when it
+        exists, Redis EXISTS, and every value kind counts the
+        same. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a count after your own write includes
+        the key that write created, and a later read never
+        goes backwards past it. A key list that is not 1-1000
+        strings is a client error — the server rejects it —
+        so this returns the error response instead of sending
+        it."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "exists takes a list of 1-1000 keys"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "exists",
+                     "keys": list(keys),
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def type(self, key: str) -> dict:
+        """Ask the type of the value at ``key``: the reply
+        carries ``key_type`` — "none" when the key does not
+        exist, else "string" / "hash" / "zset" / "stream", a
+        geo set answering "zset" and a HyperLogLog "string"
+        exactly as Redis TYPE answers (the field is
+        ``key_type``, not ``type``: ``type`` names the frame
+        kind in every reply). It rides the same ReadIndex
+        path as ``get``, so it carries the same session
+        watermark and advances the read watermark from the
+        reply's ``read_index`` exactly the same way: a type
+        query after your own write names the type that write
+        created, and a later read never goes backwards past
+        it."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "type", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def getdel(self, key: str) -> dict:
         """Atomically get a key's value and delete it, Redis GETDEL:
         returns ``value`` — the value the key held, or None when
@@ -5793,6 +5864,49 @@ def strlen(node_addr: tuple[str, int], key: str,
                                "key": key}, timeout=timeout)
 
 
+def exists(node_addr: tuple[str, int], keys: list[str],
+           timeout: float = 12.0) -> dict:
+    """Ask how many of ``keys`` exist, following leader
+    redirects like ``request`` — Redis EXISTS.
+
+    One request serves the whole batch through the leader's
+    ReadIndex path, so the count reflects the committed state
+    as of one read index, exactly as linearizable as a
+    ``get``; a key named twice counts twice when it exists.
+    The reply is the plain exists response (``status`` ``ok``
+    with ``exists`` plus the ``read_index`` / ``read_term``
+    the count was measured at). A key list that is not
+    1-1000 strings never goes on the wire and returns the
+    server's error shape instead."""
+    if (not isinstance(keys, list) or not keys
+            or len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "exists takes a list of 1-1000 keys"}
+    return request(node_addr, {"type": "client", "op": "exists",
+                               "keys": list(keys)},
+                   timeout=timeout)
+
+
+def type(node_addr: tuple[str, int], key: str,
+         timeout: float = 12.0) -> dict:
+    """Ask the type of the value at ``key``, following leader
+    redirects like ``request`` — Redis TYPE.
+
+    One request serves the type through the leader's
+    ReadIndex path, so it reflects the committed state as of
+    one read index, exactly as linearizable as a ``get``.
+    The reply is the plain type response (``status`` ``ok``
+    with ``key_type`` — "none" when the key does not exist,
+    else "string" / "hash" / "zset" / "stream", a geo set
+    answering "zset" and a HyperLogLog "string" as Redis
+    answers; the field is ``key_type`` because ``type``
+    names the frame kind — plus the ``read_index`` /
+    ``read_term`` the type was measured at)."""
+    return request(node_addr, {"type": "client", "op": "type",
+                               "key": key}, timeout=timeout)
+
+
 def getdel(node_addr: tuple[str, int], key: str,
            timeout: float = 12.0) -> dict:
     """Atomically get a key's value and delete it, following leader
@@ -8780,6 +8894,18 @@ def main(argv: list[str] | None = None) -> int:
         help="print the length of the string at key (0 when the key "
              "does not exist); a non-string value fails")
     p_strlen.add_argument("key")
+    p_exists = sub.add_parser(
+        "exists",
+        help="print how many of the named keys exist (a key "
+             "named twice counts twice)")
+    p_exists.add_argument("keys", nargs="+",
+                          help="keys to check, in order")
+    p_type = sub.add_parser(
+        "type",
+        help="print the type of the value at key: none, string, "
+             "hash, zset, or stream (a geo set prints zset and "
+             "a HyperLogLog prints string, as Redis TYPE does)")
+    p_type.add_argument("key")
     p_getdel = sub.add_parser(
         "getdel",
         help="atomically print the value at key and delete it "
@@ -10319,7 +10445,8 @@ def main(argv: list[str] | None = None) -> int:
     msg: dict = {"type": "client", "op": op}
     if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
               "incrbyfloat",
-              "setnx", "getset", "append", "strlen", "getdel",
+              "setnx", "getset", "append", "strlen", "type",
+              "getdel",
               "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
@@ -10355,6 +10482,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["pairs"] = [[args.pairs[i], args.pairs[i + 1]]
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
+        msg["keys"] = args.keys
+    elif op == "exists":
         msg["keys"] = args.keys
     elif op in ("zdiff", "zunion", "zinter"):
         msg["keys"] = args.keys
@@ -10908,6 +11037,10 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("length"))
         elif op == "strlen":
             print(resp.get("length"))
+        elif op == "exists":
+            print(resp.get("exists"))
+        elif op == "type":
+            print(resp.get("key_type"))
         elif op == "getdel":
             old = resp.get("value")
             print(old if old is not None else "(nil)")

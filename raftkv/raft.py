@@ -3018,6 +3018,36 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_exists(self, msg: dict) -> dict:
+        """Serve a presence count: how many of the named keys
+        exist — Redis EXISTS, a key named twice counting twice
+        — answered from the same ReadIndex/lease path as a
+        ``get`` / ``mget``: one leadership confirmation and one
+        apply wait for the whole batch, so the count reflects
+        the committed state as of the read index it names,
+        exactly as linearizable, and a session read carries the
+        same watermark a get would. The reply carries
+        ``exists`` plus the same ``read_index`` / ``read_term``
+        a single read carries. Keys are a list of 1 to
+        MAX_MGET_KEYS strings — the same cap as an mget, for
+        the same reason — validated here, so a malformed
+        request is a client error, not a count of nonsense;
+        the store validates them itself too."""
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > MAX_MGET_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "exists takes a list of 1-"
+                             f"{MAX_MGET_KEYS} keys"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(exists_keys=keys,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_zdiff(self, msg: dict) -> dict:
         """Serve a sorted-set difference: the members of the
         first source held by no later source, with their scores
@@ -3262,6 +3292,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_mget(msg)
+        if op == "exists":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_exists(msg)
         if op == "zdiff":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -3545,7 +3580,7 @@ class RaftNode:
         if op not in ("set", "get", "del", "cas", "ttl", "expire",
                       "expireat", "pexpireat",
                       "incr", "incrbyfloat", "setnx", "getset",
-                      "append", "strlen",
+                      "append", "strlen", "type",
                       "getdel", "getrange", "setrange", "getex",
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
@@ -3585,7 +3620,7 @@ class RaftNode:
                     "error": "op must be set/get/del/cas/ttl/expire/"
                              "expireat/pexpireat/"
                              "incr/incrbyfloat/setnx/getset/append/"
-                             "strlen/getdel/"
+                             "strlen/type/getdel/"
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
@@ -3625,6 +3660,25 @@ class RaftNode:
             if error is not None:
                 return error
             return self._serve_read(strlen_key=key, min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "type":
+            # A type query: the type of the value at this key —
+            # "none" for a missing key, else "string" / "hash" /
+            # "zset" / "stream", a geo set answering "zset" and
+            # a HyperLogLog "string" exactly as Redis answers —
+            # Redis TYPE. It rides the same ReadIndex/lease
+            # path as a ``get``, so the type reflects the
+            # committed state as of the read index it names,
+            # exactly as linearizable, and a session read
+            # carries the same watermark a get would. The reply
+            # field is ``key_type``, not ``type``: ``type``
+            # already names the frame kind ("client_response")
+            # in every reply this protocol sends.
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(type_key=key, min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "getrange":
@@ -7767,6 +7821,8 @@ class RaftNode:
                     stale_ok: bool = False,
                     ttl_key: str | None = None,
                     strlen_key: str | None = None,
+                    exists_keys: list[str] | None = None,
+                    type_key: str | None = None,
                     getrange_key: str | None = None,
                     getrange_start: int | None = None,
                     getrange_end: int | None = None,
@@ -7906,6 +7962,15 @@ class RaftNode:
         of the string value at that key, 0 for a missing key,
         Redis STRLEN — read off the applied state machine the
         same way, so it is exactly as linearizable as a ``get``.
+        ``exists_keys`` serves a presence count instead — how
+        many of those keys exist, a key named twice counting
+        twice, Redis EXISTS — read off the applied state
+        machine the same way, so it is exactly as
+        linearizable as a ``get``. ``type_key`` serves a type
+        query instead — "none" for a missing key, else the
+        value's type name, Redis TYPE, carried in the reply's
+        ``key_type`` field (``type`` names the frame kind) —
+        read off the applied state machine the same way.
         ``getrange_key`` serves a substring query instead — the
         characters from ``getrange_start`` to ``getrange_end``
         inclusive, negative indexes counting back from the end
@@ -8382,6 +8447,29 @@ class RaftNode:
                 # read index it was measured at.
                 try:
                     return {"length": self.sm.strlen(strlen_key)}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if exists_keys is not None:
+                # A presence count: how many of the named keys
+                # exist, a key named twice counting twice —
+                # Redis EXISTS. Every value kind counts the
+                # same, and an empty string value is present.
+                # A malformed key list is a client error, from
+                # the store's own validation, carried the same
+                # way strlen's wrongtype is.
+                try:
+                    return {"exists": self.sm.exists(exists_keys)}
+                except ValueError as e:
+                    return {"status": "error", "error": str(e)}
+            if type_key is not None:
+                # A type query: "none" for a missing key, else
+                # the value's type name — Redis TYPE, in the
+                # ``key_type`` field, since ``type`` names the
+                # frame kind. A non-string value is a client
+                # error, with the same rule as strlen, carried
+                # the same way.
+                try:
+                    return {"key_type": self.sm.key_type(type_key)}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if getrange_key is not None:

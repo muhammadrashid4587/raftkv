@@ -7602,6 +7602,60 @@ class KVStore:
                 f"strlen failed: value of {key!r} is not a string")
         return len(value)
 
+    def exists(self, keys: list[str]) -> int:
+        """How many of ``keys`` exist — Redis EXISTS. A key named
+        twice counts twice when it exists, exactly as Redis
+        counts it, so ``exists k k`` answers 2 for a present
+        ``k``. Every value kind counts the same: a string, hash,
+        sorted set, stream, geo set, or HyperLogLog key is
+        present or it is not, and an empty string value is
+        present — presence is membership in the keyspace, not
+        truthiness of the value. Raises ValueError when ``keys``
+        is not a list of 1-1000 strings — the same cap an mget
+        batch carries, for the same reason: the keys ride in
+        one frame, so an unbounded list would let one request
+        grow without limit. Pure read: no log entry, no state
+        change."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError("exists takes a list of 1-1000 keys")
+        return sum(1 for k in keys if k in self._data)
+
+    def key_type(self, key: str) -> str:
+        """The type of the value at ``key`` — Redis TYPE:
+        ``"none"`` when the key does not exist, else
+        ``"string"``, ``"hash"``, ``"zset"``, or ``"stream"``.
+        A geo set answers ``"zset"`` and a HyperLogLog answers
+        ``"string"``, exactly as Redis answers for its own geo
+        sets (sorted sets underneath) and HyperLogLogs (string
+        blobs underneath) — so TYPE cannot tell a geo key from
+        a plain sorted set, or an HLL key from a plain string;
+        that is Redis's own limit, kept here rather than
+        inventing type names Redis clients would not expect.
+        The blob markers decide, with the same collision class
+        every ``is_*`` check has: a plain string hand-built to
+        a blob's exact shape reads as that blob's type. Raises
+        TypeError when the value is not a string: every value
+        this store holds is a string, so only a hand-built
+        state can do that, but the check keeps the read honest
+        instead of naming a type for something that has none,
+        like strlen. Pure read: no log entry, no state
+        change."""
+        value = self._data.get(key)
+        if value is None:
+            return "none"
+        if not isinstance(value, str):
+            raise TypeError(
+                f"type failed: value of {key!r} is not a string")
+        if is_hash(value):
+            return "hash"
+        if is_zset(value) or is_geo(value):
+            return "zset"
+        if is_stream(value):
+            return "stream"
+        return "string"
+
     def keys(self, prefix: str = "", start_after: str | None = None,
              limit: int = 1000) -> tuple[list[str], bool]:
         """One page of the store's keys, sorted, optionally

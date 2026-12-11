@@ -6250,7 +6250,39 @@ entries left in `log.jsonl` are dropped by their index on reload.
   forever, and a competing popper that logs between this
   wait waking and this pop's entry can take the member
   first, answering nil with `timed_out` false.
+  Since v0.115.0 the keyspace reads are here: `exists key
+  [key ...]` (`Session.exists(keys)`, `client.exists(addr,
+  keys)`, `exists` on the CLI) counts how many of the named
+  keys exist — a key named twice counts twice, every value
+  kind counts the same, and an empty string value is
+  present — Redis EXISTS; and `type key` (`Session.type(key)`,
+  `client.type(addr, key)`, `type` on the CLI) names the
+  value's type — "none" for a missing key, else "string" /
+  "hash" / "zset" / "stream", a geo set answering "zset"
+  and a HyperLogLog "string" exactly as Redis TYPE answers
+  for its own geo sets and HyperLogLogs. The reply fields
+  are `exists` and `key_type` (`type` already names the
+  frame kind in every reply). Both ride the same
+  ReadIndex/lease path as a `get` — one leadership
+  confirmation and one apply wait for the whole exists
+  batch, like an mget — so they are exactly as
+  linearizable, a session read carries the same watermark
+  and advances it from `read_index`, and a stale read is
+  served from a follower lease. Exists takes 1-1000 string
+  keys, the mget cap; bad keys are client errors, and
+  neither is a pipeline op, since the pipeline carries
+  writes only. `tests/test_exists_type.py` proves it:
+  every value kind at the store, duplicates counting per
+  naming, last-field deletion and log-TTL expiry turning
+  a key back to "none", bad args, follower redirect and
+  stale follower-lease reads, and session/module/CLI end
+  to end. The honest limits are Redis's own, kept: TYPE
+  cannot tell a geo key from a plain sorted set or an
+  HLL key from a plain string, and a plain string
+  hand-built to a blob's exact shape reads as that blob's
+  type — the same marker collision every WRONGTYPE check
+  already has.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: EXISTS / TYPE, the keyspace
-  reads every other command's WRONGTYPE answers imply.
+  by the next run — candidate: RENAME / RENAMENX, the
+  keyspace write EXISTS / TYPE now make discoverable.
