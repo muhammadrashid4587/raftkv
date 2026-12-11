@@ -2988,6 +2988,44 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_zdiff(self, msg: dict) -> dict:
+        """Serve a sorted-set difference: the members of the
+        first source held by no later source, with their scores
+        from the first source — Redis ZDIFF, the read-only
+        counterpart of zdiffstore — through the same
+        ReadIndex/lease path as a ``get``, so the members
+        reflect the committed state as of the read index it
+        names, exactly as linearizable, and a session read
+        carries the same watermark a get would. The sources are
+        a non-empty list of at most ZUNIONSTORE_MAX_KEYS string
+        keys — the same cap as a zdiffstore, for the same
+        reason — and ``withscores`` must be a bool when one is
+        given, so a malformed difference is a client error, not
+        a list of nonsense; the store validates the keys itself
+        too, so a hand-built request is an error there as well.
+        A missing source counts as an empty set and a plain
+        string source is a client error, both decided at serve
+        time (see _serve_read)."""
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > ZUNIONSTORE_MAX_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "zdiff takes a list of 1-"
+                             f"{ZUNIONSTORE_MAX_KEYS} keys"}
+        withscores = msg.get("withscores", False)
+        if not isinstance(withscores, bool):
+            return {"type": "client_response", "status": "error",
+                    "error": "zdiff withscores must be a bool"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(zdiff_keys=keys,
+                                zdiff_withscores=withscores,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_mset(self, msg: dict) -> dict:
         """Serve a multi-set: many key/value pairs in one request,
         appended as ONE log entry and applied atomically at that
@@ -3094,6 +3132,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_mget(msg)
+        if op == "zdiff":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_zdiff(msg)
         if op == "keys":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -7433,6 +7476,8 @@ class RaftNode:
                     zscan_cursor: int = 0,
                     zscan_match: str | None = None,
                     zscan_count: int = 10,
+                    zdiff_keys: list[str] | None = None,
+                    zdiff_withscores: bool = False,
                     xlen_key: str | None = None,
                     xrange_key: str | None = None,
                     xrange_start: str = "-",
@@ -8125,6 +8170,25 @@ class RaftNode:
                     return {"members": self.sm.zrange(
                         zrange_key, zrange_start, zrange_stop,
                         zrange_withscores)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if zdiff_keys is not None:
+                # The difference of several sorted sets: the
+                # members of the first source held by no later
+                # source, with their scores from the first
+                # source, in score order — or the [member,
+                # score] pairs with withscores, Redis ZDIFF —
+                # with the same wrongtype rule as zrange: a
+                # plain string source is a client error, not a
+                # list, carried the same way, overriding the
+                # "ok" in the response literal. A bad key list
+                # is the same kind of error, from the store's
+                # own validation. A missing source counts as an
+                # empty set, so a difference against one keeps
+                # the first set whole.
+                try:
+                    return {"members": self.sm.zdiff(
+                        zdiff_keys, zdiff_withscores)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if zscore_key is not None:

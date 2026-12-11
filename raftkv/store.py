@@ -6859,6 +6859,52 @@ class KVStore:
         stored = _zset_members(value)
         return [stored.get(m) for m in members]
 
+    def zdiff(self, keys: list[str],
+              withscores: bool = False) -> list:
+        """The members of the first sorted set held by no later
+        source, with their scores from the first source exactly
+        as they stood — there are no weights or aggregate to
+        combine, unlike a zunion — Redis ZDIFF, in the same
+        score order zrange reads members in: score first,
+        member name second, so ties break lexicographically. A
+        missing source counts as an empty set, so a difference
+        against one keeps the first set whole, and one source
+        alone is the set itself. With ``withscores`` each member
+        rides along with its score as a [member, score] pair,
+        like zrange's WITHSCORES, instead of a bare member.
+        Raises TypeError when a source value is not a sorted
+        set, like zrange on a plain string, and ValueError for
+        a bad key list — not a list, empty, longer than
+        ZUNIONSTORE_MAX_KEYS, or holding a non-string — checked
+        before any source is looked up, so a bad list is an
+        error even when every source is missing, like zmscore.
+        Pure read: no log entry, no state change."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > ZUNIONSTORE_MAX_KEYS
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                "zdiff keys must be a list of 1 to "
+                f"{ZUNIONSTORE_MAX_KEYS} strings")
+        sources: list[dict[str, float]] = []
+        for source in keys:
+            current = self._data.get(source)
+            if current is None:
+                sources.append({})
+                continue
+            if not is_zset(current):
+                raise TypeError(
+                    f"zdiff failed: value of {source!r} is not "
+                    "a sorted set")
+            sources.append(_zset_members(current))
+        rest = sources[1:]
+        result = {member: score
+                  for member, score in sources[0].items()
+                  if all(member not in other for other in rest)}
+        ordered = _zset_ordered(result)
+        if withscores:
+            return [[member, score] for member, score in ordered]
+        return [member for member, _ in ordered]
+
     def zrangebylex(self, key: str, min_name, max_name,
                     offset: int = 0,
                     count: int | None = None) -> list:

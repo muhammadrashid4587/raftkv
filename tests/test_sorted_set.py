@@ -280,6 +280,13 @@ def zdiffstore(addr, dest="diff", keys=None, client_id=None,
     return client_request(addr, msg)
 
 
+def zdiff(addr, keys=None, withscores=False):
+    return client_request(addr, {"type": "client", "op": "zdiff",
+                                 "keys": keys if keys is not None
+                                 else ["a", "b"],
+                                 "withscores": withscores})
+
+
 def zremrangebyscore(addr, key="board", min_score="-inf",
                      max_score="+inf", client_id=None,
                      request_id=None):
@@ -1081,6 +1088,65 @@ class TestSortedSetStore(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad_keys)):
                 store.apply({"op": "zdiffstore", "key": "d",
                              "keys": bad_keys})
+
+    def test_zdiff_keeps_only_first_set_members(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 3.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 10.0], ["dan", 4.0]]})
+        store.apply({"op": "zadd", "key": "c",
+                     "pairs": [["carol", 9.0]]})
+        # Only alice is in a and in neither b nor c — the kept
+        # members come back in score order, like a zrange.
+        self.assertEqual(store.zdiff(["a", "b", "c"]),
+                         ["alice"])
+        # With scores the kept members ride with the scores
+        # from the first source exactly as they stood.
+        self.assertEqual(store.zdiff(["a", "b", "c"], True),
+                         [["alice", 1.0]])
+        # A difference against a missing source keeps the first
+        # set whole, in score order.
+        self.assertEqual(store.zdiff(["a", "nope"]),
+                         ["alice", "bob", "carol"])
+        self.assertEqual(store.zdiff(["a", "nope"], True),
+                         [["alice", 1.0], ["bob", 2.0],
+                          ["carol", 3.0]])
+        # One source alone is the set itself.
+        self.assertEqual(store.zdiff(["b"], True),
+                         [["dan", 4.0], ["bob", 10.0]])
+        # A difference that keeps nothing is an empty list, not
+        # an error — a read deletes nothing.
+        self.assertEqual(store.zdiff(["a", "a"]), [])
+        self.assertEqual(store.zdiff(["nope", "a"]), [])
+        # The first source is untouched: a read writes nothing.
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0], ["bob", 2.0],
+                          ["carol", 3.0]])
+
+    def test_zdiff_wrongtype(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        # A plain-string source fails distinctly — whether it
+        # is the first source or a later one — and writes
+        # nothing.
+        with self.assertRaises(TypeError):
+            store.zdiff(["s", "a"])
+        with self.assertRaises(TypeError):
+            store.zdiff(["a", "s"])
+        self.assertEqual(store.zrange("a", 0, -1, True),
+                         [["alice", 1.0]])
+
+    def test_zdiff_rejects_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0]]})
+        for bad_keys in ([], "a", [1], ["a"] * 1001):
+            with self.assertRaises(ValueError, msg=repr(bad_keys)):
+                store.zdiff(bad_keys)
 
     def test_zadd_keeps_ttl_deadline(self):
         # A successful zadd is an update, not a fresh set: the
@@ -4657,6 +4723,158 @@ class TestSortedSetCluster(unittest.TestCase):
                 node = cluster.nodes[node_id]
                 self.assertTrue(wait_for_members(
                     node, "diff", ["alice", "carol"]))
+        finally:
+            cluster.stop_all()
+
+    def test_zdiff_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]])
+                .get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["bob", 10.0], ["dan", 4.0]])
+                .get("zadd"), 2)
+            resp = zdiff(addr, keys=["a", "b"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             ["alice", "carol"], resp)
+            resp = zdiff(addr, keys=["a", "b"], withscores=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             [["alice", 1.0], ["carol", 3.0]], resp)
+            # A missing source keeps the first set whole.
+            resp = zdiff(addr, keys=["a", "nope"])
+            self.assertEqual(resp.get("members"),
+                             ["alice", "bob", "carol"], resp)
+            # An empty difference is an empty list, not an error.
+            resp = zdiff(addr, keys=["a", "a"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"), [], resp)
+            # The underlying sets replicated: every node's own
+            # state machine answers the same difference — after
+            # waiting for the zadds to reach it, since the
+            # direct state-machine read has no ReadIndex wait.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "b", ["dan", "bob"]))
+                self.assertEqual(node.sm.zdiff(["a", "b"]),
+                                 ["alice", "carol"])
+        finally:
+            cluster.stop_all()
+
+    def test_zdiff_on_plain_string_is_client_error(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a", pairs=[["alice", 1.0]])
+                .get("zadd"), 1)
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            resp = zdiff(addr, keys=["s", "a"])
+            self.assertEqual(resp.get("status"), "error", resp)
+            self.assertIn("not a sorted set",
+                          resp.get("error", ""), resp)
+            resp = zdiff(addr, keys=["a", "s"])
+            self.assertEqual(resp.get("status"), "error", resp)
+            # A read wrote nothing anywhere.
+            for node_id in cluster.live:
+                self.assertTrue(
+                    wait_for_key(cluster.nodes[node_id], "s",
+                                 "plain"))
+                self.assertEqual(
+                    cluster.nodes[node_id].sm.zcard("diff"), 0)
+        finally:
+            cluster.stop_all()
+
+    def test_zdiff_rejects_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            for resp in (zdiff(addr, keys=[]),
+                         zdiff(addr, keys=["a"] * 1001),
+                         zdiff(addr, keys=[1])):
+                self.assertEqual(resp.get("status"), "error", resp)
+            resp = client_request(
+                addr, {"type": "client", "op": "zdiff",
+                       "keys": ["a"], "withscores": "yes"})
+            self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zadd_then_zdiff_sees_it(self):
+        # A Session read after its own write sees the members
+        # that write added — read-your-writes through the same
+        # watermark a get uses.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd("a", {"alice": 1.0,
+                                          "bob": 2.0,
+                                          "carol": 3.0})
+                self.assertEqual(resp.get("zadd"), 3, resp)
+                resp = session.zadd("b", {"bob": 10.0})
+                self.assertEqual(resp.get("zadd"), 1, resp)
+                self.assertEqual(
+                    session.zdiff(["a", "b"]).get("members"),
+                    ["alice", "carol"])
+                self.assertEqual(
+                    session.zdiff(["a", "b"], True).get("members"),
+                    [["alice", 1.0], ["carol", 3.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zdiff_cli(self):
+        # The ``zdiff`` CLI subcommand prints the members as
+        # JSON, or the [member, score] pairs with --withscores.
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]])
+                .get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["bob", 10.0]])
+                .get("zadd"), 1)
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zdiff",
+                 "a", "b"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             ["alice", "carol"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "zdiff",
+                 "a", "b", "--withscores"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout),
+                             [["alice", 1.0], ["carol", 3.0]])
         finally:
             cluster.stop_all()
 

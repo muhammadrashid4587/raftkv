@@ -3457,6 +3457,47 @@ class Session:
                      "key": dest, "keys": list(keys)}
         return self._write(msg)
 
+    def zdiff(self, keys: list[str],
+              withscores: bool = False) -> dict:
+        """Ask for the members of the first sorted set held by no
+        later source, with their scores from the first source —
+        Redis ZDIFF, the read-only counterpart of zdiffstore: a
+        missing source counts as an empty set, so a difference
+        against one keeps the first set whole, and a source
+        holding a plain string is a client error, not a list.
+        With ``withscores`` each member rides along with its
+        score as a [member, score] pair. It rides the same
+        ReadIndex path as ``get``, so it carries the same session
+        watermark and advances the read watermark from the
+        reply's ``read_index`` exactly the same way: a difference
+        queried after your own write shows the members that
+        write added, and a later read never goes backwards past
+        it. An empty list is a client error — the server rejects
+        it — so this returns the error response instead of
+        sending it."""
+        if not keys:
+            return {"type": "client_response", "status": "error",
+                    "error": "zdiff takes a list of 1-1000 keys"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zdiff",
+                     "keys": list(keys), "withscores": withscores,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def get(self, key: str) -> dict:
         # The read carries the higher of the two watermarks — the
         # last acknowledged write, or the newest state a previous
@@ -7504,6 +7545,33 @@ def zdiffstore(node_addr: tuple[str, int], dest: str,
     return request(node_addr, msg, timeout=timeout)
 
 
+def zdiff(node_addr: tuple[str, int], keys: list[str],
+          withscores: bool = False, timeout: float = 12.0) -> dict:
+    """Ask for the members of the first sorted set held by no
+    later source, following leader redirects like ``request`` —
+    Redis ZDIFF, the read-only counterpart of ZDIFFSTORE.
+
+    One request serves the members through the leader's ReadIndex
+    path, so they reflect the committed state as of one read
+    index, exactly as linearizable as a ``get``. The reply is the
+    plain zdiff response (``status`` ``ok`` with ``members`` —
+    the member names, in score order, or the [member, score]
+    pairs with withscores, an empty list when the first source
+    does not exist or nothing survives the difference — plus
+    the ``read_index`` / ``read_term`` it was measured at). A
+    missing source counts as an empty set, so a difference
+    against one keeps the first set whole; at most 1000 source
+    keys per call. A plain string source is a client error, not
+    a list. An empty list never goes on the wire and returns
+    the server's error shape instead."""
+    if not keys:
+        return {"type": "client_response", "status": "error",
+                "error": "zdiff takes a list of 1-1000 keys"}
+    msg: dict = {"type": "client", "op": "zdiff",
+                 "keys": list(keys), "withscores": withscores}
+    return request(node_addr, msg, timeout=timeout)
+
+
 def hexists(node_addr: tuple[str, int], key: str, field: str,
             timeout: float = 12.0) -> dict:
     """Ask whether ``field`` is set in the hash at ``key``,
@@ -9225,6 +9293,19 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_zdiffstore.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_zdiff = sub.add_parser(
+        "zdiff",
+        help="print the members of the first sorted set held by "
+             "no later source, in score order, as JSON ([] when "
+             "the first source does not exist or nothing survives "
+             "the difference; a missing source counts as an empty "
+             "set)")
+    p_zdiff.add_argument("keys", nargs="+",
+                         help="source keys: k1 k2 ... "
+                              "(at most 1000 keys)")
+    p_zdiff.add_argument("--withscores", action="store_true",
+                         help="print [member, score] pairs instead "
+                              "of bare member names")
     p_zremrangebyscore = sub.add_parser(
         "zremrangebyscore",
         help="delete the members of the sorted set at key whose "
@@ -9491,6 +9572,9 @@ def main(argv: list[str] | None = None) -> int:
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
         msg["keys"] = args.keys
+    elif op == "zdiff":
+        msg["keys"] = args.keys
+        msg["withscores"] = args.withscores
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -10179,6 +10263,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zrangestore"))
         elif op == "zdiffstore":
             print(resp.get("zdiffstore"))
+        elif op == "zdiff":
+            print(json.dumps(resp.get("members")))
         elif op == "mget":
             print(json.dumps(resp.get("values")))
         elif op == "keys":

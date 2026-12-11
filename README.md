@@ -5464,6 +5464,21 @@ entries left in `log.jsonl` are dropped by their index on reload.
   cannot be promoted, a down learner fails the promote and stays
   a learner until it catches up, and a promoted node restarts
   as a voter, not a learner.
+- **Sorted-set difference read (ZDIFF)** — done in v0.107.0:
+  `zdiff key [key ...] [--withscores]` answers the members of
+  the first source held by no later source, with their scores
+  from the first source, in score order — Redis ZDIFF, the
+  read-only counterpart of zdiffstore: a missing source counts
+  as an empty set, one source alone is the set itself, and a
+  plain-string source is a client error. It is a pure read
+  through the ReadIndex/lease path, like a `get`, with the same
+  session watermark, and `Session.zdiff` / `client.zdiff` /
+  `zdiff` on the CLI expose it. `tests/test_sorted_set.py`
+  proves it: the difference with and without WITHSCORES, the
+  missing-source and single-source cases, the empty difference,
+  WRONGTYPE at the wire and in the store, bad keys rejected,
+  replication to every node, session read-your-writes, and the
+  CLI end to end.
 - **Sorted sets (ZADD / ZRANGE / ZSCORE / ZCARD)** — since v0.95.0
   `zadd key member score [member score ...]` (`zadd` on the CLI, or
   the `zadd` client op on the wire) adds members with scores to the
@@ -5886,8 +5901,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   end to end. The honest limit is the same growth as a
   zunionstore: the whole stored set is one blob, so a stored
   range of a large set rewrites the blob whole — there is no
-  index over members. The roadmap is exhausted again, so the
-  next real thing is a new roadmap item grounded in this
-  project's purpose, proposed by the next run — candidates:
-  ZDIFF (the read-only difference) and the unified ZRANGE with
-  BYSCORE / BYLEX / REV / LIMIT / WITHSCORES.
+  index over members.
+  Since v0.107.0 the surface has the read-only half too:
+  `zdiff key [key ...] [--withscores]` (`zdiff` on the CLI, or
+  the `zdiff` client op on the wire) answers the members of the
+  first source held by no later source, with their scores from
+  the first source exactly as they stood — Redis ZDIFF — in the
+  same score order zrange reads members in, or the [member,
+  score] pairs with `--withscores`. A missing source counts as
+  an empty set, so a difference against one keeps the first set
+  whole, and one source alone is the set itself. It is a pure
+  read: no log entry, no state change, no watch event — it rides
+  the same ReadIndex/lease path as a `get`, so the members
+  reflect the committed state as of the read index it names,
+  exactly as linearizable, a session read carries the same
+  watermark a get would, and a stale zdiff is served from a
+  follower lease exactly like a stale `get`. A source holding a
+  plain string is a client error, not a list, and at most 1000
+  source keys per call, the same cap as a zdiffstore.
+  `Session.zdiff`, `client.zdiff`, and `zdiff` on the CLI
+  expose it. `tests/test_sorted_set.py` proves it: the
+  difference keeping only the members no later source holds
+  with the scores from the first source, in score order, with
+  and without WITHSCORES, a missing source keeping the first
+  set whole, one source alone, an empty difference answering
+  an empty list, WRONGTYPE on a string source at the wire and
+  in the store, bad keys rejected, replication to every node,
+  session read-your-writes, and the CLI end to end. The honest
+  limit is the same growth as a zunionstore: the difference is
+  computed from the whole blobs, so a difference over large
+  sets reads the blobs whole — there is no index over members.
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: the unified ZRANGE with BYSCORE
+  / BYLEX / REV / LIMIT / WITHSCORES.
