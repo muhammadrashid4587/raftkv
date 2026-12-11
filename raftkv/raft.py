@@ -1999,6 +1999,30 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+                elif (op == "zmpop" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("zmpop") is not None):
+                    # A zmpop that popped members fires on the
+                    # key it popped from — named in the reply,
+                    # since the command offered several — like
+                    # the change it made: a ``del`` when the
+                    # last member took that key with it, a
+                    # ``set`` with the new (sorted-set blob)
+                    # value while members remain. One that
+                    # popped nothing — every key missing —
+                    # changed nothing, so it fires nothing, like
+                    # a zpopmin — and a failed one wrote nothing
+                    # either.
+                    popped_key = result["zmpop"][0]
+                    if result.get("deleted"):
+                        self.watch.notify(popped_key, None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            popped_key,
+                            self.sm.get(popped_key),
+                            "set",
+                            index=self.last_applied)
                 elif (op in ("zunionstore", "zinterstore",
                              "zrangestore", "zdiffstore")
                         and result is not None
@@ -2278,7 +2302,7 @@ class RaftNode:
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
-                           "zincrby", "zpopmin", "zpopmax",
+                           "zincrby", "zpopmin", "zpopmax", "zmpop",
                            "zunionstore", "zinterstore",
                            "zrangestore", "zdiffstore",
                            "xadd", "xtrim", "xdel",
@@ -2372,7 +2396,9 @@ class RaftNode:
         zremrangebylex; the member's new
         score, or wrongtype / overflow for a zincrby; the popped
         [member, score] pairs, or wrongtype for a zpopmin /
-        zpopmax; the count of members in the stored set, or
+        zpopmax; the [key, pairs] popped, None when every key
+        was missing, or wrongtype for a zmpop; the count of
+        members in the stored set, or
         wrongtype / overflow for a zunionstore / zinterstore; the
         count of members in the stored set, or wrongtype for a
         zrangestore / zdiffstore; the entry
@@ -3525,7 +3551,7 @@ class RaftNode:
                       "geoadd", "geodist",
                       "zadd", "zrem", "zremrangebyscore",
                       "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
-                      "zpopmax", "zrange", "zrevrange",
+                      "zpopmax", "zmpop", "zrange", "zrevrange",
                       "zscore",
                       "zrank", "zrevrank", "zcard", "zrangebyscore",
                       "zrevrangebyscore", "zcount",
@@ -3543,10 +3569,12 @@ class RaftNode:
                       "xgroup_setid", "xgroup_destroy",
                       "xgroup_delconsumer", "xgroup_createconsumer",
                       "setex") \
-                or (key is None and op != "xreadgroup_multi"):
+                or (key is None and op not in ("xreadgroup_multi",
+                                        "zmpop")):
             # A multi-stream readgroup names its streams, not one
-            # key, so it carries no "key" — every other op must
-            # name one.
+            # key, and a zmpop names its candidate keys in
+            # "keys", so neither carries a "key" — every other op
+            # must name one.
             return {"type": "client_response", "status": "error",
                     "error": "op must be set/get/del/cas/ttl/expire/"
                              "expireat/pexpireat/"
@@ -3559,7 +3587,7 @@ class RaftNode:
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
                              "zremrangebyrank/zremrangebylex/zincrby/zpopmin/"
-                             "zpopmax/zrange/zrevrange/zscore/"
+                             "zpopmax/zmpop/zrange/zrevrange/zscore/"
                              "zrank/zrevrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/zmscore/zrangebylex/"
@@ -5340,6 +5368,46 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": f"{op} count must be a positive "
                                  "integer"}
+            command["count"] = count
+        if op == "zmpop":
+            # Pop from the first non-empty sorted set among
+            # several keys, Redis ZMPOP: the keys must be a
+            # list of 1 to ZUNIONSTORE_MAX_KEYS strings (the
+            # same cap as a zunionstore, so one frame and one
+            # log entry stay bounded), ``where`` must be MIN or
+            # MAX — matched case-insensitively and normalized
+            # to upper case before it is logged, so every node
+            # applies the same spelling — and the count must be
+            # a positive integer (a bool is not one), default
+            # 1. Which key is the first non-empty one (and
+            # whether it holds a sorted set at all) is decided
+            # at apply time, like a CAS, not here. The command
+            # carries no single "key": the candidates ride in
+            # "keys" and the reply names the one popped from.
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "zmpop takes a list of 1-"
+                                 f"{ZUNIONSTORE_MAX_KEYS} keys"}
+            where = msg.get("where", "MIN")
+            if (not isinstance(where, str)
+                    or where.upper() not in ("MIN", "MAX")):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "zmpop where must be MIN or MAX"}
+            count = msg.get("count", 1)
+            if (not isinstance(count, int)
+                    or isinstance(count, bool) or count < 1):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "zmpop count must be a positive "
+                                 "integer"}
+            command.pop("key", None)
+            command["keys"] = list(keys)
+            command["where"] = where.upper()
             command["count"] = count
         if op == "xadd":
             # Append one entry to a stream, Redis XADD: the pairs

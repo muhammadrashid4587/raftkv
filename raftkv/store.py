@@ -3350,6 +3350,95 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     op: [[m, s] for m, s in popped]}
+        elif op == "zmpop":
+            # Pop from the first non-empty sorted set among
+            # ``keys``, Redis ZMPOP: keys are tried in the order
+            # given, missing (or empty) ones are skipped, and
+            # the first key holding members pops up to ``count``
+            # of them (default 1) — lowest first under MIN,
+            # highest first under MAX, ties broken by member
+            # name exactly as a zpopmin / zpopmax breaks them.
+            # The reply carries ``zmpop`` — [key, [[member,
+            # score], ...]], naming the key popped from, since
+            # the caller offered several — or None, Redis's nil,
+            # when every key is missing. The outcome is decided
+            # here, at this exact point in the log, so a retry
+            # with the same session id returns the first
+            # attempt's key and pairs from the dedup table
+            # instead of popping twice. The first key that
+            # exists decides the type too: a plain string there
+            # fails with WRONGTYPE and writes nothing, even
+            # when a later key holds a sorted set, while a
+            # plain string after the key popped from is never
+            # looked at. Popping the last member deletes that
+            # key outright, like a zpopmin — deadline and all,
+            # with ``deleted`` in the reply so the apply path
+            # fires a ``del`` watch event — and popping while
+            # members remain keeps its TTL deadline. Keys,
+            # where, and count were validated on the leader
+            # before the entry was logged (1 to 1000 string
+            # keys, MIN or MAX, a positive integer count), so
+            # by apply time they are well-formed — a hand-built
+            # log entry with bad ones still raises rather than
+            # silently writing nonsense. ``where`` is matched
+            # case-insensitively here too, so a hand-built
+            # entry spelling "min" pops the same way.
+            keys = command.get("keys")
+            where = command.get("where", "MIN")
+            count = command.get("count", 1)
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > 1000
+                    or any(not isinstance(k, str) for k in keys)):
+                raise ValueError(
+                    "zmpop keys must be a list of 1 to 1000 "
+                    "strings")
+            if (not isinstance(where, str)
+                    or where.upper() not in ("MIN", "MAX")):
+                raise ValueError("zmpop where must be MIN or MAX")
+            if (not isinstance(count, int)
+                    or isinstance(count, bool) or count < 1):
+                raise ValueError(
+                    "zmpop count must be a positive integer")
+            for key in keys:
+                current = self._data.get(key)
+                if current is None:
+                    continue
+                if not is_zset(current):
+                    return {"type": "client_response",
+                            "status": "zmpop_failed",
+                            "reason": "wrongtype",
+                            "current": current,
+                            "error": "zmpop failed: value of "
+                                     f"{key!r} is not a sorted "
+                                     "set"}
+                members = _zset_members(current)
+                if not members:
+                    continue
+                ordered = _zset_ordered(members)
+                if where.upper() == "MIN":
+                    popped = ordered[:count]
+                else:
+                    popped = list(reversed(ordered[-count:]))
+                for member, _ in popped:
+                    del members[member]
+                pairs = [[m, s] for m, s in popped]
+                if not members:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if (idx < len(self._keys)
+                            and self._keys[idx] == key):
+                        del self._keys[idx]
+                    self._expiry.pop(key, None)
+                    self._wall_expiry.pop(key, None)
+                    return {"type": "client_response",
+                            "status": "ok",
+                            "zmpop": [key, pairs],
+                            "deleted": True}
+                self._data[key] = _zset_value(members)
+                return {"type": "client_response", "status": "ok",
+                        "zmpop": [key, pairs]}
+            return {"type": "client_response", "status": "ok",
+                    "zmpop": None}
         elif op == "xadd":
             # Append one entry to a stream, Redis XADD: the entry
             # is a list of [field, value] pairs, and the reply

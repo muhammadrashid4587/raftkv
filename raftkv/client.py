@@ -193,7 +193,7 @@ class Session:
                     "zremrangebyrank_failed",
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
-                    "zpopmax_failed",
+                    "zpopmax_failed", "zmpop_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
                     "xadd_failed", "xtrim_failed",
@@ -487,7 +487,7 @@ class Session:
                             "zremrangebyrank_failed",
                             "zremrangebylex_failed",
                             "zincrby_failed", "zpopmin_failed",
-                            "zpopmax_failed",
+                            "zpopmax_failed", "zmpop_failed",
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed")
                         and resp.get("index") is not None):
@@ -2749,6 +2749,49 @@ class Session:
         return self._write({"type": "client", "op": "zpopmax",
                             "key": key, "count": count})
 
+    def zmpop(self, keys: list[str], where: str = "MIN",
+              count: int = 1) -> dict:
+        """Pop from the first non-empty sorted set among ``keys``,
+        Redis ZMPOP: the keys are tried in order, missing ones
+        are skipped, and the first key holding members pops up
+        to ``count`` of them (default 1) — lowest first under
+        ``where="MIN"`` (the default), highest first under
+        ``"MAX"``, matched case-insensitively. The reply
+        carries ``zmpop`` — [key, [[member, score], ...]],
+        naming the key popped from — or None when every key
+        is missing. The outcome is decided at apply time, at
+        the entry's exact position in the log, so a retry with
+        the same session id returns the first attempt's key
+        and pairs instead of popping twice, and a pop that
+        leaves members behind keeps that key's TTL deadline,
+        like a zpopmin. A plain string at the first existing
+        key fails with ``zmpop_failed`` and reason
+        ``wrongtype`` instead of writing, even when a later
+        key holds a sorted set. Bad keys, where, or count are
+        answered locally with an error and never go on the
+        wire, like zintercard's. A successful zmpop advances
+        the write watermark from the reply's index, like any
+        other write — and so does a failed one, since it still
+        committed its entry."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "zmpop takes a list of 1-1000 keys"}
+        if (not isinstance(where, str)
+                or where.upper() not in ("MIN", "MAX")):
+            return {"type": "client_response", "status": "error",
+                    "error": "zmpop where must be MIN or MAX"}
+        if (not isinstance(count, int)
+                or isinstance(count, bool) or count < 1):
+            return {"type": "client_response", "status": "error",
+                    "error": "zmpop count must be a positive "
+                             "integer"}
+        return self._write({"type": "client", "op": "zmpop",
+                            "keys": list(keys),
+                            "where": where.upper(),
+                            "count": count})
+
     def zrange(self, key: str, start=None, stop=None,
                withscores: bool = False, by: str = "RANK",
                rev: bool = False, offset: int | None = None,
@@ -4014,7 +4057,11 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     (integers by rank, numbers or bound strings by score, bound
     strings by lex), and an optional LIMIT ``offset`` / ``count``,
     ``zdiffstore`` a string destination key and a non-empty list
-    of at most 1000 string source keys."""
+    of at most 1000 string source keys, ``zmpop`` a non-empty
+    list of at most 1000 string keys plus an optional ``where``
+    of MIN / MAX and an optional positive integer ``count``
+    (it names its candidate keys, not one key, so it carries
+    no ``key``)."""
     if not isinstance(op, dict):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be an object with "
@@ -4032,7 +4079,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "hset", "hdel",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
-                    "zpopmax", "zunionstore", "zinterstore",
+                    "zpopmax", "zmpop", "zunionstore", "zinterstore",
                     "zrangestore", "zdiffstore",
                     "setex",
                     "expireat",
@@ -4049,13 +4096,17 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_createconsumer, hset, "
                                "hdel, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
-                               "zpopmax, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
+                               "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
     key = op.get("key")
-    if not isinstance(key, str):
+    if name != "zmpop" and not isinstance(key, str):
         return None, {"type": "client_response", "status": "error",
                       "error": f"pipeline {name} needs a string key"}
-    msg: dict = {"type": "client", "op": name, "key": key}
+    # A zmpop names its candidate keys in "keys", not one key,
+    # so its message carries no "key" — every other op's does.
+    msg: dict = {"type": "client", "op": name}
+    if name != "zmpop":
+        msg["key"] = key
     if name in ("set", "cas", "setnx", "getset", "append", "setrange",
                 "setex"):
         value = op.get("value")
@@ -5025,6 +5076,39 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
             return None, {"type": "client_response", "status": "error",
                           "error": f"pipeline {name} count must be a "
                                    "positive integer"}
+        msg["count"] = count
+    if name == "zmpop":
+        # ``keys`` / ``where`` / ``count`` ride along with a
+        # pipelined zmpop, validated here so a malformed one
+        # never goes on the wire: a non-empty list of at most
+        # 1000 string keys, a where of MIN / MAX matched
+        # case-insensitively, and a positive integer count
+        # (a bool is not one), default 1 — the same shapes
+        # the server enforces.
+        keys = op.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zmpop keys must be a "
+                                   "list of 1 to 1000 strings"}
+        where = op.get("where", "MIN")
+        if (not isinstance(where, str)
+                or where.upper() not in ("MIN", "MAX")):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zmpop where must be "
+                                   "MIN or MAX"}
+        count = op.get("count", 1)
+        if (not isinstance(count, int)
+                or isinstance(count, bool) or count < 1):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline zmpop count must be a "
+                                   "positive integer"}
+        msg["keys"] = list(keys)
+        msg["where"] = where.upper()
         msg["count"] = count
     if name in ("zunionstore", "zinterstore"):
         # ``keys`` / ``weights`` / ``aggregate`` ride along with
@@ -7179,6 +7263,47 @@ def zpopmax(node_addr: tuple[str, int], key: str, count: int = 1,
     deadline, like a zrem."""
     return request(node_addr, {"type": "client", "op": "zpopmax",
                                "key": key, "count": count},
+                   timeout=timeout)
+
+
+def zmpop(node_addr: tuple[str, int], keys: list[str],
+          where: str = "MIN", count: int = 1,
+          timeout: float = 12.0) -> dict:
+    """Pop from the first non-empty sorted set among ``keys``,
+    following leader redirects like ``request`` — Redis ZMPOP.
+
+    The keys are tried in order, missing ones are skipped, and
+    the first key holding members pops up to ``count`` of them
+    (default 1) — lowest first under ``where="MIN"`` (the
+    default), highest first under ``"MAX"``. One request
+    appends the zmpop entry, so which key pops and which pairs
+    it returns are decided at the entry's position in the log:
+    the reply is the plain zmpop response (``status`` ``ok``
+    with ``zmpop`` — [key, [[member, score], ...]], naming the
+    key popped from, or None when every key is missing — plus
+    ``deleted`` when the last member took that key with it —
+    or ``zmpop_failed`` with reason ``wrongtype`` when the
+    first existing key holds a plain string). Bad keys, where,
+    or count are answered locally with an error and never go
+    on the wire. A pop that leaves members behind keeps that
+    key's TTL deadline, like a zpopmin."""
+    if (not isinstance(keys, list) or not keys
+            or len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "zmpop takes a list of 1-1000 keys"}
+    if (not isinstance(where, str)
+            or where.upper() not in ("MIN", "MAX")):
+        return {"type": "client_response", "status": "error",
+                "error": "zmpop where must be MIN or MAX"}
+    if (not isinstance(count, int) or isinstance(count, bool)
+            or count < 1):
+        return {"type": "client_response", "status": "error",
+                "error": "zmpop count must be a positive integer"}
+    return request(node_addr, {"type": "client", "op": "zmpop",
+                               "keys": list(keys),
+                               "where": where.upper(),
+                               "count": count},
                    timeout=timeout)
 
 
@@ -9802,6 +9927,31 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_zpopmax.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_zmpop = sub.add_parser(
+        "zmpop",
+        help="pop members from the first non-empty sorted set "
+             "among KEYS (missing keys are skipped) and print "
+             "[key, [[member, score], ...]] as JSON, or (nil) "
+             "when every key is missing; popping the last "
+             "member deletes that key")
+    p_zmpop.add_argument("keys", nargs="+",
+                         help="candidate keys in order: k1 k2 ... "
+                              "(at most 1000 keys)")
+    p_zmpop.add_argument("--where", choices=["MIN", "MAX"],
+                         default="MIN",
+                         help="pop the lowest-scored members "
+                              "(MIN, the default) or the "
+                              "highest-scored (MAX)")
+    p_zmpop.add_argument("--count", type=int, default=1,
+                         help="how many members to pop "
+                              "(default 1)")
+    p_zmpop.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_zmpop.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_add = sub.add_parser("add-server",
                            help="add a server to the cluster (Raft §6)")
     p_add.add_argument("server_id")
@@ -9968,6 +10118,10 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "zintercard":
         msg["keys"] = args.keys
         msg["limit"] = args.limit
+    elif op == "zmpop":
+        msg["keys"] = args.keys
+        msg["where"] = args.where
+        msg["count"] = args.count
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -10426,7 +10580,7 @@ def main(argv: list[str] | None = None) -> int:
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
-              "zincrby", "zpopmin", "zpopmax",
+              "zincrby", "zpopmin", "zpopmax", "zmpop",
               "zunionstore", "zinterstore",
               "zrangestore", "zdiffstore",
               "setex",
@@ -10639,6 +10793,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("zpopmin")))
         elif op == "zpopmax":
             print(json.dumps(resp.get("zpopmax")))
+        elif op == "zmpop":
+            popped = resp.get("zmpop")
+            print(json.dumps(popped) if popped is not None
+                  else "(nil)")
         elif op == "zrange":
             print(json.dumps(resp.get("members")))
         elif op == "zrevrange":

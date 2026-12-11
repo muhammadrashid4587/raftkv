@@ -6132,7 +6132,66 @@ entries left in `log.jsonl` are dropped by their index on reload.
   blobs whole before counting — the LIMIT early exit saves
   the probing, not the parsing, and there is no index over
   members.
+  Since v0.112.0 the multi-key pop is here too: `zmpop key
+  [key ...] [--where MIN|MAX] [--count n]` (`zmpop` on the
+  CLI, or the `zmpop` client op on the wire) pops from the
+  first non-empty sorted set among the keys — Redis ZMPOP.
+  The keys are tried in the order given, missing ones are
+  skipped, and the first key holding members pops up to
+  `count` of them (default 1) — lowest first under MIN (the
+  default), highest first under MAX, ties broken by member
+  name exactly as a zpopmin / zpopmax breaks them — even
+  when a later key holds a lower (or higher) score, and even
+  when `count` asks for more than that first set holds: the
+  pop never spills into the next key. The reply names the
+  key it popped from, `[key, [[member, score], ...]]`, since
+  the caller offered several, or is nil when every key is
+  missing — a no-op that still commits its entry, like a
+  zpopmin on a missing key. The first key that exists
+  decides the type too: a plain string there fails with
+  WRONGTYPE (`zmpop_failed`) and writes nothing, even when a
+  later key holds a sorted set, while a plain string after
+  the key popped from is never looked at. Popping the last
+  member deletes that key outright, deadline and all, with
+  `deleted` in the reply so the apply path fires a `del`
+  watch event on it; a pop that leaves members behind keeps
+  its TTL deadline and fires a `set` event, and one that
+  pops nothing fires nothing. It rides the same write path
+  as a zpopmin — one log entry deciding the key and the
+  pairs at apply time, group-commit batching, dedup by
+  session id so a retry returns the first attempt's key and
+  pairs instead of popping twice, the reply's index
+  advancing a session's watermark even on a WRONGTYPE
+  failure — and it is a pipeline op too, `{"op": "zmpop",
+  "keys": [...], "where": "MIN", "count": n}` (it names its
+  candidate keys, so it carries no single `key`). Keys (1 to
+  1000 strings, the same cap as a zunionstore), `where`
+  (MIN / MAX, matched case-insensitively), and `count` (a
+  positive integer) are client errors checked before the
+  entry is logged. `Session.zmpop`, `client.zmpop`, and
+  `zmpop` on the CLI expose it; the CLI prints the
+  `[key, pairs]` reply as JSON, or `(nil)` when every key
+  is missing. `tests/test_sorted_set.py` proves it: the
+  first-non-empty rule with missing keys skipped and no
+  spill into later keys, MIN and MAX order with a count past
+  the set, the nil answer when every key is missing,
+  WRONGTYPE at the first existing key (and a plain string
+  after the popped key never looked at) at the wire and in
+  the store, bad keys / where / count rejected, the
+  last-member-deletes-the-key rule with its watch events,
+  the TTL deadline surviving a pop, the dedup retry
+  returning the first attempt's key and pairs, replication
+  to every node, session read-your-writes, a pipelined
+  zmpop, and the CLI end to end. The honest limit is the
+  one the pop family already has, widened: the candidate
+  sets are whole blobs, so finding the first non-empty one
+  parses each existing candidate it examines whole — there
+  is no index over members — and this is the non-blocking
+  form only: there is no BZMPOP, so a caller that wants to
+  wait for a member must poll or watch a key itself.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: ZMPOP, popping members from
-  the first non-empty sorted set among several keys.
+  by the next run — candidate: BZMPOP, the blocking form of
+  zmpop, waiting on the leader until one of the keys holds a
+  member (the stream blocking waits are the pattern to
+  follow, but no sorted-set blocking wait exists yet).

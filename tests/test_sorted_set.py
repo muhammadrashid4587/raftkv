@@ -64,7 +64,10 @@ created as an empty sorted set and a missing member starts at 0.
 A zpopmin / zpopmax removes and returns the lowest- /
 highest-scored members as [member, score] pairs, at most count
 of them — and popping the last member deletes the key outright,
-like a zrem. A zunionstore / zinterstore stores the union /
+like a zrem. A zmpop pops the same way from the first
+non-empty sorted set among several keys — MIN or MAX, at most
+count members — answering [key, pairs], or None when every key
+is missing. A zunionstore / zinterstore stores the union /
 intersection of several sorted sets at a destination key and
 answers how many members the stored set holds — every source
 contributing its members with their scores multiplied by its
@@ -392,6 +395,18 @@ def zpopmax(addr, key="board", count=1, client_id=None,
             request_id=None):
     msg = {"type": "client", "op": "zpopmax", "key": key,
            "count": count}
+    if client_id is not None:
+        msg["client_id"] = client_id
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return client_request(addr, msg)
+
+
+def zmpop(addr, keys=None, where="MIN", count=1, client_id=None,
+          request_id=None):
+    msg = {"type": "client", "op": "zmpop",
+           "keys": keys if keys is not None else ["a", "b"],
+           "where": where, "count": count}
     if client_id is not None:
         msg["client_id"] = client_id
     if request_id is not None:
@@ -2511,6 +2526,105 @@ class TestSortedSetStore(unittest.TestCase):
         self.assertEqual(store._expiry["b"], 15)
         store.apply({"op": "zpopmin", "key": "b", "count": 1},
                     index=6)
+        self.assertEqual(store.zscore("b", "bob"), 2.0)
+        self.assertEqual(store._expiry["b"], 15)
+        self.assertEqual(store.expire_up_to(15), ["b"])
+        self.assertIsNone(store.zscore("b", "bob"))
+
+    def test_zmpop_pops_first_nonempty_key(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "a",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 2.0]]})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["dan", 0.5]]})
+        # Missing keys are skipped; the first key holding
+        # members pops, and the later key is left alone even
+        # though count asks for more than the first key holds.
+        resp = store.apply({"op": "zmpop",
+                            "keys": ["nope", "a", "b"],
+                            "where": "MAX", "count": 99})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(
+            resp.get("zmpop"),
+            ["a", [["carol", 2.0], ["bob", 2.0],
+                   ["alice", 1.0]]], resp)
+        self.assertTrue(resp.get("deleted"))
+        self.assertEqual(store.zcard("a"), 0)
+        self.assertEqual(store.zrange("b", 0, -1), ["dan"])
+        # Now b is the first non-empty key; MIN is the default
+        # where and 1 the default count, and "min" spelled
+        # lower case pops the same way.
+        resp = store.apply({"op": "zmpop", "keys": ["a", "b"]})
+        self.assertEqual(resp.get("zmpop"),
+                         ["b", [["dan", 0.5]]], resp)
+        self.assertTrue(resp.get("deleted"))
+
+    def test_zmpop_all_missing_is_nil_noop(self):
+        store = KVStore()
+        resp = store.apply({"op": "zmpop",
+                            "keys": ["nope", "also-nope"],
+                            "where": "MIN", "count": 3})
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertIsNone(resp.get("zmpop"), resp)
+        self.assertNotIn("deleted", resp)
+        keys, _ = store.keys("")
+        self.assertEqual(keys, [])
+
+    def test_zmpop_wrongtype_first_existing_key(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "plain"})
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0]]})
+        # The first existing key decides the type: a plain
+        # string there fails even though a later key holds a
+        # sorted set, and nothing is popped.
+        resp = store.apply({"op": "zmpop",
+                            "keys": ["nope", "s", "b"],
+                            "where": "MIN", "count": 1})
+        self.assertEqual(resp.get("status"), "zmpop_failed", resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("s"), "plain")
+        self.assertEqual(store.zrange("b", 0, -1), ["alice"])
+        # A plain string after the key popped from is never
+        # looked at.
+        resp = store.apply({"op": "zmpop", "keys": ["b", "s"],
+                            "where": "MIN", "count": 1})
+        self.assertEqual(resp.get("zmpop"),
+                         ["b", [["alice", 1.0]]], resp)
+
+    def test_zmpop_reject_bad_args(self):
+        store = KVStore()
+        for command in (
+                {"op": "zmpop", "keys": []},
+                {"op": "zmpop", "keys": ["a"] * 1001},
+                {"op": "zmpop", "keys": [1]},
+                {"op": "zmpop", "keys": "a"},
+                {"op": "zmpop"},
+                {"op": "zmpop", "keys": ["a"], "where": "MIDDLE"},
+                {"op": "zmpop", "keys": ["a"], "where": None},
+                {"op": "zmpop", "keys": ["a"], "count": 0},
+                {"op": "zmpop", "keys": ["a"], "count": -1},
+                {"op": "zmpop", "keys": ["a"], "count": 1.5},
+                {"op": "zmpop", "keys": ["a"], "count": "2"},
+                {"op": "zmpop", "keys": ["a"], "count": True},
+                {"op": "zmpop", "keys": ["a"], "count": None}):
+            with self.assertRaises(ValueError, msg=repr(command)):
+                store.apply(command)
+
+    def test_zmpop_keeps_ttl_deadline(self):
+        # A pop that leaves members behind is an update, not a
+        # fresh set: the popped key's deadline survives it,
+        # like a zpopmin.
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0]]},
+                    index=5)
+        store.apply({"op": "expire", "key": "b",
+                     "ttl_entries": 10}, index=5)
+        self.assertEqual(store._expiry["b"], 15)
+        store.apply({"op": "zmpop", "keys": ["nope", "b"],
+                     "where": "MIN", "count": 1}, index=6)
         self.assertEqual(store.zscore("b", "bob"), 2.0)
         self.assertEqual(store._expiry["b"], 15)
         self.assertEqual(store.expire_up_to(15), ["b"])
@@ -6256,6 +6370,217 @@ class TestSortedSetCluster(unittest.TestCase):
             self.assertEqual(
                 cli("zintercard", "a", "b", "--limit", "0"), "2")
             self.assertEqual(cli("zintercard", "a", "nope"), "0")
+        finally:
+            cluster.stop_all()
+
+    def test_zmpop_succeeds_and_replicates(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]]).get("zadd"), 3)
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["dan", 0.5]]).get("zadd"), 1)
+            # Missing keys are skipped and a is popped first,
+            # even though b holds a lower score; a pop leaving
+            # members fires a ``set`` watch event on a.
+            t, slot = watch_in_thread(addr, "a", timeout=5.0)
+            time.sleep(0.3)  # let the watch register first
+            resp = zmpop(addr, keys=["nope", "a", "b"],
+                         where="MIN", count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(
+                resp.get("zmpop"),
+                ["a", [["alice", 1.0], ["bob", 2.0]]], resp)
+            self.assertNotIn("deleted", resp)
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(),
+                             "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "set")
+            self.assertTrue(
+                events[0]["value"].startswith(ZSET_PREFIX))
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "a", ["carol"]))
+                self.assertTrue(wait_for_members(
+                    node, "b", ["dan"]))
+            # MAX with a count past the set takes the last
+            # member, deletes a, and fires a ``del`` event.
+            t, slot = watch_in_thread(addr, "a", timeout=5.0)
+            time.sleep(0.3)
+            resp = zmpop(addr, keys=["a", "b"], where="max",
+                         count=99)
+            self.assertEqual(resp.get("zmpop"),
+                             ["a", [["carol", 3.0]]], resp)
+            self.assertTrue(resp.get("deleted"))
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(),
+                             "watch RPC did not return")
+            events = slot["resp"].get("events", [])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["op"], "del")
+            self.assertIsNone(events[0]["value"])
+            # With a gone, b pops next; then every key is
+            # missing and the answer is nil, still ok.
+            self.assertEqual(
+                zmpop(addr, keys=["a", "b"]).get("zmpop"),
+                ["b", [["dan", 0.5]]])
+            resp = zmpop(addr, keys=["a", "b"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIsNone(resp.get("zmpop"), resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zmpop_plain_string_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b", pairs=[["alice", 1.0]])
+                .get("zadd"), 1)
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            # The plain string is the first existing key, so
+            # it fails wrongtype and b keeps its member.
+            resp = zmpop(addr, keys=["nope", "s", "b"])
+            self.assertEqual(resp.get("status"), "zmpop_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype",
+                             resp)
+            self.assertEqual(resp.get("current"), "plain", resp)
+            self.assertEqual(zcard(addr, key="b").get("zcard"), 1)
+            for resp in (
+                    zmpop(addr, keys=[]),
+                    zmpop(addr, keys=["b"] * 1001),
+                    zmpop(addr, keys=[1]),
+                    zmpop(addr, keys="b"),
+                    zmpop(addr, keys=["b"], where="MIDDLE"),
+                    zmpop(addr, keys=["b"], where=None),
+                    zmpop(addr, keys=["b"], count=0),
+                    zmpop(addr, keys=["b"], count=-1),
+                    zmpop(addr, keys=["b"], count=1.5),
+                    zmpop(addr, keys=["b"], count="2"),
+                    zmpop(addr, keys=["b"], count=True)):
+                self.assertEqual(resp.get("status"), "error", resp)
+            # None of the bad calls popped anything.
+            self.assertEqual(zcard(addr, key="b").get("zcard"), 1)
+        finally:
+            cluster.stop_all()
+
+    def test_zmpop_retry_returns_first(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0]])
+                .get("zadd"), 2)
+            first = zmpop(addr, keys=["a"], count=1,
+                          client_id="s1", request_id="1")
+            self.assertEqual(first.get("zmpop"),
+                             ["a", [["alice", 1.0]]], first)
+            retry = zmpop(addr, keys=["a"], count=1,
+                          client_id="s1", request_id="1")
+            self.assertEqual(retry.get("zmpop"),
+                             ["a", [["alice", 1.0]]], retry)
+            self.assertEqual(retry.get("index"),
+                             first.get("index"))
+            # The retry popped nothing: bob is still there.
+            self.assertEqual(zcard(addr, key="a").get("zcard"), 1)
+        finally:
+            cluster.stop_all()
+
+    def test_session_and_pipeline_zmpop(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.zadd("a", {"alice": 1.0, "bob": 2.0,
+                                       "carol": 3.0})
+                    .get("zadd"), 3)
+                self.assertEqual(
+                    session.zadd("b", {"dan": 0.5}).get("zadd"), 1)
+                resp = session.zmpop(["nope", "a", "b"],
+                                     where="MAX", count=1)
+                self.assertEqual(resp.get("zmpop"),
+                                 ["a", [["carol", 3.0]]], resp)
+                # Read-your-writes: the pop is visible at once.
+                self.assertEqual(
+                    session.zcard("a").get("zcard"), 2)
+                self.assertEqual(
+                    session.zmpop([]).get("status"), "error")
+                self.assertEqual(
+                    session.zmpop(["a"], where="MIDDLE")
+                    .get("status"), "error")
+                self.assertEqual(
+                    session.zmpop(["a"], count=0).get("status"),
+                    "error")
+                replies = session.pipeline([
+                    {"op": "zmpop", "keys": ["a", "b"],
+                     "where": "MIN", "count": 1},
+                    {"op": "zmpop", "keys": [],
+                     "where": "MIN", "count": 1},
+                    {"op": "zmpop", "keys": ["b"],
+                     "where": "MAX", "count": 5},
+                ])
+                self.assertEqual(replies[0].get("zmpop"),
+                                 ["a", [["alice", 1.0]]],
+                                 replies[0])
+                self.assertEqual(replies[1].get("status"),
+                                 "error", replies[1])
+                self.assertEqual(replies[2].get("zmpop"),
+                                 ["b", [["dan", 0.5]]],
+                                 replies[2])
+                self.assertTrue(replies[2].get("deleted"))
+        finally:
+            cluster.stop_all()
+
+    def test_zmpop_cli(self):
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="a",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 3.0]]).get("zadd"), 3)
+            host, port = addr
+
+            def cli(*args):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", *args],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return out.stdout.strip()
+
+            self.assertEqual(
+                json.loads(cli("zmpop", "nope", "a",
+                               "--where", "MAX", "--count", "2")),
+                ["a", [["carol", 3.0], ["bob", 2.0]]])
+            self.assertEqual(
+                json.loads(cli("zmpop", "a")),
+                ["a", [["alice", 1.0]]])
+            self.assertEqual(cli("zmpop", "a", "nope"), "(nil)")
         finally:
             cluster.stop_all()
 
