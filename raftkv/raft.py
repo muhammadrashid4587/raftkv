@@ -3417,7 +3417,7 @@ class RaftNode:
                       "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                       "zpopmax", "zrange", "zrevrange",
                       "zscore",
-                      "zrank", "zcard", "zrangebyscore",
+                      "zrank", "zrevrank", "zcard", "zrangebyscore",
                       "zrevrangebyscore", "zcount",
                       "zmscore", "zrangebylex",
                       "zrevrangebylex", "zlexcount",
@@ -3450,7 +3450,7 @@ class RaftNode:
                              "zadd/zrem/zremrangebyscore/"
                              "zremrangebyrank/zremrangebylex/zincrby/zpopmin/"
                              "zpopmax/zrange/zrevrange/zscore/"
-                             "zrank/"
+                             "zrank/zrevrank/"
                              "zcard/zrangebyscore/zrevrangebyscore/"
                              "zcount/zmscore/zrangebylex/"
                              "zrevrangebylex/zlexcount/zrandmember/"
@@ -4052,33 +4052,54 @@ class RaftNode:
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
-        if op == "zrank":
+        if op in ("zrank", "zrevrank"):
             # One member's rank: the 0-based position of ``member``
-            # in the sorted set at this key, in score order —
-            # score first, member name second — Redis ZRANK, None
-            # when the key does not exist or the member is not in
-            # the set. It rides the same ReadIndex/lease path as a
-            # ``get`` — one leadership confirmation, one apply
-            # wait — so the rank reflects the committed state as
-            # of the read index it names, exactly as linearizable,
-            # and a session read carries the same watermark a get
-            # would. A string key is a client error, not a rank:
-            # the payload carries its own "status": "error" (see
-            # _serve_read), like zscore's wrongtype. The member
-            # must be a string — an empty one names a real member,
-            # like Redis — so only a non-string is rejected here.
+            # in the sorted set at this key — in score order for
+            # a zrank (score first, member name second, Redis
+            # ZRANK), in reverse score order for a zrevrank
+            # (highest score first, ties in reverse lexicographic
+            # order, Redis ZREVRANK) — None when the key does not
+            # exist or the member is not in the set. With
+            # ``withscore`` (Redis's WITHSCORE) the reply also
+            # carries the member's ``score`` beside the rank, so
+            # one read answers both; a missing member answers
+            # rank and score both None. It rides the same
+            # ReadIndex/lease path as a ``get`` — one leadership
+            # confirmation, one apply wait — so the rank reflects
+            # the committed state as of the read index it names,
+            # exactly as linearizable, and a session read carries
+            # the same watermark a get would. A string key is a
+            # client error, not a rank: the payload carries its
+            # own "status": "error" (see _serve_read), like
+            # zscore's wrongtype. The member must be a string —
+            # an empty one names a real member, like Redis — so
+            # only a non-string is rejected here, and a non-bool
+            # withscore is rejected here too, before any read is
+            # served, like a zrange's options.
             member = msg.get("member")
             if not isinstance(member, str):
                 return {"type": "client_response", "status": "error",
-                        "error": "zrank member must be a string"}
+                        "error": f"{op} member must be a string"}
+            withscore = msg.get("withscore", False)
+            if not isinstance(withscore, bool):
+                return {"type": "client_response", "status": "error",
+                        "error": f"{op} withscore must be a bool"}
             min_index, session_term, error = self._parse_read_params(msg)
             if error is not None:
                 return error
-            return self._serve_read(zrank_key=key,
-                                    zrank_member=member,
-                                    min_index=min_index,
-                                    session_term=session_term,
-                                    stale_ok=bool(msg.get("stale_ok")))
+            if op == "zrank":
+                return self._serve_read(
+                    zrank_key=key, zrank_member=member,
+                    zrank_withscore=withscore,
+                    min_index=min_index,
+                    session_term=session_term,
+                    stale_ok=bool(msg.get("stale_ok")))
+            return self._serve_read(
+                zrevrank_key=key, zrevrank_member=member,
+                zrevrank_withscore=withscore,
+                min_index=min_index,
+                session_term=session_term,
+                stale_ok=bool(msg.get("stale_ok")))
         if op == "zcard":
             # The size of a sorted set: the number of members at
             # this key — 0 when the key does not exist, Redis
@@ -7510,6 +7531,10 @@ class RaftNode:
                     zrevrange_withscores: bool = False,
                     zrank_key: str | None = None,
                     zrank_member: str | None = None,
+                    zrank_withscore: bool = False,
+                    zrevrank_key: str | None = None,
+                    zrevrank_member: str | None = None,
+                    zrevrank_withscore: bool = False,
                     zrangebyscore_key: str | None = None,
                     zrangebyscore_min: str | int | float = "-inf",
                     zrangebyscore_max: str | int | float = "+inf",
@@ -7727,10 +7752,17 @@ class RaftNode:
         ``zrank_key`` serves one member's rank instead — the
         0-based position of ``zrank_member`` in the sorted set at
         that key, in score order, None for a missing key or a
-        missing member, Redis ZRANK — read off the applied state
-        machine the same way, so it is exactly as linearizable
-        as a ``get``; a plain string value is a client error,
-        not a rank.
+        missing member, Redis ZRANK — and ``zrevrank_key`` the
+        same position in reverse score order, highest score
+        first, Redis ZREVRANK — read off the applied state
+        machine the same way, so both are exactly as
+        linearizable as a ``get``, stale lease reads included;
+        a plain string value is a client error, not a rank, and
+        a non-bool withscore is one too. The reply carries
+        ``rank``, and with ``zrank_withscore`` /
+        ``zrevrank_withscore`` (Redis's WITHSCORE) also
+        ``score`` — the member's score beside its rank, both
+        None when the key or the member is missing.
         ``zrangebyscore_key`` serves the members of a sorted set
         in a score range instead — the members whose scores fall
         in [``zrangebyscore_min``, ``zrangebyscore_max``], in
@@ -8310,19 +8342,38 @@ class RaftNode:
                         zrevrange_stop, zrevrange_withscores)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
-            if zrank_key is not None:
+            if zrank_key is not None or zrevrank_key is not None:
                 # One member's rank: the 0-based position of the
-                # member in the sorted set at this key, in score
-                # order — None for a missing key or a missing
-                # member, Redis ZRANK — with the same wrongtype
-                # rule as zscore: a plain string value is a
-                # client error, not a rank, carried the same way,
-                # overriding the "ok" in the response literal.
+                # member in the sorted set at this key — in score
+                # order for a zrank, reverse score order for a
+                # zrevrank — None for a missing key or a missing
+                # member, Redis ZRANK / ZREVRANK, with the
+                # member's score beside it under withscore
+                # (Redis's WITHSCORE), both None when missing —
+                # with the same wrongtype rule as zscore: a plain
+                # string value is a client error, not a rank,
+                # carried the same way, overriding the "ok" in
+                # the response literal. A bad withscore is the
+                # same kind of error, from the store's own
+                # validation.
                 try:
-                    return {"rank": self.sm.zrank(
-                        zrank_key, zrank_member)}
-                except TypeError as e:
+                    if zrank_key is not None:
+                        result = self.sm.zrank(
+                            zrank_key, zrank_member,
+                            zrank_withscore)
+                        withscore = zrank_withscore
+                    else:
+                        result = self.sm.zrevrank(
+                            zrevrank_key, zrevrank_member,
+                            zrevrank_withscore)
+                        withscore = zrevrank_withscore
+                except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
+                if not withscore:
+                    return {"rank": result}
+                if result is None:
+                    return {"rank": None, "score": None}
+                return {"rank": result[0], "score": result[1]}
             if zrangebyscore_key is not None:
                 # The members of a sorted set in a score range:
                 # the members whose scores fall in [min, max],

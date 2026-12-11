@@ -2871,18 +2871,23 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
-    def zrank(self, key: str, member: str) -> dict:
+    def zrank(self, key: str, member: str,
+              withscore: bool = False) -> dict:
         """Ask for the 0-based rank of ``member`` in the sorted
         set at ``key``, in score order — score first, member
-        name second — Redis ZRANK: None when the key does not
-        exist or the member is not in the set, and a client
-        error — not a rank — when the key holds a plain string.
-        It rides the same ReadIndex path as ``get``, so it
-        carries the same session watermark and advances the read
-        watermark from the reply's ``read_index`` exactly the
-        same way: a rank queried after your own write shows the
-        position that write put the member at, and a later read
-        never goes backwards past it."""
+        name second — Redis ZRANK: ``rank`` is None when the key
+        does not exist or the member is not in the set, and a
+        client error — not a rank — when the key holds a plain
+        string. With ``withscore`` (Redis's WITHSCORE) the reply
+        also carries the member's ``score`` beside the rank —
+        both None when the member is missing — so one read
+        answers both. It rides the same ReadIndex path as
+        ``get``, so it carries the same session watermark and
+        advances the read watermark from the reply's
+        ``read_index`` exactly the same way: a rank queried
+        after your own write shows the position that write put
+        the member at, and a later read never goes backwards
+        past it."""
         if self.last_read_index > self.last_write_index:
             min_index = self.last_read_index
             term = self.last_read_term
@@ -2890,7 +2895,43 @@ class Session:
             min_index = self.last_write_index
             term = self.last_write_term
         msg: dict = {"type": "client", "op": "zrank", "key": key,
-                     "member": member,
+                     "member": member, "withscore": withscore,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def zrevrank(self, key: str, member: str,
+                 withscore: bool = False) -> dict:
+        """Ask for the 0-based rank of ``member`` in the sorted
+        set at ``key``, in reverse score order — highest score
+        first, ties broken by member name in reverse
+        lexicographic order — Redis ZREVRANK: ``rank`` is None
+        when the key does not exist or the member is not in the
+        set, and a client error — not a rank — when the key
+        holds a plain string. With ``withscore`` (Redis's
+        WITHSCORE) the reply also carries the member's ``score``
+        beside the rank — both None when the member is missing.
+        It rides the same ReadIndex path as ``get``, so it
+        carries the same session watermark and advances the read
+        watermark from the reply's ``read_index`` exactly the
+        same way as a zrank."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "zrevrank",
+                     "key": key, "member": member,
+                     "withscore": withscore,
                      "client_id": self.client_id,
                      "min_commit_index": min_index,
                      "session_term": term}
@@ -7117,7 +7158,8 @@ def zscore(node_addr: tuple[str, int], key: str, member: str,
 
 
 def zrank(node_addr: tuple[str, int], key: str, member: str,
-          timeout: float = 12.0) -> dict:
+          timeout: float = 12.0,
+          withscore: bool = False) -> dict:
     """Ask for the 0-based rank of ``member`` in the sorted set at
     ``key``, in score order, following leader redirects like
     ``request`` — Redis ZRANK.
@@ -7128,10 +7170,38 @@ def zrank(node_addr: tuple[str, int], key: str, member: str,
     zrank response (``status`` ``ok`` with ``rank`` — the
     member's 0-based position, None when the key does not exist
     or the member is not in the set — plus the ``read_index`` /
-    ``read_term`` it was measured at). A plain string value is a
-    client error, not a rank."""
+    ``read_term`` it was measured at). With ``withscore``
+    (Redis's WITHSCORE) it also carries ``score``, the member's
+    score beside its rank, both None when the member is
+    missing. A plain string value is a client error, not a
+    rank."""
     return request(node_addr, {"type": "client", "op": "zrank",
-                               "key": key, "member": member},
+                               "key": key, "member": member,
+                               "withscore": withscore},
+                   timeout=timeout)
+
+
+def zrevrank(node_addr: tuple[str, int], key: str, member: str,
+             timeout: float = 12.0,
+             withscore: bool = False) -> dict:
+    """Ask for the 0-based rank of ``member`` in the sorted set at
+    ``key``, in reverse score order — highest score first, ties
+    in reverse lexicographic order — following leader redirects
+    like ``request`` — Redis ZREVRANK.
+
+    One request serves the rank through the leader's ReadIndex
+    path, so it reflects the committed state as of one read index,
+    exactly as linearizable as a ``get``. The reply is the plain
+    zrevrank response (``status`` ``ok`` with ``rank`` — the
+    member's 0-based position from the top, None when the key
+    does not exist or the member is not in the set — plus the
+    ``read_index`` / ``read_term`` it was measured at). With
+    ``withscore`` (Redis's WITHSCORE) it also carries ``score``,
+    both None when the member is missing. A plain string value
+    is a client error, not a rank."""
+    return request(node_addr, {"type": "client", "op": "zrevrank",
+                               "key": key, "member": member,
+                               "withscore": withscore},
                    timeout=timeout)
 
 
@@ -9071,9 +9141,25 @@ def main(argv: list[str] | None = None) -> int:
         "zrank",
         help="print the 0-based rank of member in the sorted set at "
              "key, in score order (or (nil) when the key does not "
-             "exist or the member is not in the set)")
+             "exist or the member is not in the set); --withscore "
+             "prints the [rank, score] pair as JSON instead")
     p_zrank.add_argument("key")
     p_zrank.add_argument("member")
+    p_zrank.add_argument("--withscore", action="store_true",
+                         help="print [rank, score] as JSON instead "
+                              "of the bare rank")
+    p_zrevrank = sub.add_parser(
+        "zrevrank",
+        help="print the 0-based rank of member in the sorted set at "
+             "key, in reverse score order — highest score first "
+             "(or (nil) when the key does not exist or the member "
+             "is not in the set); --withscore prints the "
+             "[rank, score] pair as JSON instead")
+    p_zrevrank.add_argument("key")
+    p_zrevrank.add_argument("member")
+    p_zrevrank.add_argument("--withscore", action="store_true",
+                            help="print [rank, score] as JSON "
+                                 "instead of the bare rank")
     p_zcard = sub.add_parser(
         "zcard",
         help="print the number of members in the sorted set at key "
@@ -9619,7 +9705,7 @@ def main(argv: list[str] | None = None) -> int:
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax",
               "zrange", "zrevrange", "zscore",
-              "zrank", "zcard", "zrangebyscore",
+              "zrank", "zrevrank", "zcard", "zrangebyscore",
               "zrevrangebyscore", "zcount",
               "zmscore", "zrangebylex",
               "zrevrangebylex", "zlexcount",
@@ -10007,8 +10093,9 @@ def main(argv: list[str] | None = None) -> int:
         msg["withscores"] = args.withscores
     if op == "zscore":
         msg["member"] = args.member
-    if op == "zrank":
+    if op in ("zrank", "zrevrank"):
         msg["member"] = args.member
+        msg["withscore"] = args.withscore
     if op == "zrangebyscore":
         msg["min"] = args.min
         msg["max"] = args.max
@@ -10326,9 +10413,14 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "zscore":
             score = resp.get("score")
             print(score if score is not None else "(nil)")
-        elif op == "zrank":
+        elif op in ("zrank", "zrevrank"):
             rank = resp.get("rank")
-            print(rank if rank is not None else "(nil)")
+            if rank is None:
+                print("(nil)")
+            elif args.withscore:
+                print(json.dumps([rank, resp.get("score")]))
+            else:
+                print(rank)
         elif op == "zcard":
             print(resp.get("zcard"))
         elif op == "zrangebyscore":

@@ -6710,25 +6710,65 @@ class KVStore:
             return selected[start:]
         return selected[start:start + count]
 
-    def zrank(self, key: str, member: str) -> int | None:
+    def zrank(self, key: str, member: str,
+              withscore: bool = False) -> int | list | None:
         """The 0-based rank of ``member`` in the sorted set at
         ``key``, in score order — score first, member name
         second, so ties break lexicographically — Redis ZRANK:
         None when the key does not exist or the member is not in
-        the set, like Redis answering nil. Raises TypeError when
+        the set, like Redis answering nil. With ``withscore``
+        (Redis's WITHSCORE) a present member answers the
+        [rank, score] pair instead, so one read carries both;
+        a missing key or member is still None, never a pair
+        with a hole in it, like Redis. Raises TypeError when
         the value is not a sorted set, like zscore on a plain
-        string. Pure read: no log entry, no state change."""
+        string, and ValueError for a non-bool ``withscore`` —
+        checked before the key is looked up, so a bad option is
+        an error even on a missing key, like a zrange. Pure
+        read: no log entry, no state change."""
+        return self._zrank(key, member, rev=False,
+                           withscore=withscore)
+
+    def zrevrank(self, key: str, member: str,
+                 withscore: bool = False) -> int | list | None:
+        """The 0-based rank of ``member`` in the sorted set at
+        ``key``, in reverse score order — highest score first,
+        ties broken by member name in reverse lexicographic
+        order, so the highest-scored member ranks 0 — Redis
+        ZREVRANK: None when the key does not exist or the
+        member is not in the set, like Redis answering nil.
+        With ``withscore`` (Redis's WITHSCORE) a present member
+        answers the [rank, score] pair instead; a missing key
+        or member is still None. Raises TypeError when the
+        value is not a sorted set, like zrank on a plain
+        string, and ValueError for a non-bool ``withscore``,
+        checked before the lookup. Pure read: no log entry, no
+        state change."""
+        return self._zrank(key, member, rev=True,
+                           withscore=withscore)
+
+    def _zrank(self, key: str, member: str, rev: bool,
+               withscore: bool) -> int | list | None:
+        """One member's rank in score order (``rev`` for reverse
+        score order), the shared body of zrank / zrevrank: the
+        rank alone, the [rank, score] pair with ``withscore``,
+        or None when the key or the member is missing."""
+        op = "zrevrank" if rev else "zrank"
+        if not isinstance(withscore, bool):
+            raise ValueError(f"{op} withscore must be a bool")
         value = self._data.get(key)
         if value is None:
             return None
         if not is_zset(value):
             raise TypeError(
-                f"zrank failed: value of {key!r} is not a "
+                f"{op} failed: value of {key!r} is not a "
                 "sorted set")
-        for rank, (name, _) in enumerate(
-                _zset_ordered(_zset_members(value))):
+        ordered = _zset_ordered(_zset_members(value))
+        if rev:
+            ordered.reverse()
+        for rank, (name, score) in enumerate(ordered):
             if name == member:
-                return rank
+                return [rank, score] if withscore else rank
         return None
 
     def zrevrange(self, key: str, start: int, stop: int,

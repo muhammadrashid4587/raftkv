@@ -1,5 +1,6 @@
 """Tests for raftkv sorted sets (zadd / zrange / zscore / zcard /
-zrem / zrevrange / zrank / zrangebyscore / zrevrangebyscore /
+zrem / zrevrange / zrank / zrevrank / zrangebyscore /
+zrevrangebyscore /
 zcount / zmscore / zrangebylex).
 
 A zadd is a write replicated through the Raft log like any
@@ -24,6 +25,9 @@ deletes the key outright, like an hdel. A zrevrange reads members
 back highest-scored first, with the same index rules as a
 zrange, and a zrank answers one member's 0-based position in
 score order: None when the key or the member is missing. A
+zrevrank answers the same position in reverse score order,
+highest first, and either rank carries the member's score
+beside it under WITHSCORE. A
 zrangebyscore reads the members whose scores fall in [min, max]
 — "-inf" / "+inf" for the ends, "(N" for an exclusive bound —
 with a LIMIT riding as offset / count; a zrevrangebyscore reads
@@ -135,9 +139,20 @@ def zrevrange(addr, key="board", start=0, stop=-1, withscores=False):
                                  "withscores": withscores})
 
 
-def zrank(addr, key="board", member="alice"):
-    return client_request(addr, {"type": "client", "op": "zrank",
-                                 "key": key, "member": member})
+def zrank(addr, key="board", member="alice", withscore=None):
+    msg = {"type": "client", "op": "zrank",
+           "key": key, "member": member}
+    if withscore is not None:
+        msg["withscore"] = withscore
+    return client_request(addr, msg)
+
+
+def zrevrank(addr, key="board", member="alice", withscore=None):
+    msg = {"type": "client", "op": "zrevrank",
+           "key": key, "member": member}
+    if withscore is not None:
+        msg["withscore"] = withscore
+    return client_request(addr, msg)
 
 
 def zrangebyscore(addr, key="board", min_score="-inf",
@@ -1405,6 +1420,64 @@ class TestSortedSetStore(unittest.TestCase):
         store.apply({"op": "set", "key": "b", "value": "plain"})
         with self.assertRaises(TypeError):
             store.zrank("b", "alice")
+
+    def test_zrevrank_orders_highest_first(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["bob", 2.0], ["alice", 1.0],
+                               ["carol", 2.0], ["dan", 0.5]]})
+        # Reverse score order is carol 2.0, bob 2.0, alice 1.0,
+        # dan 0.5: the tie at 2.0 breaks by member name in
+        # reverse lexicographic order, carol before bob — the
+        # mirror of zrank, so the two ranks sum to size - 1.
+        self.assertEqual(store.zrevrank("b", "carol"), 0)
+        self.assertEqual(store.zrevrank("b", "bob"), 1)
+        self.assertEqual(store.zrevrank("b", "alice"), 2)
+        self.assertEqual(store.zrevrank("b", "dan"), 3)
+        for member in ("alice", "bob", "carol", "dan"):
+            self.assertEqual(
+                store.zrank("b", member)
+                + store.zrevrank("b", member), 3)
+
+    def test_zrank_zrevrank_withscore(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "b",
+                     "pairs": [["alice", 1.0], ["bob", 2.0],
+                               ["carol", 2.0], ["dan", 3.0]]})
+        # WITHSCORE answers the [rank, score] pair, in either
+        # direction; without it the bare rank, as before.
+        self.assertEqual(store.zrank("b", "bob", withscore=True),
+                         [1, 2.0])
+        self.assertEqual(store.zrank("b", "bob"), 1)
+        self.assertEqual(
+            store.zrevrank("b", "bob", withscore=True), [2, 2.0])
+        self.assertEqual(store.zrevrank("b", "dan", True),
+                         [0, 3.0])
+        # A missing key or member is None even WITHSCORE, never
+        # a pair with a hole in it, like Redis answering nil.
+        self.assertIsNone(store.zrank("nope", "alice", True))
+        self.assertIsNone(store.zrank("b", "nope", True))
+        self.assertIsNone(store.zrevrank("nope", "alice", True))
+        self.assertIsNone(store.zrevrank("b", "nope", True))
+        self.assertIsNone(store.zrevrank("b", "nope"))
+
+    def test_zrevrank_missing_and_wrongtype_and_bad_option(self):
+        store = KVStore()
+        self.assertIsNone(store.zrevrank("nope", "alice"))
+        store.apply({"op": "set", "key": "b", "value": "plain"})
+        with self.assertRaises(TypeError):
+            store.zrevrank("b", "alice")
+        with self.assertRaises(TypeError):
+            store.zrevrank("b", "alice", withscore=True)
+        with self.assertRaises(TypeError):
+            store.zrank("b", "alice", withscore=True)
+        # A non-bool withscore is a ValueError even on a missing
+        # key: validation runs before the lookup, like a zrange.
+        for bad in ("yes", 1, None):
+            with self.assertRaises(ValueError):
+                store.zrank("nope", "alice", withscore=bad)
+            with self.assertRaises(ValueError):
+                store.zrevrank("nope", "alice", withscore=bad)
 
     def test_zrevrange_orders_highest_first(self):
         store = KVStore()
@@ -5491,6 +5564,193 @@ class TestSortedSetCluster(unittest.TestCase):
                 zrange(addr, key="diff", withscores=True)
                 .get("members"),
                 [["alice", 1.0], ["carol", 3.0], ["dan", 4.0]])
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrank_and_zrank_withscore_reads(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 2.0], ["dan", 3.0]])
+                .get("zadd"), 4)
+            # Reverse ranks: dan, carol, bob, alice.
+            for member, rank in (("dan", 0), ("carol", 1),
+                                 ("bob", 2), ("alice", 3)):
+                resp = zrevrank(addr, key="b", member=member)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("rank"), rank, resp)
+                self.assertNotIn("score", resp)
+            # WITHSCORE carries the score beside the rank, both
+            # directions; a missing member answers both None.
+            resp = zrank(addr, key="b", member="bob",
+                         withscore=True)
+            self.assertEqual(
+                (resp.get("rank"), resp.get("score")), (1, 2.0),
+                resp)
+            resp = zrevrank(addr, key="b", member="bob",
+                            withscore=True)
+            self.assertEqual(
+                (resp.get("rank"), resp.get("score")), (2, 2.0),
+                resp)
+            for resp in (zrank(addr, key="b", member="nope",
+                               withscore=True),
+                         zrevrank(addr, key="nope", member="alice",
+                                  withscore=True),
+                         zrevrank(addr, key="b", member="nope")):
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertIsNone(resp.get("rank"), resp)
+            resp = zrevrank(addr, key="b", member="nope",
+                            withscore=True)
+            self.assertIsNone(resp.get("score"), resp)
+            # Every node's own state machine answers the same
+            # reverse rank once the zadd has replicated.
+            for node_id in cluster.live:
+                node = cluster.nodes[node_id]
+                self.assertTrue(wait_for_members(
+                    node, "b",
+                    ["alice", "bob", "carol", "dan"]))
+                self.assertEqual(
+                    node.sm.zrevrank("b", "bob", withscore=True),
+                    [2, 2.0])
+                self.assertEqual(
+                    node.sm.zrank("b", "bob", withscore=True),
+                    [1, 2.0])
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrank_on_plain_string_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(write(addr, key="s").get("status"),
+                             "ok")
+            for resp in (zrevrank(addr, key="s"),
+                         zrevrank(addr, key="s", withscore=True),
+                         zrank(addr, key="s", withscore=True)):
+                self.assertEqual(resp.get("status"), "error", resp)
+                self.assertIn("not a sorted set",
+                              resp.get("error", ""), resp)
+            for resp in (zrevrank(addr, key="b", member=42),
+                         zrank(addr, key="b", member=42,
+                               withscore=True),
+                         zrevrank(addr, key="b", withscore="yes"),
+                         zrank(addr, key="b", withscore=1)):
+                self.assertEqual(resp.get("status"), "error", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_zrevrank_and_withscore_sees_own_write(self):
+        # Session read-your-writes through both ranks, and the
+        # module-level functions with them.
+        from raftkv.client import zrank as client_zrank
+        from raftkv.client import zrevrank as client_zrevrank
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                resp = session.zadd(
+                    "b", {"alice": 1.0, "bob": 2.0,
+                          "carol": 2.0, "dan": 3.0})
+                self.assertEqual(resp.get("zadd"), 4, resp)
+                resp = session.zrevrank("b", "bob",
+                                        withscore=True)
+                self.assertEqual(
+                    (resp.get("rank"), resp.get("score")),
+                    (2, 2.0), resp)
+                resp = session.zrank("b", "bob", withscore=True)
+                self.assertEqual(
+                    (resp.get("rank"), resp.get("score")),
+                    (1, 2.0), resp)
+                self.assertEqual(
+                    session.zrevrank("b", "dan").get("rank"), 0)
+            resp = client_zrevrank(addr, "b", "alice",
+                                   withscore=True)
+            self.assertEqual(
+                (resp.get("rank"), resp.get("score")), (3, 1.0),
+                resp)
+            resp = client_zrank(addr, "b", "dan", withscore=True)
+            self.assertEqual(
+                (resp.get("rank"), resp.get("score")), (3, 3.0),
+                resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrank_stale_lease_read(self):
+        # A stale zrevrank WITHSCORE is served from a follower
+        # lease, like a stale get — sent directly so a redirect
+        # cannot hide who served it.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["dan", 3.0]]).get("zadd"), 3)
+            self.assertTrue(wait_for_members(
+                follower, "b", ["alice", "bob", "dan"]))
+            faddr = cluster.addrs[follower.id]
+            resp = send_rpc(
+                faddr[0], faddr[1],
+                {"type": "client", "op": "zrevrank", "key": "b",
+                 "member": "bob", "withscore": True,
+                 "stale_ok": True}, timeout=5.0)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(
+                (resp.get("rank"), resp.get("score")), (1, 2.0),
+                resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_zrevrank_and_zrank_withscore_cli(self):
+        import json
+        import subprocess
+        import sys
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            self.assertEqual(
+                zadd(addr, key="b",
+                     pairs=[["alice", 1.0], ["bob", 2.0],
+                            ["carol", 2.0], ["dan", 3.0]])
+                .get("zadd"), 4)
+            host, port = addr
+
+            def cli(*args):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", *args],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return out.stdout.strip()
+
+            self.assertEqual(cli("zrevrank", "b", "bob"), "2")
+            self.assertEqual(cli("zrank", "b", "bob"), "1")
+            self.assertEqual(
+                json.loads(cli("zrevrank", "b", "bob",
+                               "--withscore")), [2, 2.0])
+            self.assertEqual(
+                json.loads(cli("zrank", "b", "dan",
+                               "--withscore")), [3, 3.0])
+            self.assertEqual(cli("zrevrank", "b", "nope"), "(nil)")
+            self.assertEqual(
+                cli("zrank", "nope", "alice", "--withscore"),
+                "(nil)")
         finally:
             cluster.stop_all()
 

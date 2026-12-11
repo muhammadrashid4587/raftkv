@@ -6005,7 +6005,52 @@ entries left in `log.jsonl` are dropped by their index on reload.
   range is computed from the whole blob, so a range over a
   large set reads the blob whole — there is no index over
   members.
+  Since v0.109.0 the sorted-set surface has the reverse rank
+  and the score beside either rank: `zrevrank key member
+  [--withscore]` (`zrevrank` on the CLI, or the `zrevrank`
+  client op on the wire) answers the member's 0-based position
+  in reverse score order — highest score first, ties broken by
+  member name in reverse lexicographic order, so the
+  highest-scored member ranks 0 and the two ranks of a member
+  sum to the set size minus one — Redis ZREVRANK, None when the
+  key or the member is missing, and `zrank key member
+  --withscore` / `zrevrank key member --withscore` carry
+  Redis's WITHSCORE option on either rank: the reply also
+  carries the member's `score` beside its `rank`, so one read
+  answers both, and a missing key or member answers both None,
+  never a pair with a hole in it, like Redis answering nil.
+  In the store the same option answers the [rank, score] pair
+  itself (`store.zrank(k, m, withscore=True)`,
+  `store.zrevrank(k, m, withscore=True)`), and without it both
+  keep answering the bare rank, so every existing caller is
+  unchanged. Both are pure reads: no log entry, no state
+  change, no watch event — they ride the same ReadIndex/lease
+  path as a `get`, so the rank and score reflect the committed
+  state as of the read index the reply names, exactly as
+  linearizable, a session read carries the same watermark a
+  get would, and a stale zrevrank is served from a follower
+  lease exactly like a stale `get`. A plain-string key is a
+  client error, not a rank, and a non-bool withscore is one
+  too, checked before the lookup so it errors on a missing key
+  as well. `Session.zrank` / `Session.zrevrank`,
+  `client.zrank` / `client.zrevrank`, and `zrank` / `zrevrank`
+  on the CLI expose it; the CLI prints the bare rank (or
+  `(nil)`) and, with `--withscore`, the [rank, score] pair as
+  JSON. Like the other sorted-set reads they are not pipeline
+  ops. `tests/test_sorted_set.py` proves it: the reverse order
+  with lexicographic ties and the ranks summing to size - 1,
+  WITHSCORE pairs in both directions at the wire, in the
+  store, and on every node's state machine once replicated,
+  the missing-key and missing-member answers with and without
+  WITHSCORE, WRONGTYPE on a string key at the wire and in the
+  store, bad members and bad withscore values rejected,
+  session read-your-writes, a stale follower-lease read, and
+  the CLI end to end. The honest limit is the same growth as
+  a zrank: the rank is counted over the whole blob, so a rank
+  in a large set reads the blob whole — there is no index over
+  members.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: ZREVRANK, with ZRANK's
-  WITHSCORE option.
+  by the next run — candidate: read-only ZUNION / ZINTER, the
+  non-store forms of the existing zunionstore / zinterstore,
+  mirroring the read-only ZDIFF.
