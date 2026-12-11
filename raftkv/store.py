@@ -7862,6 +7862,39 @@ class KVStore:
             raise ValueError("exists takes a list of 1-1000 keys")
         return sum(1 for k in keys if k in self._data)
 
+    def touch(self, keys: list[str]) -> int:
+        """How many of ``keys`` exist and were touched — Redis
+        TOUCH. A key named twice counts twice when it exists,
+        exactly as Redis counts it (it walks the arguments and
+        counts each hit), every value kind counts the same,
+        and an empty string value is present, like ``exists``.
+        Raises ValueError when ``keys`` is not a list of
+        1-1000 strings — the same cap an exists batch carries,
+        for the same reason.
+
+        The honest limit is what TOUCH does in Redis beyond
+        counting: it updates each key's LRU clock, so an
+        eviction policy treats the key as recently used. This
+        store keeps no access metadata at all — no LRU/LFU
+        clock, no eviction, no OBJECT IDLETIME/FREQ — so there
+        is no clock here to update, and the count is the whole
+        observable effect. That is also why TOUCH is a read,
+        not a log write: Redis itself marks it readonly (the
+        LRU update is local metadata, never replicated), and
+        appending a Raft entry to record a touch no consumer
+        reads would manufacture replicated state for nothing,
+        at consensus-write cost. Pure read: no log entry, no
+        state change, no deadline moved, no watch event. If
+        eviction or idle-time reporting ever lands, last-access
+        tracking has to be designed first (a local clock, like
+        Redis, or a log-index stamp, like this store's TTLs)
+        and TOUCH revisited to feed it."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError("touch takes a list of 1-1000 keys")
+        return sum(1 for k in keys if k in self._data)
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

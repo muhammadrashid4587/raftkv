@@ -6478,8 +6478,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   is concurrently rewriting orders by whichever value the
   read index caught, exactly as Redis orders by whatever
   it reads.
+  Since v0.120.0 TOUCH is here: `touch key [key ...]`
+  (`Session.touch(keys)`, `client.touch(addr, keys)`, `touch`
+  on the CLI) counts how many of the named keys exist — a key
+  named twice counts twice, every value kind counts the same,
+  and an empty string value is present — Redis TOUCH, the
+  reply field `touch`. The design question was whether it is
+  a write: in Redis TOUCH also updates each key's LRU clock
+  so eviction treats it as recently used, but that clock is
+  local eviction metadata — Redis marks the command readonly
+  and never replicates it — and this store keeps no access
+  metadata at all (no LRU/LFU clock, no eviction, no OBJECT
+  IDLETIME/FREQ), so there is no clock for a touch to update
+  and no replicated state a log entry would change. TOUCH is
+  therefore a read here, honestly: it rides the same
+  ReadIndex/lease path as a `get` — one leadership
+  confirmation and one apply wait for the whole batch, like
+  an exists — so the count is exactly as linearizable, a
+  session read carries the same watermark and advances it
+  from `read_index`, and a stale read is served from a
+  follower lease. It takes 1-1000 string keys, the exists
+  cap; bad keys are client errors, it moves no deadline and
+  fires no watch event, and it is not a pipeline op, since
+  the pipeline carries writes only. `tests/test_touch.py`
+  proves it: every value kind at the store, duplicates
+  counting per naming, no state or deadline change, log-TTL
+  expiry, bad args, follower redirect and stale
+  follower-lease reads, and session/module/CLI end to end.
+  The honest limit is the missing clock itself: a client
+  touching keys to keep them alive under eviction gets the
+  count Redis would answer, but nothing here is kept alive,
+  because nothing here evicts — if eviction or idle-time
+  reporting ever lands, last-access tracking has to be
+  designed first (a local clock, like Redis, or a log-index
+  stamp, like this store's TTLs) and TOUCH revisited to feed
+  it.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: TOUCH, which would first need
-  last-access tracking this store does not keep yet, or a list
-  type (LPUSH/LRANGE), which would also give SORT its STORE.
+  by the next run — candidate: a list type (LPUSH/LRANGE),
+  which would also give SORT its STORE, or OBJECT
+  IDLETIME/FREQ on top of last-access tracking designed for
+  it (which TOUCH would then feed).

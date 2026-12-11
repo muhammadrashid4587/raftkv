@@ -718,6 +718,50 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def touch(self, keys: list[str]) -> dict:
+        """Touch ``keys``: the reply carries ``touch`` — how
+        many of them exist, a key named twice counting twice
+        when it exists, Redis TOUCH, and every value kind
+        counting the same. In Redis TOUCH also updates each
+        key's LRU clock; this store keeps no access metadata
+        or eviction policy, so there is no clock to update
+        and the count is the whole effect — which is why it
+        rides the same ReadIndex path as ``get`` (Redis marks
+        TOUCH readonly too: its LRU update is local, never
+        replicated) instead of appending a log entry. It
+        carries the same session watermark and advances the
+        read watermark from the reply's ``read_index``
+        exactly the same way: a touch after your own write
+        counts the key that write created, and a later read
+        never goes backwards past it. A key list that is not
+        1-1000 strings is a client error — the server rejects
+        it — so this returns the error response instead of
+        sending it."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "touch takes a list of 1-1000 keys"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "touch",
+                     "keys": list(keys),
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def type(self, key: str) -> dict:
         """Ask the type of the value at ``key``: the reply
         carries ``key_type`` — "none" when the key does not
@@ -6134,6 +6178,33 @@ def exists(node_addr: tuple[str, int], keys: list[str],
                    timeout=timeout)
 
 
+def touch(node_addr: tuple[str, int], keys: list[str],
+          timeout: float = 12.0) -> dict:
+    """Touch ``keys``, following leader redirects like
+    ``request`` — Redis TOUCH.
+
+    One request serves the whole batch through the leader's
+    ReadIndex path, so the count reflects the committed state
+    as of one read index, exactly as linearizable as a
+    ``get``; a key named twice counts twice when it exists.
+    Redis TOUCH also updates each key's LRU clock, but this
+    store keeps no access metadata or eviction policy, so
+    there is no clock to update and no log entry is appended
+    — the count is the whole effect. The reply is the plain
+    touch response (``status`` ``ok`` with ``touch`` plus
+    the ``read_index`` / ``read_term`` the count was measured
+    at). A key list that is not 1-1000 strings never goes on
+    the wire and returns the server's error shape instead."""
+    if (not isinstance(keys, list) or not keys
+            or len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "touch takes a list of 1-1000 keys"}
+    return request(node_addr, {"type": "client", "op": "touch",
+                               "keys": list(keys)},
+                   timeout=timeout)
+
+
 def type(node_addr: tuple[str, int], key: str,
          timeout: float = 12.0) -> dict:
     """Ask the type of the value at ``key``, following leader
@@ -9270,6 +9341,14 @@ def main(argv: list[str] | None = None) -> int:
              "named twice counts twice)")
     p_exists.add_argument("keys", nargs="+",
                           help="keys to check, in order")
+    p_touch = sub.add_parser(
+        "touch",
+        help="touch the named keys and print how many exist "
+             "(a key named twice counts twice; Redis TOUCH — "
+             "this store keeps no LRU clock to update, so the "
+             "count is the whole effect)")
+    p_touch.add_argument("keys", nargs="+",
+                         help="keys to touch, in order")
     p_type = sub.add_parser(
         "type",
         help="print the type of the value at key: none, string, "
@@ -10947,7 +11026,7 @@ def main(argv: list[str] | None = None) -> int:
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
         msg["keys"] = args.keys
-    elif op == "exists":
+    elif op in ("exists", "touch"):
         msg["keys"] = args.keys
     elif op in ("zdiff", "zunion", "zinter"):
         msg["keys"] = args.keys
@@ -11524,6 +11603,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("length"))
         elif op == "exists":
             print(resp.get("exists"))
+        elif op == "touch":
+            print(resp.get("touch"))
         elif op == "type":
             print(resp.get("key_type"))
         elif op == "getdel":

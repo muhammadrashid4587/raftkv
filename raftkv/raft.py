@@ -3105,6 +3105,44 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_touch(self, msg: dict) -> dict:
+        """Serve a touch count: how many of the named keys
+        exist — Redis TOUCH, a key named twice counting twice
+        — answered from the same ReadIndex/lease path as an
+        ``exists``, not the write path. In Redis TOUCH also
+        updates each key's LRU clock, but that clock is local
+        eviction metadata (Redis marks the command readonly
+        and never replicates it), and this store keeps no
+        access metadata or eviction policy for a clock to
+        feed — so there is no replicated state a log entry
+        would update, and the count is served as the read it
+        observably is: one leadership confirmation and one
+        apply wait for the whole batch, the count reflecting
+        the committed state as of the read index it names,
+        exactly as linearizable, a session read carrying the
+        same watermark a get would, and a stale read served
+        from a follower lease. The reply carries ``touch``
+        plus the same ``read_index`` / ``read_term`` a single
+        read carries. Keys are a list of 1 to MAX_MGET_KEYS
+        strings — the same cap as an exists, for the same
+        reason — validated here, so a malformed request is a
+        client error, not a count of nonsense; the store
+        validates them itself too."""
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > MAX_MGET_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "touch takes a list of 1-"
+                             f"{MAX_MGET_KEYS} keys"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(touch_keys=keys,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_zdiff(self, msg: dict) -> dict:
         """Serve a sorted-set difference: the members of the
         first source held by no later source, with their scores
@@ -3354,6 +3392,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_exists(msg)
+        if op == "touch":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_touch(msg)
         if op == "zdiff":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -8032,6 +8075,7 @@ class RaftNode:
                     ttl_key: str | None = None,
                     strlen_key: str | None = None,
                     exists_keys: list[str] | None = None,
+                    touch_keys: list[str] | None = None,
                     type_key: str | None = None,
                     dump_key: str | None = None,
                     sort_key: str | None = None,
@@ -8184,7 +8228,14 @@ class RaftNode:
         many of those keys exist, a key named twice counting
         twice, Redis EXISTS — read off the applied state
         machine the same way, so it is exactly as
-        linearizable as a ``get``. ``type_key`` serves a type
+        ``touch_keys`` serves a touch count instead — how
+        many of those keys exist, a key named twice counting
+        twice, Redis TOUCH — read off the applied state
+        machine the same way, so it is exactly as
+        linearizable as a ``get``; there is no LRU clock in
+        this store for a touch to update (see ``KVStore.touch``),
+        so the count is the whole effect and no log entry is
+        appended. ``type_key`` serves a type
         query instead — "none" for a missing key, else the
         value's type name, Redis TYPE, carried in the reply's
         ``key_type`` field (``type`` names the frame kind) —
@@ -8693,6 +8744,20 @@ class RaftNode:
                 # way strlen's wrongtype is.
                 try:
                     return {"exists": self.sm.exists(exists_keys)}
+                except ValueError as e:
+                    return {"status": "error", "error": str(e)}
+            if touch_keys is not None:
+                # A touch count: how many of the named keys
+                # exist, a key named twice counting twice —
+                # Redis TOUCH. Every value kind counts the
+                # same, and an empty string value is present.
+                # No LRU clock exists in this store to update
+                # (see KVStore.touch), so nothing is written
+                # and no watch event fires. A malformed key
+                # list is a client error, from the store's own
+                # validation, carried the same way exists' is.
+                try:
+                    return {"touch": self.sm.touch(touch_keys)}
                 except ValueError as e:
                     return {"status": "error", "error": str(e)}
             if type_key is not None:
