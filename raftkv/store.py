@@ -3350,7 +3350,7 @@ class KVStore:
             self._data[key] = _zset_value(members)
             return {"type": "client_response", "status": "ok",
                     op: [[m, s] for m, s in popped]}
-        elif op in ("zmpop", "bzmpop"):
+        elif op in ("zmpop", "bzmpop", "bzpopmin", "bzpopmax"):
             # Pop from the first non-empty sorted set among
             # ``keys``, Redis ZMPOP: keys are tried in the order
             # given, missing (or empty) ones are skipped, and
@@ -3360,8 +3360,12 @@ class KVStore:
             # name exactly as a zpopmin / zpopmax breaks them.
             # The reply carries ``zmpop`` — [key, [[member,
             # score], ...]], naming the key popped from, since
-            # the caller offered several — or None, Redis's nil,
-            # when every key is missing. The outcome is decided
+            # the caller offered several — for a bzpopmin /
+            # bzpopmax (Redis BZPOPMIN / BZPOPMAX, since
+            # v0.114.0) exactly one member pops, the lowest /
+            # highest of that first set, and the reply is
+            # [key, member, score] under the op's own name — or
+            # None, Redis's nil, when every key is missing. The outcome is decided
             # here, at this exact point in the log, so a retry
             # with the same session id returns the first
             # attempt's key and pairs from the dedup table
@@ -3384,8 +3388,15 @@ class KVStore:
             # case-insensitively here too, so a hand-built
             # entry spelling "min" pops the same way.
             keys = command.get("keys")
-            where = command.get("where", "MIN")
-            count = command.get("count", 1)
+            if op in ("bzpopmin", "bzpopmax"):
+                # Direction is the op itself and exactly one
+                # member pops, so where/count are not part of
+                # the entry at all.
+                where = "MIN" if op == "bzpopmin" else "MAX"
+                count = 1
+            else:
+                where = command.get("where", "MIN")
+                count = command.get("count", 1)
             if (not isinstance(keys, list) or not keys
                     or len(keys) > 1000
                     or any(not isinstance(k, str) for k in keys)):
@@ -3422,6 +3433,9 @@ class KVStore:
                 for member, _ in popped:
                     del members[member]
                 pairs = [[m, s] for m, s in popped]
+                reply = ([key, pairs[0][0], pairs[0][1]]
+                         if op in ("bzpopmin", "bzpopmax")
+                         else [key, pairs])
                 if not members:
                     del self._data[key]
                     idx = bisect.bisect_left(self._keys, key)
@@ -3432,11 +3446,11 @@ class KVStore:
                     self._wall_expiry.pop(key, None)
                     return {"type": "client_response",
                             "status": "ok",
-                            op: [key, pairs],
+                            op: reply,
                             "deleted": True}
                 self._data[key] = _zset_value(members)
                 return {"type": "client_response", "status": "ok",
-                        op: [key, pairs]}
+                        op: reply}
             return {"type": "client_response", "status": "ok",
                     op: None}
         elif op == "xadd":
@@ -6087,8 +6101,9 @@ class KVStore:
                               "lag": lag})
         return consumers
 
-    def bzmpop_ready(self, keys) -> bool:
-        """Whether a BZMPOP over ``keys`` should submit now rather
+    def bzpop_ready(self, keys, op: str = "bzpopmin") -> bool:
+        """Whether a blocking pop (BZMPOP / BZPOPMIN / BZPOPMAX)
+        over ``keys`` should submit now rather
         than keep waiting: True when the first existing key either
         holds members to pop or holds a plain string (the pop then
         fails WRONGTYPE at apply time, so waiting could never help
@@ -6103,7 +6118,7 @@ class KVStore:
                 or len(keys) > 1000
                 or any(not isinstance(k, str) for k in keys)):
             raise ValueError(
-                "bzmpop keys must be a list of 1 to 1000 strings")
+                f"{op} keys must be a list of 1 to 1000 strings")
         for key in keys:
             current = self._data.get(key)
             if current is None:
@@ -6113,6 +6128,10 @@ class KVStore:
             if _zset_members(current):
                 return True
         return False
+
+    def bzmpop_ready(self, keys) -> bool:
+        """``bzpop_ready`` under BZMPOP's name (v0.113.0)."""
+        return self.bzpop_ready(keys, op="bzmpop")
 
     def xreadgroup_peek(self, key: str, group: str,
                         count: int | None = None,

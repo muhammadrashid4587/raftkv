@@ -6222,7 +6222,35 @@ entries left in `log.jsonl` are dropped by their index on reload.
   logs between this wait waking and this pop's entry can take
   the member first, answering nil with `timed_out` false —
   the wait and the log append are not one atomic step.
+  Since v0.114.0 the single-member blocking pops are here
+  too: `bzpopmin timeout key [key ...]` and `bzpopmax
+  timeout key [key ...]` (`Session.bzpopmin` /
+  `Session.bzpopmax`, `client.bzpopmin` / `client.bzpopmax`,
+  both on the CLI) — Redis BZPOPMIN / BZPOPMAX. Exactly one
+  member pops, the lowest (or highest) of the first non-empty
+  sorted set among the keys in order, and the reply is the
+  flat `[key, member, score]` triple (or nil on expiry) plus
+  `timed_out`, where a bzmpop answers `[key, pairs]`. They
+  ride the same leader wait as a bzmpop — every candidate
+  watched at once, a plain string at the first existing key
+  failing at once with WRONGTYPE (`bzpopmin_failed` /
+  `bzpopmax_failed`) instead of waiting, the timeout in the
+  message rather than the log entry, the pop decided and
+  deduped at apply time so a retry returns the first result
+  without waiting again, the same set/del watch event and
+  TTL keep/delete rule, and no pipeline form, since a
+  blocking pop would stall the batch. Bad keys or timeout
+  are client errors before any wait. `tests/test_bzpop.py`
+  proves it: the ready check, waiting for a member on the
+  second key and popping exactly one, timeout answering nil
+  at both ends, immediate pop and WRONGTYPE not waiting, bad
+  args, the dedup retry skipping the wait, and
+  session/module/CLI end to end. The honest limits are the
+  bzmpop ones: timeout 0 is capped at 25s rather than
+  forever, and a competing popper that logs between this
+  wait waking and this pop's entry can take the member
+  first, answering nil with `timed_out` false.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: BZPOPMIN / BZPOPMAX, the
-  single-key blocking pops, on the same leader wait.
+  by the next run — candidate: EXISTS / TYPE, the keyspace
+  reads every other command's WRONGTYPE answers imply.
