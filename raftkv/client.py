@@ -781,6 +781,61 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def sort(self, key: str, by: str | None = None,
+             limit: tuple[int, int] | None = None,
+             get: list[str] | None = None,
+             desc: bool = False, alpha: bool = False) -> dict:
+        """Order the members of the sorted set at ``key``: the
+        reply carries ``members`` — the flat ordered list —
+        Redis SORT, read-only form (no STORE: this store has
+        no list type to store into, and no list or set type
+        to sort; a geo set sorts by its members, as TYPE
+        calls it a zset). By default members order numerically
+        by their own value (a non-numeric member is an
+        error); ``alpha`` orders lexicographically. ``by`` is
+        a weight pattern — ``*`` stands for the member, the
+        substituted key's string value (or the hash field in
+        ``key->field``) is the weight, a miss weighing 0 (or
+        "" under ``alpha``) — and ``by="nosort"`` answers in
+        score order. ``limit`` is an (offset, count) window,
+        a negative count meaning all from the offset.
+        ``get`` expands each surviving member into one value
+        per pattern (``#`` is the member itself, None a
+        miss), flat like Redis. It rides the same ReadIndex
+        path as ``get``, so it carries the same session
+        watermark and advances the read watermark from the
+        reply's ``read_index`` exactly the same way: a sort
+        after your own write orders the members that write
+        produced."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "sort", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if by is not None:
+            msg["by"] = by
+        if limit is not None:
+            msg["limit_offset"], msg["limit_count"] = limit
+        if get is not None:
+            msg["get"] = list(get)
+        if desc:
+            msg["desc"] = True
+        if alpha:
+            msg["alpha"] = True
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def restore(self, key: str, serialized: str, ttl: int = 0,
                 replace: bool = False) -> dict:
         """Create ``key`` from a ``dump`` payload, Redis
@@ -6184,6 +6239,39 @@ def dump(node_addr: tuple[str, int], key: str,
                                "key": key}, timeout=timeout)
 
 
+def sort(node_addr: tuple[str, int], key: str,
+         by: str | None = None,
+         limit: tuple[int, int] | None = None,
+         get: list[str] | None = None,
+         desc: bool = False, alpha: bool = False,
+         timeout: float = 12.0) -> dict:
+    """Order the members of the sorted set at ``key``,
+    following leader redirects like ``request`` — Redis
+    SORT, read-only form.
+
+    One request serves the ordering through the leader's
+    ReadIndex path, so it reflects the committed state as of
+    one read index, exactly as linearizable as a ``get``.
+    The reply is the plain sort response (``status`` ``ok``
+    with ``members`` — the flat ordered list, expanded
+    through ``get`` patterns when given — plus the
+    ``read_index`` / ``read_term`` it was measured at).
+    ``by`` / ``limit`` / ``get`` / ``desc`` / ``alpha`` mean
+    what ``Session.sort`` documents."""
+    msg: dict = {"type": "client", "op": "sort", "key": key}
+    if by is not None:
+        msg["by"] = by
+    if limit is not None:
+        msg["limit_offset"], msg["limit_count"] = limit
+    if get is not None:
+        msg["get"] = list(get)
+    if desc:
+        msg["desc"] = True
+    if alpha:
+        msg["alpha"] = True
+    return request(node_addr, msg, timeout=timeout)
+
+
 def restore(node_addr: tuple[str, int], key: str,
             serialized: str, ttl: int = 0,
             replace: bool = False,
@@ -9245,6 +9333,32 @@ def main(argv: list[str] | None = None) -> int:
         help="print the serialized value at key, for restore "
              "(or (nil) when the key does not exist)")
     p_dump.add_argument("key")
+    p_sort = sub.add_parser(
+        "sort",
+        help="print the members of the sorted set at key, "
+             "ordered, as a JSON list (Redis SORT, read-only: "
+             "no STORE); numeric by member value unless "
+             "--alpha or --by")
+    p_sort.add_argument("key")
+    p_sort.add_argument("--by", default=None, metavar="PATTERN",
+                        help="weight pattern: * stands for the "
+                             "member, key->field reads a hash "
+                             "field, nosort keeps score order")
+    p_sort.add_argument("--limit", nargs=2, type=int,
+                        default=None, metavar=("OFFSET", "COUNT"),
+                        help="window the ordered members; a "
+                             "negative count means all from "
+                             "the offset")
+    p_sort.add_argument("--get", action="append", default=None,
+                        dest="get_patterns", metavar="PATTERN",
+                        help="expand each member through this "
+                             "pattern (# is the member itself); "
+                             "repeatable")
+    p_sort.add_argument("--desc", action="store_true",
+                        help="reverse the order (Redis DESC)")
+    p_sort.add_argument("--alpha", action="store_true",
+                        help="order lexicographically (Redis "
+                             "ALPHA)")
     p_restore = sub.add_parser(
         "restore",
         help="create key from a dump payload (prints OK); ttl "
@@ -10796,7 +10910,7 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type",
-              "getdel", "rename", "renamenx", "copy", "dump",
+              "getdel", "rename", "renamenx", "copy", "dump", "sort",
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
@@ -10921,6 +11035,17 @@ def main(argv: list[str] | None = None) -> int:
         msg["newkey"] = args.newkey
     if op == "copy" and args.replace:
         msg["replace"] = True
+    if op == "sort":
+        if args.by is not None:
+            msg["by"] = args.by
+        if args.limit is not None:
+            msg["limit_offset"], msg["limit_count"] = args.limit
+        if args.get_patterns is not None:
+            msg["get"] = args.get_patterns
+        if args.desc:
+            msg["desc"] = True
+        if args.alpha:
+            msg["alpha"] = True
     if op == "restore":
         msg["ttl"] = args.ttl
         msg["serialized"] = args.serialized
@@ -11411,6 +11536,8 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "dump":
             payload = resp.get("serialized")
             print(payload if payload is not None else "(nil)")
+        elif op == "sort":
+            print(json.dumps(resp.get("members")))
         elif op == "getex":
             value = resp.get("value")
             print(value if value is not None else "(nil)")

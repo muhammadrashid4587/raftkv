@@ -6425,9 +6425,61 @@ entries left in `log.jsonl` are dropped by their index on reload.
   vocabulary is COPY's — a `set`, so a watcher cannot tell a
   restore from a plain set of the same value at the same
   index.
+  Since v0.119.0 SORT is here: `sort key [--by pattern]
+  [--limit offset count] [--get pattern ...] [--desc]
+  [--alpha]` (`Session.sort(key, by=..., limit=(offset,
+  count), get=[...], desc=..., alpha=...)`,
+  `client.sort(addr, key, ...)`, `sort` on the CLI printing
+  the flat result as a JSON list) orders the members of the
+  sorted set at a key, Redis SORT in its read-only form.
+  By default members order numerically ascending by their
+  own value — a non-numeric member is an error, Redis's
+  "one or more scores can't be converted into double" —
+  `--alpha` orders lexicographically, and `--desc`
+  reverses either. `--by pattern` weights each member by
+  an external key instead: `*` stands for the member, the
+  substituted key's string value is the weight (a missing
+  key, a non-string value, or a non-numeric value weighs
+  0, or "" under ALPHA), `key->field` reads that field of
+  the hash at the substituted key, and `--by nosort`
+  answers in score order. `--limit` windows the ordered
+  members (a negative count means all from the offset),
+  and each `--get pattern` then expands every surviving
+  member into one value per pattern — the same lookup,
+  `#` the member itself, null where the lookup misses —
+  as one flat list, like Redis; at most 1000 GET patterns,
+  since each one multiplies the reply. A missing key sorts
+  to an empty list and any other value kind is WRONGTYPE,
+  a hash included, as in Redis; a geo set sorts by its
+  members, as TYPE already calls it a zset. Ties break by
+  member name, so the answer is a pure function of the
+  state. It rides the same ReadIndex/lease path as a
+  `get` — one leadership confirmation and one apply wait,
+  a session read carrying the same watermark and advancing
+  it from `read_index`, a stale read served from a
+  follower lease — so the order and every BY/GET lookup
+  reflect the committed state as of the read index it
+  names, and bad options are client errors rejected
+  before anything is served. It is not a pipeline op,
+  since the pipeline carries writes only, and it fires no
+  watch event, being a pure read. `tests/test_sort.py`
+  proves it: numeric/ALPHA/DESC/nosort ordering and tie
+  breaks, BY weights from string keys and hash fields with
+  misses weighing 0, GET expansion with `#` and nulls,
+  LIMIT windows, WRONGTYPE and non-numeric errors, geo
+  members, bad args logging nothing, follower redirect
+  and stale follower-lease reads, and
+  session/module/pipeline/CLI end to end. The honest
+  limits: there is no STORE — this store has no list type
+  to store the result into — and no list or set type to
+  sort, so the sortable collections are the sorted set
+  and the geo set only; and BY/GET lookups read the same
+  applied state, so a pattern naming a key another client
+  is concurrently rewriting orders by whichever value the
+  read index caught, exactly as Redis orders by whatever
+  it reads.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: SORT (ordering a sorted set's
-  members, or a hash's fields, by value or by a BY pattern),
-  or TOUCH, which would first need last-access tracking this
-  store does not keep yet.
+  by the next run — candidate: TOUCH, which would first need
+  last-access tracking this store does not keep yet, or a list
+  type (LPUSH/LRANGE), which would also give SORT its STORE.

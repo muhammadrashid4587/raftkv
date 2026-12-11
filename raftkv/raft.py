@@ -49,7 +49,8 @@ import time
 from pathlib import Path
 
 from .store import (_parse_zlex_bound, _parse_zscore_bound,
-                    deserialize_value, ZMSCORE_MAX_MEMBERS)
+                    deserialize_value, SORT_MAX_GET_PATTERNS,
+                    ZMSCORE_MAX_MEMBERS)
 from .transport import send_rpc, serve_in_background
 from .watch import WatchManager
 
@@ -3637,7 +3638,7 @@ class RaftNode:
                       "expireat", "pexpireat",
                       "incr", "incrbyfloat", "setnx", "getset",
                       "append", "strlen", "type",
-                      "getdel", "rename", "renamenx", "copy", "dump",
+                      "getdel", "rename", "renamenx", "copy", "dump", "sort",
                       "restore", "getrange", "setrange", "getex",
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
@@ -3677,7 +3678,7 @@ class RaftNode:
                     "error": "op must be set/get/del/cas/ttl/expire/"
                              "expireat/pexpireat/"
                              "incr/incrbyfloat/setnx/getset/append/"
-                             "strlen/type/getdel/rename/renamenx/copy/dump/restore/"
+                             "strlen/type/getdel/rename/renamenx/copy/dump/sort/restore/"
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
@@ -3754,6 +3755,76 @@ class RaftNode:
             return self._serve_read(dump_key=key, min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
+        if op == "sort":
+            # An ordering query: the members of the sorted set
+            # at this key, ordered — Redis SORT, read-only
+            # form (no STORE: there is no list type to store
+            # into). It rides the same ReadIndex/lease path as
+            # a ``get``, so the order reflects the committed
+            # state as of the read index it names, exactly as
+            # linearizable, and a session read carries the same
+            # watermark a get would. The options are validated
+            # here, on the leader, before anything is served —
+            # by/get patterns non-empty strings (get capped,
+            # since each pattern multiplies the reply), limit
+            # an offset/count pair with a non-negative offset,
+            # desc/alpha bare booleans — so a malformed sort
+            # is a client error, not an ordering of nonsense.
+            by = msg.get("by")
+            if by is not None and (not isinstance(by, str)
+                                   or not by):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "sort by must be a non-empty "
+                                 "string"}
+            get = msg.get("get")
+            if get is not None and (
+                    not isinstance(get, list)
+                    or len(get) > SORT_MAX_GET_PATTERNS
+                    or any(not isinstance(pat, str) or not pat
+                           for pat in get)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "sort get must be a list of at "
+                                 "most "
+                                 f"{SORT_MAX_GET_PATTERNS} "
+                                 "non-empty strings"}
+            limit_offset = msg.get("limit_offset")
+            limit_count = msg.get("limit_count")
+            if (limit_offset is None) != (limit_count is None):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "sort limit needs an offset "
+                                 "and a count"}
+            if limit_offset is not None and (
+                    not isinstance(limit_offset, int)
+                    or isinstance(limit_offset, bool)
+                    or limit_offset < 0
+                    or not isinstance(limit_count, int)
+                    or isinstance(limit_count, bool)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "sort limit offset must be a "
+                                 "non-negative integer and "
+                                 "count an integer"}
+            for flag in ("desc", "alpha"):
+                if flag in msg and not isinstance(msg[flag], bool):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"sort {flag} must be a "
+                                     "boolean"}
+            min_index, session_term, error = \
+                self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(
+                sort_key=key, sort_by=by,
+                sort_limit_offset=limit_offset,
+                sort_limit_count=limit_count, sort_get=get,
+                sort_desc=bool(msg.get("desc")),
+                sort_alpha=bool(msg.get("alpha")),
+                min_index=min_index, session_term=session_term,
+                stale_ok=bool(msg.get("stale_ok")))
         if op == "getrange":
             # A substring query: the characters from ``start`` to
             # ``end`` inclusive, negative indexes counting back
@@ -7963,6 +8034,13 @@ class RaftNode:
                     exists_keys: list[str] | None = None,
                     type_key: str | None = None,
                     dump_key: str | None = None,
+                    sort_key: str | None = None,
+                    sort_by: str | None = None,
+                    sort_limit_offset: int | None = None,
+                    sort_limit_count: int | None = None,
+                    sort_get: list[str] | None = None,
+                    sort_desc: bool = False,
+                    sort_alpha: bool = False,
                     getrange_key: str | None = None,
                     getrange_start: int | None = None,
                     getrange_end: int | None = None,
@@ -8116,6 +8194,17 @@ class RaftNode:
         None for a missing key, in the reply's ``serialized``
         field — read off the applied state machine the same
         way, so it is exactly as linearizable as a ``get``.
+        ``sort_key`` serves an ordering query instead — the
+        members of the sorted set at that key, ordered by
+        ``sort_by`` / ``sort_alpha`` / ``sort_desc``, windowed
+        by ``sort_limit_offset`` / ``sort_limit_count``, and
+        expanded through the ``sort_get`` patterns, Redis
+        SORT (read-only; no STORE) — read off the applied
+        state machine the same way, so it is exactly as
+        linearizable as a ``get``; a value that is not a
+        sorted set is a client error, not a list. The reply
+        carries ``members`` — the flat ordered list, None
+        where a GET lookup missed.
         ``getrange_key`` serves a substring query instead — the
         characters from ``getrange_start`` to ``getrange_end``
         inclusive, negative indexes counting back from the end
@@ -8626,6 +8715,24 @@ class RaftNode:
                 try:
                     return {"serialized": self.sm.dump(dump_key)}
                 except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if sort_key is not None:
+                # An ordering query: the members of the sorted
+                # set at this key, ordered — Redis SORT, with
+                # the same wrongtype rule as dump: a value that
+                # is not a sorted set is a client error, not a
+                # list, carried the same way, overriding the
+                # "ok" in the response literal. A non-numeric
+                # member under a numeric sort is the same kind
+                # of error, from the store's own check.
+                try:
+                    return {"members": self.sm.sort(
+                        sort_key, by=sort_by,
+                        limit_offset=sort_limit_offset,
+                        limit_count=sort_limit_count,
+                        get=sort_get, desc=sort_desc,
+                        alpha=sort_alpha)}
+                except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if getrange_key is not None:
                 # A substring query: the characters from start to

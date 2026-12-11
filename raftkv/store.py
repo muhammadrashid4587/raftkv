@@ -301,6 +301,13 @@ ZMSCORE_MAX_MEMBERS = 1000
 # limit — the same scale as the bitop cap, for the same reason.
 ZUNIONSTORE_MAX_KEYS = 1000
 
+# Largest number of GET patterns one ``sort`` may carry. The
+# patterns ride in one request and multiply the reply (one value
+# per pattern per element returned), so an unbounded list would
+# let one call grow without limit — the same scale as the zmscore
+# cap, for the same reason.
+SORT_MAX_GET_PATTERNS = 1000
+
 
 def is_zset(value) -> bool:
     """Whether ``value`` is a sorted-set blob: a string carrying
@@ -7908,6 +7915,141 @@ class KVStore:
             raise TypeError(
                 f"dump failed: value of {key!r} is not a string")
         return serialize_value(value)
+
+    def sort(self, key: str, by: str | None = None,
+             limit_offset: int | None = None,
+             limit_count: int | None = None,
+             get: list[str] | None = None,
+             desc: bool = False, alpha: bool = False,
+             ) -> list[str | None]:
+        """The members of the sorted set at ``key``, ordered —
+        Redis SORT, read-only form (there is no STORE: this
+        store has no list type to store the result into, and
+        no list or set type to sort either, so the sortable
+        collections are the sorted set and the geo set, which
+        TYPE already answers as "zset"). A missing key sorts
+        to an empty list; any other value kind is WRONGTYPE,
+        as a hash is in Redis. By default members order
+        numerically ascending by their own value — a member
+        that is not a number is an error, Redis's "one or
+        more scores can't be converted into double" — and
+        ``alpha`` orders lexicographically instead. ``by`` is
+        a pattern: ``*`` is replaced by the member and the
+        resulting key's string value is the weight (a missing
+        key, a non-string value, or a value that is not a
+        number weighs 0, or "" under ``alpha``); a pattern of
+        the form ``key->field`` reads that field of the hash
+        at the substituted key instead. ``by="nosort"`` skips
+        sorting (``desc`` / ``alpha`` then have no effect) and
+        answers in score order, the sorted set's own order —
+        member-name order for a geo set, which stores no
+        scores. ``desc`` reverses the order. Ties break by
+        member name, so the answer is a pure function of the
+        state (Redis's qsort promises no tie order; a replica
+        read must). ``limit_offset`` / ``limit_count`` window
+        the ordered members (a negative count means all from
+        the offset), and ``get`` then expands each surviving
+        member into one value per pattern — the same pattern
+        lookup as ``by``, ``#`` meaning the member itself,
+        None where the lookup misses — as one flat list, like
+        Redis. Pure read: no log entry, no state change."""
+        if by is not None and (not isinstance(by, str) or not by):
+            raise ValueError(
+                "sort by must be a non-empty string")
+        if get is not None and (
+                not isinstance(get, (list, tuple))
+                or len(get) > SORT_MAX_GET_PATTERNS
+                or any(not isinstance(p, str) or not p
+                       for p in get)):
+            raise ValueError(
+                "sort get must be a list of at most "
+                f"{SORT_MAX_GET_PATTERNS} non-empty strings")
+        for flag, name in ((desc, "desc"), (alpha, "alpha")):
+            if not isinstance(flag, bool):
+                raise ValueError(f"sort {name} must be a boolean")
+        if (limit_offset is None) != (limit_count is None):
+            raise ValueError(
+                "sort limit needs an offset and a count")
+        if limit_offset is not None and (
+                not isinstance(limit_offset, int)
+                or isinstance(limit_offset, bool)
+                or limit_offset < 0
+                or not isinstance(limit_count, int)
+                or isinstance(limit_count, bool)):
+            raise ValueError(
+                "sort limit offset must be a non-negative "
+                "integer and count an integer")
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if is_zset(value):
+            elements = [member for member, _score
+                        in _zset_ordered(_zset_members(value))]
+        elif is_geo(value):
+            elements = sorted(_geo_members(value))
+        else:
+            raise TypeError(
+                f"sort failed: value of {key!r} is not a "
+                "sorted set")
+
+        def lookup(pattern: str, element: str) -> str | None:
+            # ``*`` stands for the member; ``key->field`` then
+            # reads a hash field, a plain pattern a string
+            # value. A miss of any kind — no key, wrong kind,
+            # no field — is None, like Redis.
+            substituted = pattern.replace("*", element)
+            lookup_key, sep, field = substituted.partition("->")
+            found = self._data.get(lookup_key)
+            if sep:
+                if is_hash(found):
+                    return _hash_fields(found).get(field)
+                return None
+            if (found is None or is_hash(found)
+                    or is_zset(found) or is_geo(found)
+                    or is_stream(found) or is_hll(found)):
+                return None
+            return found
+
+        if by is None or by.lower() != "nosort":
+            if alpha:
+                def alpha_key(element: str):
+                    weight = (lookup(by, element)
+                              if by is not None else element)
+                    return (weight or "", element)
+                elements.sort(key=alpha_key)
+            else:
+                def numeric_key(element: str):
+                    raw = (lookup(by, element)
+                           if by is not None else element)
+                    try:
+                        weight = float(raw)
+                    except (TypeError, ValueError):
+                        weight = None
+                    if weight is None or math.isnan(weight):
+                        if by is not None:
+                            weight = 0.0
+                        else:
+                            raise ValueError(
+                                "sort failed: one or more "
+                                "scores can't be converted "
+                                "into double") from None
+                    return (weight, element)
+                elements.sort(key=numeric_key)
+            if desc:
+                elements.reverse()
+        if limit_offset is not None:
+            elements = elements[limit_offset:]
+            if limit_count >= 0:
+                elements = elements[:limit_count]
+        if not get:
+            return elements
+        expanded: list[str | None] = []
+        for element in elements:
+            for pattern in get:
+                expanded.append(
+                    element if pattern == "#"
+                    else lookup(pattern, element))
+        return expanded
 
     def keys(self, prefix: str = "", start_after: str | None = None,
              limit: int = 1000) -> tuple[list[str], bool]:
