@@ -1996,6 +1996,27 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
+                elif (op == "ltrim" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("removed", 0) > 0):
+                    # An ltrim that removed something fires like
+                    # the change it made: ``del`` when trimming
+                    # everything took the key, ``set`` with the
+                    # new blob while elements remain. Keeping
+                    # the whole list (or trimming a missing
+                    # key) removed nothing and fires nothing,
+                    # like an lrem that matched nothing; a
+                    # failed ltrim wrote nothing.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op == "zadd" and result is not None
                         and result.get("status") == "ok"):
                     # A successful zadd fires like a set, with the
@@ -2429,7 +2450,7 @@ class RaftNode:
                            "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
-                           "lset", "geoadd", "zadd", "zrem",
+                           "lset", "ltrim", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
                            "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -3764,7 +3785,7 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
-                      "lpush", "rpush", "lpop", "rpop", "lrem", "lset",
+                      "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
                       "lrange", "llen", "lindex",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -3805,7 +3826,7 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
-                             "lpush/rpush/lpop/rpop/lrem/lset/lrange/"
+                             "lpush/rpush/lpop/rpop/lrem/lset/ltrim/lrange/"
                              "llen/lindex/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -5570,6 +5591,24 @@ class RaftNode:
                         "error": "lset element must be a string"}
             command["index"] = index
             command["element"] = element
+        if op == "ltrim":
+            # Keep only the inclusive start..stop slice: both
+            # required integers (negative counts back from the
+            # tail, out-of-range clamps — Redis LTRIM). Whether
+            # the key exists, holds a list, and what the slice
+            # keeps is decided at apply time, like a CAS.
+            start = msg.get("start")
+            stop = msg.get("stop")
+            if (not isinstance(start, int)
+                    or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "ltrim start and stop must be "
+                                 "integers"}
+            command["start"] = start
+            command["stop"] = stop
         if op == "hdel":
             # Delete fields from a hash: the fields must be a
             # non-empty list of at most HDEL_MAX_FIELDS strings

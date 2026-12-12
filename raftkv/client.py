@@ -2807,6 +2807,24 @@ class Session:
                             "key": key, "index": index,
                             "element": element})
 
+    def ltrim(self, key: str, start: int, stop: int) -> dict:
+        """Keep only the inclusive ``start``..``stop`` slice of
+        the list at ``key``, Redis LTRIM: negative indexes
+        count back from the tail and indexes past either end
+        clamp, as LRANGE normalizes them. The reply carries
+        ``ltrim`` — the length left, 0 for a missing key (a
+        no-op) or a range keeping nothing — and ``removed``.
+        Trimming everything deletes the key, deadline and all;
+        a trim leaving elements keeps the deadline; keeping
+        the whole list changes nothing. Decided at apply time,
+        so a retry with the same session id returns the first
+        length instead of trimming again. A non-list value
+        fails ``ltrim_failed``/``wrongtype``. The write
+        watermark advances like any other write."""
+        return self._write({"type": "client", "op": "ltrim",
+                            "key": key, "start": start,
+                            "stop": stop})
+
     def hget(self, key: str, field: str) -> dict:
         """Ask for the value of ``field`` in the hash at ``key``,
         Redis HGET: None when the key does not exist or the field
@@ -4700,7 +4718,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel", "lpush", "rpush", "lpop", "rpop",
-                    "lrem", "lset",
+                    "lrem", "lset", "ltrim",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zmpop", "zunionstore", "zinterstore",
@@ -4721,7 +4739,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, lpush, rpush, lpop, rpop, lrem, lset, zadd, zrem, zremrangebyscore, "
+                               "hdel, lpush, rpush, lpop, rpop, lrem, lset, ltrim, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5071,6 +5089,22 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "a string"}
         msg["index"] = index
         msg["element"] = element
+    if name == "ltrim":
+        # ``start``/``stop`` (integers, negatives from the
+        # tail) ride along with a pipelined ltrim, validated
+        # here so a malformed one never goes on the wire.
+        start = op.get("start")
+        stop = op.get("stop")
+        if (not isinstance(start, int)
+                or isinstance(start, bool)
+                or not isinstance(stop, int)
+                or isinstance(stop, bool)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline ltrim start and "
+                                   "stop must be integers"}
+        msg["start"] = start
+        msg["stop"] = stop
     if name == "geoadd":
         # ``members`` rides along with a pipelined geoadd,
         # validated here so a malformed one never goes on the
@@ -8109,6 +8143,21 @@ def lset(node_addr: tuple[str, int], key: str, index: int,
                    timeout=timeout)
 
 
+def ltrim(node_addr: tuple[str, int], key: str, start: int,
+          stop: int, timeout: float = 12.0) -> dict:
+    """Keep only the inclusive ``start``..``stop`` slice of
+    the list at ``key``, following leader redirects — Redis
+    LTRIM (negatives from the tail, out-of-range clamps).
+    Reply carries ``ltrim`` (the length left, 0 for a
+    missing key or a range keeping nothing) and ``removed``,
+    or ``ltrim_failed``/``wrongtype``. Trimming everything
+    deletes the key; otherwise the deadline is kept."""
+    return request(node_addr, {"type": "client", "op": "ltrim",
+                               "key": key, "start": start,
+                               "stop": stop},
+                   timeout=timeout)
+
+
 def hget(node_addr: tuple[str, int], key: str, field: str,
          timeout: float = 12.0) -> dict:
     """Ask for the value of ``field`` in the hash at ``key``,
@@ -10685,6 +10734,22 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_lset.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_ltrim = sub.add_parser(
+        "ltrim",
+        help="keep only the inclusive start..stop slice of the "
+             "list at key (negative indexes count back from "
+             "the tail, out-of-range indexes clamp) and print "
+             "OK; trimming everything deletes the key")
+    p_ltrim.add_argument("key")
+    p_ltrim.add_argument("start", type=int)
+    p_ltrim.add_argument("stop", type=int)
+    p_ltrim.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_ltrim.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_hget = sub.add_parser(
         "hget",
         help="print the value of field in the hash at key (or (nil) "
@@ -11541,7 +11606,7 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
-              "lpush", "rpush", "lpop", "rpop", "lrem", "lset",
+              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
               "lrange", "llen", "lindex",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
@@ -11917,6 +11982,9 @@ def main(argv: list[str] | None = None) -> int:
     if op == "lset":
         msg["index"] = args.index
         msg["element"] = args.element
+    if op == "ltrim":
+        msg["start"] = args.start
+        msg["stop"] = args.stop
     if op == "lrange":
         msg["start"] = args.start
         msg["stop"] = args.stop
@@ -12086,7 +12154,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
-              "lpush", "rpush", "lpop", "rpop", "lrem", "lset",
+              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -12308,6 +12376,8 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "lrem":
             print(resp.get("lrem"))
         elif op == "lset":
+            print("OK")
+        elif op == "ltrim":
             print("OK")
         elif op == "lrange":
             print(json.dumps(resp.get("elements")))

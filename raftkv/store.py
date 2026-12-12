@@ -1544,7 +1544,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
-        "rpush", "lpop", "rpop", "lrem", "lset",
+        "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
         "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -2949,6 +2949,68 @@ class KVStore:
             self._data[key] = _list_value(items)
             return {"type": "client_response", "status": "ok",
                     "lset": 1}
+        elif op == "ltrim":
+            # Keep only the inclusive start..stop slice, Redis
+            # LTRIM: negative indexes count back from the tail
+            # and indexes past either end clamp, exactly as
+            # LRANGE normalizes them. Reply carries ``ltrim``,
+            # the length left (0 for a missing key, which is a
+            # no-op like Redis, and for a range that keeps
+            # nothing), plus ``removed`` so the apply path can
+            # fire a watch event only when something actually
+            # went. Trimming everything deletes the key
+            # outright — sorted index, deadlines and all —
+            # with ``deleted`` so the apply path fires ``del``;
+            # a trim leaving elements keeps the deadline and
+            # fires ``set``; keeping the whole list changes
+            # and fires nothing. Decided at apply time, so a
+            # dedup retry returns the first length instead of
+            # trimming the already-trimmed list again.
+            # Non-list fails WRONGTYPE.
+            key = command["key"]
+            start = command.get("start")
+            stop = command.get("stop")
+            if (not isinstance(start, int)
+                    or isinstance(start, bool)
+                    or not isinstance(stop, int)
+                    or isinstance(stop, bool)):
+                raise ValueError(
+                    "ltrim start and stop must be integers")
+            current = self._data.get(key)
+            if current is not None and not is_list(current):
+                return {"type": "client_response",
+                        "status": "ltrim_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "ltrim failed: value of "
+                                 f"{key!r} is not a list"}
+            items = (_list_items(current)
+                     if current is not None else [])
+            n = len(items)
+            lo, hi = start, stop
+            if lo < 0:
+                lo = max(n + lo, 0)
+            if hi < 0:
+                hi = n + hi
+            remaining = ([] if lo >= n or hi < 0 or lo > hi
+                         else items[lo:min(hi, n - 1) + 1])
+            removed = n - len(remaining)
+            result = {"type": "client_response", "status": "ok",
+                      "ltrim": len(remaining),
+                      "removed": removed}
+            if not removed:
+                return result
+            if not remaining:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                result["deleted"] = True
+                return result
+            self._data[key] = _list_value(remaining)
+            return result
         elif op == "hdel":
             # Delete fields from a hash, Redis HDEL: each field
             # named is removed when present, and the reply

@@ -1,6 +1,6 @@
 """Tests for raftkv lists: LPUSH / LRANGE (v0.121.0),
 RPUSH / LPOP / LLEN (v0.122.0), RPOP / LINDEX (v0.123.0),
-LREM / LSET (v0.124.0).
+LREM / LSET (v0.124.0), LTRIM (v0.125.0).
 
 ``lpush key element [element ...]`` prepends each element to
 the head in argument order (LPUSH k a b c leaves c, b, a) and
@@ -24,8 +24,11 @@ ReadIndex/lease path. ``lrem key count element`` removes
 occurrences (count > 0 from the head, < 0 from the tail, 0
 all) and answers how many went; ``lset key index element``
 replaces one element, failing on a missing key or an
-out-of-range index. There is no LINSERT yet, and no SORT
-STORE into a list yet.
+out-of-range index. ``ltrim key start stop`` keeps only the
+inclusive slice (negatives from the tail, out-of-range
+clamps, as LRANGE), answering the length left; a missing key
+is a no-op answering 0, and keeping nothing deletes the key.
+There is no LINSERT yet, and no SORT STORE into a list yet.
 """
 
 import subprocess
@@ -38,6 +41,7 @@ from raftkv.client import Session
 from raftkv.client import lindex as client_lindex
 from raftkv.client import lrem as client_lrem
 from raftkv.client import lset as client_lset
+from raftkv.client import ltrim as client_ltrim
 from raftkv.client import llen as client_llen
 from raftkv.client import lpop as client_lpop
 from raftkv.client import lpush as client_lpush
@@ -408,6 +412,92 @@ class TestListStore(unittest.TestCase):
                      "ttl_entries": 2}, index=9)
         store.apply({"op": "lrem", "key": "k", "count": 0,
                      "element": "a"}, index=10)
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["b"]}, index=11)
+        store.expire_up_to(11)
+        self.assertEqual(store.lrange("k", 0, -1), ["b"])
+
+
+    def test_ltrim(self):
+        store = KVStore()
+        # Missing key: no-op answering 0, creates nothing.
+        resp = store.apply({"op": "ltrim", "key": "nope",
+                            "start": 0, "stop": -1})
+        self.assertEqual(resp.get("ltrim"), 0, resp)
+        self.assertEqual(resp.get("removed"), 0, resp)
+        self.assertEqual(store.key_type("nope"), "none")
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b", "c", "d", "e"]})
+        # Inclusive slice, then negatives from the tail.
+        resp = store.apply({"op": "ltrim", "key": "k",
+                            "start": 1, "stop": 3})
+        self.assertEqual(resp.get("ltrim"), 3, resp)
+        self.assertEqual(resp.get("removed"), 2, resp)
+        self.assertEqual(store.lrange("k", 0, -1), ["b", "c", "d"])
+        resp = store.apply({"op": "ltrim", "key": "k",
+                            "start": -2, "stop": -1})
+        self.assertEqual(resp.get("ltrim"), 2, resp)
+        self.assertEqual(store.lrange("k", 0, -1), ["c", "d"])
+        # Keeping the whole list (clamped) removes nothing.
+        resp = store.apply({"op": "ltrim", "key": "k",
+                            "start": -100, "stop": 100})
+        self.assertEqual(resp.get("ltrim"), 2, resp)
+        self.assertEqual(resp.get("removed"), 0, resp)
+        self.assertNotIn("deleted", resp)
+        # Empty ranges keep nothing and delete the key:
+        # start after stop, past the tail, stop before head.
+        for start, stop in ((1, 0), (5, 9), (0, -3)):
+            store.apply({"op": "rpush", "key": "k2",
+                         "elements": ["x", "y"]})
+            resp = store.apply({"op": "ltrim", "key": "k2",
+                                "start": start, "stop": stop})
+            self.assertEqual(resp.get("ltrim"), 0, resp)
+            self.assertEqual(resp.get("removed"), 2, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            self.assertEqual(store.key_type("k2"), "none")
+        # Empty-string elements survive a trim like any other.
+        store.apply({"op": "rpush", "key": "k3",
+                     "elements": ["a", "", "b"]})
+        store.apply({"op": "ltrim", "key": "k3",
+                     "start": 1, "stop": 1})
+        self.assertEqual(store.lrange("k3", 0, -1), [""])
+
+    def test_ltrim_wrongtype_bad_args_deadline(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        for key in ("s", "h"):
+            resp = store.apply({"op": "ltrim", "key": key,
+                                "start": 0, "stop": -1})
+            self.assertEqual(resp.get("status"), "ltrim_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("s"), "v")
+        for bad in (True, "0", None, 1.5):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "ltrim", "key": "k",
+                             "start": bad, "stop": -1})
+            with self.assertRaises(ValueError):
+                store.apply({"op": "ltrim", "key": "k",
+                             "start": 0, "stop": bad})
+        # A trim leaving elements keeps the deadline.
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b", "c"]}, index=1)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=2)
+        store.apply({"op": "ltrim", "key": "k",
+                     "start": 1, "stop": -1}, index=3)
+        self.assertEqual(store.lrange("k", 0, -1), ["b", "c"])
+        store.expire_up_to(7)
+        self.assertEqual(store.llen("k"), 0)
+        # Trimming everything takes the deadline with it.
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a"]}, index=8)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 2}, index=9)
+        store.apply({"op": "ltrim", "key": "k",
+                     "start": 1, "stop": 1}, index=10)
         store.apply({"op": "rpush", "key": "k",
                      "elements": ["b"]}, index=11)
         store.expire_up_to(11)
@@ -932,6 +1022,119 @@ class TestListCluster(unittest.TestCase):
                     (["lrem", "k", "0", "m"], "1"),
                     (["lrem", "k", "0", "m"], "0"),
                     (["lrange", "k", "0", "-1"], '["a"]')):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+        finally:
+            cluster.stop_all()
+
+
+    def test_ltrim_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("k", events.append)
+            write(addr, "rpush", key="k",
+                  elements=["a", "b", "c", "d"])
+            resp = write(addr, "ltrim", key="k", start=1, stop=-2)
+            self.assertEqual(resp.get("ltrim"), 2, resp)
+            self.assertEqual(resp.get("removed"), 2, resp)
+            # Keeping the whole list and trimming a missing
+            # key change and fire nothing.
+            resp = write(addr, "ltrim", key="k",
+                         start=-100, stop=100)
+            self.assertEqual(resp.get("removed"), 0, resp)
+            resp = write(addr, "ltrim", key="nope",
+                         start=0, stop=-1)
+            self.assertEqual(resp.get("ltrim"), 0, resp)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"), ["b", "c"], resp)
+            # Wrongtype and bad args (bad args log nothing).
+            write(addr, "set", key="s", value="v")
+            resp = write(addr, "ltrim", key="s", start=0, stop=-1)
+            self.assertEqual(resp.get("status"), "ltrim_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            for fields in ({"start": True, "stop": -1},
+                           {"start": 0, "stop": "x"},
+                           {"start": 0}, {"stop": -1}):
+                resp = write(addr, "ltrim", key="k", **fields)
+                self.assertEqual(resp.get("status"), "error", resp)
+            # Dedup: a retried trim returns the first length
+            # and trims nothing more (a second 1..-1 would
+            # otherwise drop "b" as well).
+            write(addr, "rpush", key="k", elements=["d", "e"])
+            first = write(addr, "ltrim", key="k", start=1, stop=-1,
+                          client_id="trimmer", request_id="1")
+            retry = write(addr, "ltrim", key="k", start=1, stop=-1,
+                          client_id="trimmer", request_id="1")
+            self.assertEqual(first.get("ltrim"), 3, first)
+            self.assertEqual(retry.get("ltrim"), 3, retry)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"),
+                             ["c", "d", "e"], resp)
+            # Trimming everything deletes the key, fires del.
+            # Events: rpush set, ltrim set, rpush set, ltrim
+            # set, final ltrim del = 4 set + 1 del; the
+            # no-change trims fired nothing.
+            resp = write(addr, "ltrim", key="k", start=3, stop=3)
+            self.assertEqual(resp.get("ltrim"), 0, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            deadline = time.monotonic() + 5.0
+            while len(events) < 5 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual(len(events), 5, events)
+            self.assertEqual(
+                sorted(e["op"] for e in events),
+                ["del"] + ["set"] * 4, events)
+        finally:
+            cluster.stop_all()
+
+    def test_ltrim_session_module_cli_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.rpush("k", ["a", "b", "c"]).get("rpush"),
+                    3)
+                self.assertEqual(
+                    session.ltrim("k", 1, -1).get("ltrim"), 2)
+                replies = session.pipeline(
+                    [{"op": "rpush", "key": "k",
+                      "elements": ["d", "e"]},
+                     {"op": "ltrim", "key": "k",
+                      "start": -2, "stop": -1},
+                     {"op": "ltrim", "key": "k",
+                      "start": "x", "stop": -1},
+                     {"op": "ltrim", "key": "k", "start": 0}])
+                self.assertEqual(replies[1].get("ltrim"), 2,
+                                 replies[1])
+                self.assertEqual(replies[2].get("status"),
+                                 "error", replies[2])
+                self.assertEqual(replies[3].get("status"),
+                                 "error", replies[3])
+                self.assertEqual(
+                    session.lrange("k", 0, -1).get("elements"),
+                    ["d", "e"])
+            self.assertEqual(
+                client_ltrim(addr, "k", 0, 0).get("ltrim"), 1)
+            host, port = addr
+            for argv, expected in (
+                    (["rpush", "k", "f", "g"], "3"),
+                    (["ltrim", "k", "1", "-1"], "OK"),
+                    (["lrange", "k", "0", "-1"], '["f", "g"]'),
+                    (["ltrim", "k", "5", "9"], "OK"),
+                    (["lrange", "k", "0", "-1"], "[]")):
                 out = subprocess.run(
                     [sys.executable, "-m", "raftkv.client",
                      "--node", f"{host}:{port}"] + argv,

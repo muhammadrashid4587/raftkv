@@ -6672,9 +6672,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   O(list) — fine at this scale, not a quicklist — and there
   is still no LINSERT/LTRIM/LPOS or SORT STORE into a list
   yet.
+  Since v0.125.0 `ltrim key start stop`
+  (`Session.ltrim(key, start, stop)`,
+  `client.ltrim(addr, key, start, stop)`, `ltrim` on the CLI
+  printing OK with the dedup flags, and a pipeline write op)
+  keeps only the inclusive start..stop slice — negative
+  indexes count back from the tail and indexes past either
+  end clamp, exactly as LRANGE normalizes them, Redis LTRIM
+  — and answers the length left in the `ltrim` field (plus
+  `removed`), 0 for a missing key, which is a no-op, or a
+  range that keeps nothing. Trimming everything deletes the
+  key outright, deadline and all, and fires `del`; a trim
+  leaving elements keeps the deadline and fires `set`;
+  keeping the whole list changes and fires nothing; a
+  non-list key fails `ltrim_failed`/`wrongtype`, and a dedup
+  retry returns the first length instead of trimming the
+  already-trimmed list again. Bad start/stop values are
+  client errors rejected before anything logs.
+  `tests/test_list.py` proves it: inclusive/negative/clamped
+  slices, keep-everything and missing-key no-ops, the three
+  empty-range shapes deleting the key, empty-string
+  elements, WRONGTYPE, bad args, deadline kept and log-TTL
+  expiry, the watch set/del sequence with no-change trims
+  firing nothing, a dedup retry returning the first length,
+  and session/module/pipeline/CLI end to end. The honest
+  limit is the encoding's, as before: every trim re-encodes
+  the whole JSON blob, so it is O(list) — fine at this
+  scale, not a quicklist — and there is still no
+  LINSERT/LPOS or SORT STORE into a list yet.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: LINSERT or LTRIM to finish the
+  by the next run — candidate: LINSERT or LPOS to finish the
   list surface, SORT STORE into a list (the type now exists
   for it), or OBJECT IDLETIME/FREQ on top of last-access
   tracking designed for it (which TOUCH would then feed).
