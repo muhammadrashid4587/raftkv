@@ -3965,7 +3965,7 @@ class RaftNode:
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         key = msg.get("key")
-        if op not in ("set", "get", "del", "cas", "ttl",
+        if op not in ("set", "get", "del", "cas", "ttl", "pttl",
                       "expiretime", "pexpiretime", "expire",
                       "expireat", "pexpireat",
                       "incr", "incrbyfloat", "setnx", "getset",
@@ -4014,7 +4014,7 @@ class RaftNode:
             # "keys", so neither carries a "key" — every other op
             # must name one.
             return {"type": "client_response", "status": "error",
-                    "error": "op must be set/get/del/cas/ttl/"
+                    "error": "op must be set/get/del/cas/ttl/pttl/"
                              "expiretime/pexpiretime/expire/"
                              "expireat/pexpireat/"
                              "incr/incrbyfloat/setnx/getset/append/"
@@ -5676,6 +5676,28 @@ class RaftNode:
                 expiretime_ms=(op == "pexpiretime"),
                 min_index=min_index, session_term=session_term,
                 stale_ok=bool(msg.get("stale_ok")))
+        if op == "pttl":
+            # A remaining-wall-time query: how many more
+            # wall-clock milliseconds this key has left, Redis
+            # PTTL — -2 the key does not exist, -1 it exists
+            # with no wall-clock deadline. It rides the same
+            # ReadIndex/lease path as a ``get``, so the answer
+            # reflects the committed state as of the read index
+            # it names, exactly as linearizable, and a session
+            # read carries the same watermark a get would. The
+            # reply also carries ``wall_deadline`` (the exact
+            # deadline, or None) and ``deadline`` (the key's
+            # log-entry deadline index, or None), so a key
+            # expiring by log position — which has no
+            # wall-clock duration to report and answers -1 —
+            # still names the index at which it is purged.
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(pttl_key=key,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
         if op == "ttl":
             # A TTL query: how many more log entries this key has
             # left, in Redis's -2/-1 convention, plus the deadline
@@ -8968,6 +8990,7 @@ class RaftNode:
                     keys: list[str] | None = None,
                     stale_ok: bool = False,
                     ttl_key: str | None = None,
+                    pttl_key: str | None = None,
                     expiretime_key: str | None = None,
                     expiretime_ms: bool = False,
                     strlen_key: str | None = None,
@@ -9147,6 +9170,14 @@ class RaftNode:
         ``wall_deadline`` and the log-entry ``deadline``, so a
         log-entry key's -1 still names its purge index; read
         off the applied state machine the same way.
+        ``pttl_key`` serves a remaining-wall-time query
+        instead — the wall-clock milliseconds that key has
+        left, Redis PTTL, in the ``pttl`` field, -2 for a
+        missing key and -1 for a key with no wall-clock
+        deadline — plus ``wall_deadline`` and the log-entry
+        ``deadline``, so a log-entry key's -1 still names its
+        purge index; measured against this node's clock at
+        the read index the reply names.
         ``strlen_key`` serves a length query instead — the length
         of the string value at that key, 0 for a missing key,
         Redis STRLEN — read off the applied state machine the
@@ -9692,6 +9723,23 @@ class RaftNode:
                 value, wall_deadline, deadline = \
                     self.sm.expiretime(expiretime_key)
                 return {"expiretime": value,
+                        "wall_deadline": wall_deadline,
+                        "deadline": deadline}
+            if pttl_key is not None:
+                # A remaining-wall-time query: the wall-clock
+                # milliseconds left until the deadline, Redis
+                # PTTL, -2 missing / -1 no wall deadline, plus
+                # the exact ``wall_deadline`` and the log-entry
+                # ``deadline`` — so a key expiring by log
+                # position answers -1 for the wall side (it has
+                # no wall-clock duration; inventing one would
+                # promise a moment the log may not keep) while
+                # still naming the index at which it is purged,
+                # the same dual reporting the TTL query does.
+                # Like that query it notes no access.
+                value, wall_deadline, deadline = \
+                    self.sm.pttl(pttl_key, time.time())
+                return {"pttl": value,
                         "wall_deadline": wall_deadline,
                         "deadline": deadline}
             if ttl_key is not None:

@@ -6785,6 +6785,38 @@ class KVStore:
             return round(wall_deadline * 1000), wall_deadline, deadline
         return int(wall_deadline), wall_deadline, deadline
 
+    def pttl(self, key: str, now: float) -> tuple[int, float | None,
+                                                  int | None]:
+        """How many more wall-clock milliseconds ``key`` has
+        left, as of ``now`` — Redis PTTL: -2 when the key does
+        not exist, -1 when it exists with no wall-clock
+        deadline, otherwise the milliseconds left until the
+        deadline (rounded to the nearest millisecond, since
+        the stored deadline is float seconds, and never below
+        zero: the purge runs before a read is served, so a
+        live key can never sit past its own deadline). The
+        second value is the exact wall deadline itself, or
+        None without one; the third is the key's log-entry
+        deadline index, or None without one. That third value
+        keeps the -1 honest, exactly as ``expiretime`` does:
+        a key expiring by log position has no wall-clock
+        duration to report — inventing one from the clock
+        would promise a moment the log may reach much sooner
+        or later — so it answers -1 for the wall side and
+        still names its log deadline, the same dual reporting
+        ``ttl`` does. A key holds at most one kind of
+        deadline, so at most one of the two is ever set. Pure
+        read: no log entry, no state change, no access
+        noted."""
+        if key not in self._data:
+            return -2, None, None
+        wall_deadline = self._wall_expiry.get(key)
+        deadline = self._expiry.get(key)
+        if wall_deadline is None:
+            return -1, None, deadline
+        return (max(0, round((wall_deadline - now) * 1000)),
+                wall_deadline, deadline)
+
     def get(self, key: str) -> str | None:
         return self._data.get(key)
 

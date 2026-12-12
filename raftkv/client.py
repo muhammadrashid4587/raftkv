@@ -4922,7 +4922,7 @@ class Session:
         ``get``, carrying the session watermark and advancing
         the read watermark from the reply's ``read_index``
         exactly like ``ttl``."""
-        return self._expiretime_read("expiretime", key)
+        return self._deadline_read("expiretime", key)
 
     def pexpiretime(self, key: str) -> dict:
         """Ask when ``key`` dies, as an absolute Unix time in
@@ -4934,11 +4934,28 @@ class Session:
         the log-entry ``deadline``, exactly as ``expiretime``
         reports them. Same ReadIndex path and session
         watermark as ``expiretime``."""
-        return self._expiretime_read("pexpiretime", key)
+        return self._deadline_read("pexpiretime", key)
 
-    def _expiretime_read(self, op: str, key: str) -> dict:
-        """The read shared by ``expiretime`` and
-        ``pexpiretime``: one ReadIndex request carrying the
+    def pttl(self, key: str) -> dict:
+        """Ask how many more wall-clock milliseconds ``key``
+        has left before it expires (v0.143.0): the reply
+        carries ``pttl`` — Redis PTTL's convention (-2 the
+        key does not exist, -1 it exists with no wall-clock
+        deadline, otherwise the milliseconds left) — plus
+        ``wall_deadline``, the exact deadline or None, and
+        ``deadline``, the key's log-entry deadline index or
+        None. The last field keeps the -1 honest: a key
+        expiring by log position has no wall-clock duration
+        to report, so it answers -1 and still names the index
+        at which it is purged. It rides the same ReadIndex
+        path as ``get``, carrying the session watermark and
+        advancing the read watermark from the reply's
+        ``read_index`` exactly like ``ttl``."""
+        return self._deadline_read("pttl", key)
+
+    def _deadline_read(self, op: str, key: str) -> dict:
+        """The read shared by ``expiretime``, ``pexpiretime``,
+        and ``pttl``: one ReadIndex request carrying the
         session watermark, advancing the read watermark from
         the reply's ``read_index``."""
         if self.last_read_index > self.last_write_index:
@@ -7032,6 +7049,26 @@ def pexpiretime(node_addr: tuple[str, int], key: str,
     as ``expiretime`` reports them)."""
     return request(node_addr, {"type": "client",
                                "op": "pexpiretime",
+                               "key": key}, timeout=timeout)
+
+
+def pttl(node_addr: tuple[str, int], key: str,
+         timeout: float = 12.0) -> dict:
+    """Ask how many more wall-clock milliseconds ``key`` has
+    left before it expires (v0.143.0), following leader
+    redirects like ``request``.
+
+    One request serves the query through the leader's
+    ReadIndex path, so the answer reflects the committed
+    state as of one read index. The reply is the plain
+    ``pttl`` response (``status`` ``ok`` with ``pttl`` —
+    Redis PTTL's convention: -2 the key does not exist, -1
+    it exists with no wall-clock deadline, otherwise the
+    milliseconds left — plus ``wall_deadline``, the exact
+    deadline or None, and ``deadline``, the key's log-entry
+    deadline index or None, so a log-entry key's -1 still
+    names its purge index)."""
+    return request(node_addr, {"type": "client", "op": "pttl",
                                "key": key}, timeout=timeout)
 
 
@@ -10786,6 +10823,15 @@ def main(argv: list[str] | None = None) -> int:
              "deadline (-2 the key does not exist, -1 it "
              "exists with no wall-clock deadline)")
     p_pexpiretime.add_argument("key")
+    p_pttl = sub.add_parser(
+        "pttl",
+        help="how many more wall-clock milliseconds until this "
+             "key expires, Redis PTTL: prints the milliseconds "
+             "left (-2 the key does not exist, -1 it exists "
+             "with no wall-clock deadline — a key expiring by "
+             "log position has no wall-clock duration to "
+             "print)")
+    p_pttl.add_argument("key")
     p_expire = sub.add_parser(
         "expire",
         help="set a deadline on an existing key: prints 1 when the "
@@ -12998,8 +13044,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(resp))
         return 0
     msg: dict = {"type": "client", "op": op}
-    if op in ("set", "get", "del", "cas", "ttl", "expiretime",
-              "pexpiretime", "expire", "incr",
+    if op in ("set", "get", "del", "cas", "ttl", "pttl",
+              "expiretime", "pexpiretime", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type", "object",
               "getdel", "rename", "renamenx", "copy", "dump", "sort",
@@ -13648,7 +13694,7 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("value") if resp.get("value") is not None else "(nil)")
         elif op == "ttl":
             print(resp.get("ttl"))
-        elif op in ("expiretime", "pexpiretime"):
+        elif op in ("expiretime", "pexpiretime", "pttl"):
             print(resp.get(op))
         elif op == "expire":
             print(resp.get("expire"))

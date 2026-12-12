@@ -7341,3 +7341,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   grounded in this project's purpose, proposed by the next run —
   candidate: PTTL, the remaining wall-clock milliseconds, with the
   same honest dual reporting of the log-entry side.
+  Since v0.143.0 PTTL is here: `pttl key` (`Session.pttl(key)`,
+  `client.pttl(addr, key)`, `pttl` on the CLI printing the bare
+  answer, and `KVStore.pttl(key, now)` at the store) reports how
+  many more wall-clock milliseconds a key has left before it
+  expires — Redis PTTL: -2 the key does not exist, -1 it exists
+  with no wall-clock deadline, otherwise the milliseconds left
+  (rounded to the nearest millisecond, since the stored deadline
+  is float seconds, and never below zero — the purge runs before
+  a read is served, so a live key never sits past its deadline).
+  It rides the same ReadIndex/lease path as `ttl` — session
+  watermark, stale follower-lease reads included — notes no
+  access, is never a pipeline op, and never appends a log entry;
+  a hand-built log command naming it is an unknown op. The honest
+  part is the second deadline kind, exactly as EXPIRETIME has it:
+  a key expiring by log position has no wall-clock duration to
+  report, and inventing one from the clock would promise a
+  moment the log may reach much sooner or later, so it answers -1
+  for the wall side while the reply still names its purge index
+  in `deadline`, beside `wall_deadline`, the exact wall deadline
+  or None — the same dual reporting the TTL query does, so -1
+  here means "no wall-clock deadline", not Redis's "no expiry at
+  all", and `deadline` is how a caller tells the two apart.
+  `tests/test_pttl.py` proves it: store-level -2/-1/milliseconds
+  left with rounding and the zero clamp, a log key answering -1
+  with its index, deadline-kind transitions (expire, expireat,
+  plain set), expired/deleted keys at -2, an unknown-op log
+  command, and cluster answers for wall, log-entry, plain, and
+  missing keys logging nothing and firing no watch event, no
+  access noted, session read-your-writes for both kinds, pipeline
+  refusal beside a running op, the module form, follower redirect
+  and stale follower-lease reads, and CLI end to end. The honest
+  limit is the same clock as `setex`: the deadline is identical
+  on every node, but the milliseconds left are measured against
+  the serving node's own clock at the read index the reply names,
+  so two nodes may report slightly different remainders for the
+  same key — and a log-entry key has no remainder in milliseconds
+  at all. The roadmap is exhausted again, so the next real thing
+  is a new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: PERSIST as its own
+  command, clearing whichever deadline kind is recorded, with the
+  same honest dual reporting of which kind went.
