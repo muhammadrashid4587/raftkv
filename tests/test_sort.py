@@ -1,12 +1,14 @@
-"""Tests for raftkv SORT (v0.119.0, STORE in v0.128.0).
+"""Tests for raftkv SORT (v0.119.0, STORE in v0.128.0, list
+source in v0.129.0).
 
 ``sort key [BY pattern] [LIMIT offset count] [GET pattern ...]
-[ASC|DESC] [ALPHA] [STORE destination]`` orders the members of
-the sorted set at a key, Redis SORT (no list or set type to
-sort yet — a geo set sorts by its members, as TYPE calls it a
-zset). Numeric by member value by default, lexicographic under
-ALPHA, weighted by a BY pattern's external keys (``key->field``
-reads a hash field, ``nosort`` keeps score order), windowed by
+[ASC|DESC] [ALPHA] [STORE destination]`` orders the elements
+of the list / members of the sorted set at a key, Redis SORT
+(a geo set sorts by its members, as TYPE calls it a zset; a
+list keeps its duplicates). Numeric by member value by
+default, lexicographic under ALPHA, weighted by a BY
+pattern's external keys (``key->field`` reads a hash field,
+``nosort`` keeps the source's own order), windowed by
 LIMIT, expanded through GET patterns (``#`` is the member
 itself). Without STORE it rides the ReadIndex/lease path like
 a get and is not a pipeline op; with STORE it is a log write
@@ -238,14 +240,11 @@ class TestSortStore(unittest.TestCase):
         self.assertEqual(result.get("reason"), "not_a_number",
                          result)
         self.assertEqual(store.get("out"), "old")
-        # A list is not sortable yet, and a BY/GET pattern
-        # naming a list misses instead of reading its blob.
+        # A BY/GET pattern naming a list misses instead of
+        # reading its blob (sorting the list itself is
+        # test_list_source below).
         store.apply({"op": "rpush", "key": "lst",
                      "elements": ["b", "a"]})
-        result = store.apply({"op": "sort", "key": "lst",
-                              "alpha": True, "store": "out"})
-        self.assertEqual(result.get("reason"), "wrongtype",
-                         result)
         self.assertEqual(
             store.sort("people", alpha=True, get=["lst"]),
             [None, None, None])
@@ -261,6 +260,72 @@ class TestSortStore(unittest.TestCase):
                          "store": "out", "limit_offset": 0}):
             with self.assertRaises(ValueError, msg=command):
                 store.apply(command)
+
+
+    def test_list_source(self):
+        store = seed_people(KVStore())
+        store.apply({"op": "rpush", "key": "nums",
+                     "elements": ["10", "2", "-3", "2", "2.5"]})
+        # Numeric by element value; duplicates are kept.
+        self.assertEqual(store.sort("nums"),
+                         ["-3", "2", "2", "2.5", "10"])
+        self.assertEqual(store.sort("nums", desc=True),
+                         ["10", "2.5", "2", "2", "-3"])
+        self.assertEqual(store.sort("nums", alpha=True),
+                         ["-3", "10", "2", "2", "2.5"])
+        # nosort answers in list order, desc/alpha ignored.
+        self.assertEqual(store.sort("nums", by="nosort"),
+                         ["10", "2", "-3", "2", "2.5"])
+        self.assertEqual(
+            store.sort("nums", by="NOSORT", desc=True,
+                       alpha=True),
+            ["10", "2", "-3", "2", "2.5"])
+        # BY / GET / LIMIT work over list elements exactly as
+        # over sorted-set members.
+        store.apply({"op": "rpush", "key": "names",
+                     "elements": ["cy", "amy", "bob", "amy"]})
+        self.assertEqual(store.sort("names", by="age:*"),
+                         ["cy", "bob", "amy", "amy"])
+        self.assertEqual(
+            store.sort("names", alpha=True, limit_offset=1,
+                       limit_count=2, get=["#", "age:*"]),
+            ["amy", "30", "bob", "25"])
+        # A non-numeric element under a numeric sort errors,
+        # writing nothing through STORE either.
+        with self.assertRaises(ValueError):
+            store.sort("names")
+        store.apply({"op": "set", "key": "out", "value": "old"})
+        result = store.apply({"op": "sort", "key": "names",
+                              "store": "out"})
+        self.assertEqual(result.get("status"), "sort_failed",
+                         result)
+        self.assertEqual(result.get("reason"),
+                         "not_a_number", result)
+        self.assertEqual(store.get("out"), "old")
+        # STORE from a list lands a list; the destination may
+        # be the source itself, re-sorting it in place — so
+        # the list SORT STORE produces can be sorted again.
+        result = store.apply({"op": "sort", "key": "names",
+                              "by": "age:*", "store": "names"})
+        self.assertEqual(result.get("sort"), 4, result)
+        self.assertEqual(store.key_type("names"), "list")
+        self.assertEqual(store.lrange("names", 0, -1),
+                         ["cy", "bob", "amy", "amy"])
+        result = store.apply(
+            {"op": "sort", "key": "names", "alpha": True,
+             "desc": True, "store": "out"})
+        self.assertEqual(result.get("sort"), 4, result)
+        self.assertEqual(store.lrange("out", 0, -1),
+                         ["cy", "bob", "amy", "amy"])
+        # A LIMIT window past the end of a list is empty and
+        # deletes the destination, as for a sorted set.
+        result = store.apply(
+            {"op": "sort", "key": "names", "alpha": True,
+             "limit_offset": 9, "limit_count": 5,
+             "store": "out"})
+        self.assertEqual(result.get("sort"), 0, result)
+        self.assertTrue(result.get("deleted"), result)
+        self.assertIsNone(store.get("out"))
 
 
 class TestSortCluster(unittest.TestCase):
@@ -531,6 +596,71 @@ class TestSortCluster(unittest.TestCase):
                 if expected is not None:
                     self.assertEqual(
                         json.loads(out.stdout), expected, argv)
+        finally:
+            cluster.stop_all()
+
+
+    def test_list_source_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            write(addr, "rpush", key="nums",
+                  elements=["10", "2", "-3", "2"])
+            write(addr, "rpush", key="names",
+                  elements=["cy", "amy", "bob"])
+            write(addr, "set", key="age:amy", value="30")
+            write(addr, "set", key="age:bob", value="25")
+            # Read form over a list, duplicates kept, no log
+            # entry appended; non-numeric elements error.
+            before = len(leader.log)
+            resp = sort_req(addr, "nums")
+            self.assertEqual(resp.get("members"),
+                             ["-3", "2", "2", "10"], resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            self.assertEqual(
+                sort_req(addr, "names", by="nosort")
+                .get("members"), ["cy", "amy", "bob"])
+            self.assertEqual(sort_req(addr, "names")
+                             .get("status"), "error")
+            self.assertEqual(len(leader.log), before)
+            # Session read-your-writes, STORE from a list, and
+            # re-sorting the stored list in place.
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.sort("names", by="age:*")
+                    .get("members"), ["cy", "bob", "amy"])
+                self.assertEqual(
+                    session.sort("names", by="age:*",
+                                 store="out").get("sort"), 3)
+                self.assertEqual(
+                    session.sort("out", alpha=True,
+                                 store="out").get("sort"), 3)
+                self.assertEqual(
+                    session.lrange("out", 0, -1)
+                    .get("elements"), ["amy", "bob", "cy"])
+                replies = session.pipeline([
+                    {"op": "sort", "key": "nums",
+                     "store": "pipeout"}])
+                self.assertEqual(replies[0].get("sort"), 4,
+                                 replies)
+                self.assertEqual(
+                    session.lrange("pipeout", 0, -1)
+                    .get("elements"), ["-3", "2", "2", "10"])
+            self.assertEqual(
+                client_sort(addr, "nums", desc=True)
+                .get("members"), ["10", "2", "2", "-3"])
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "sort", "names",
+                 "--by", "age:*"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0,
+                             (out.stdout, out.stderr))
+            self.assertEqual(json.loads(out.stdout),
+                             ["cy", "bob", "amy"])
         finally:
             cluster.stop_all()
 

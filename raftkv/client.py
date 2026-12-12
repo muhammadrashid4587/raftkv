@@ -832,18 +832,21 @@ class Session:
              get: list[str] | None = None,
              desc: bool = False, alpha: bool = False,
              store: str | None = None) -> dict:
-        """Order the members of the sorted set at ``key``:
-        Redis SORT. Without ``store`` the reply carries
-        ``members`` — the flat ordered list (lists are not
-        sortable yet; a geo set sorts by its members, as
-        TYPE calls it a zset). By default members order
+        """Order the elements of the list / members of the
+        sorted set at ``key``: Redis SORT (a geo set sorts by
+        its members, as TYPE calls it a zset; a list keeps
+        its duplicates). Without ``store`` the reply carries
+        ``members`` — the flat ordered list. By default
+        members order
         numerically by their own value (a non-numeric member
         is an error); ``alpha`` orders lexicographically.
         ``by`` is a weight pattern — ``*`` stands for the
         member, the substituted key's string value (or the
         hash field in ``key->field``) is the weight, a miss
         weighing 0 (or "" under ``alpha``) — and
-        ``by="nosort"`` answers in score order. ``limit`` is
+        ``by="nosort"`` answers in the source's own order
+        (list order for a list, score order for a sorted
+        set). ``limit`` is
         an (offset, count) window, a negative count meaning
         all from the offset. ``get`` expands each surviving
         member into one value per pattern (``#`` is the
@@ -6808,9 +6811,9 @@ def sort(node_addr: tuple[str, int], key: str,
          desc: bool = False, alpha: bool = False,
          store: str | None = None,
          timeout: float = 12.0) -> dict:
-    """Order the members of the sorted set at ``key``,
-    following leader redirects like ``request`` — Redis
-    SORT.
+    """Order the elements of the list / members of the
+    sorted set at ``key``, following leader redirects like
+    ``request`` — Redis SORT.
 
     Without ``store``, one request serves the ordering
     through the leader's ReadIndex path, so it reflects the
@@ -10144,8 +10147,9 @@ def main(argv: list[str] | None = None) -> int:
     p_dump.add_argument("key")
     p_sort = sub.add_parser(
         "sort",
-        help="print the members of the sorted set at key, "
-             "ordered, as a JSON list (Redis SORT); numeric "
+        help="print the elements of the list / members of "
+             "the sorted set at key, ordered, as a JSON "
+             "list (Redis SORT); numeric "
              "by member value unless --alpha or --by; with "
              "--store, store the result as a list at that "
              "key and print how many elements were stored")
@@ -10153,7 +10157,8 @@ def main(argv: list[str] | None = None) -> int:
     p_sort.add_argument("--by", default=None, metavar="PATTERN",
                         help="weight pattern: * stands for the "
                              "member, key->field reads a hash "
-                             "field, nosort keeps score order")
+                             "field, nosort keeps the "
+                             "source's own order")
     p_sort.add_argument("--limit", nargs=2, type=int,
                         default=None, metavar=("OFFSET", "COUNT"),
                         help="window the ordered members; a "

@@ -2186,7 +2186,7 @@ class KVStore:
             return {"type": "client_response", "status": "ok",
                     "copy": 1}
         elif op == "sort":
-            # Order the sorted set at ``key`` and store the
+            # Order the list / sorted set at ``key`` and store the
             # result as a list at ``store``, Redis SORT ...
             # STORE: the same ordering the read form answers
             # (see ``sort`` below — BY / LIMIT / GET / DESC /
@@ -2267,14 +2267,15 @@ class KVStore:
                     "sort limit offset must be a "
                     "non-negative integer and count an integer")
             current = self._data.get(key)
-            if (current is not None and not is_zset(current)
+            if (current is not None and not is_list(current)
+                    and not is_zset(current)
                     and not is_geo(current)):
                 return {"type": "client_response",
                         "status": "sort_failed",
                         "reason": "wrongtype",
                         "error": "sort failed: value of "
-                                 f"{key!r} is not a "
-                                 "sorted set"}
+                                 f"{key!r} is not a list "
+                                 "or sorted set"}
             try:
                 elements = self.sort(
                     key, by=by, limit_offset=limit_offset,
@@ -8723,13 +8724,14 @@ class KVStore:
              get: list[str] | None = None,
              desc: bool = False, alpha: bool = False,
              ) -> list[str | None]:
-        """The members of the sorted set at ``key``, ordered —
-        Redis SORT, read form (the STORE form is the ``sort``
-        log command in ``apply``, which orders through this
-        method and lands the result as a list; lists are not
-        sortable yet either, so the sortable collections are
-        the sorted set and the geo set, which TYPE already
-        answers as "zset"). A missing key sorts
+        """The elements of the list / members of the sorted
+        set at ``key``, ordered — Redis SORT, read form (the
+        STORE form is the ``sort`` log command in ``apply``,
+        which orders through this method and lands the result
+        as a list, so a stored result can itself be sorted
+        again; the geo set sorts by its members too, as TYPE
+        already answers it "zset"). A list keeps its
+        duplicates, like Redis. A missing key sorts
         to an empty list; any other value kind is WRONGTYPE,
         as a hash is in Redis. By default members order
         numerically ascending by their own value — a member
@@ -8743,9 +8745,10 @@ class KVStore:
         the form ``key->field`` reads that field of the hash
         at the substituted key instead. ``by="nosort"`` skips
         sorting (``desc`` / ``alpha`` then have no effect) and
-        answers in score order, the sorted set's own order —
-        member-name order for a geo set, which stores no
-        scores. ``desc`` reverses the order. Ties break by
+        answers in the source's own order — list order for a
+        list, score order for a sorted set, member-name order
+        for a geo set, which stores no scores. ``desc``
+        reverses the order. Ties break by
         member name, so the answer is a pure function of the
         state (Redis's qsort promises no tie order; a replica
         read must). ``limit_offset`` / ``limit_count`` window
@@ -8784,7 +8787,9 @@ class KVStore:
         value = self._data.get(key)
         if value is None:
             return []
-        if is_zset(value):
+        if is_list(value):
+            elements = _list_items(value)
+        elif is_zset(value):
             elements = [member for member, _score
                         in _zset_ordered(_zset_members(value))]
         elif is_geo(value):
@@ -8792,7 +8797,7 @@ class KVStore:
         else:
             raise TypeError(
                 f"sort failed: value of {key!r} is not a "
-                "sorted set")
+                "list or sorted set")
 
         def lookup(pattern: str, element: str) -> str | None:
             # ``*`` stands for the member; ``key->field`` then

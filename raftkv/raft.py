@@ -3943,8 +3943,9 @@ class RaftNode:
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "sort":
-            # An ordering query: the members of the sorted set
-            # at this key, ordered — Redis SORT. Without
+            # An ordering query: the elements of the list /
+            # members of the sorted set at this key, ordered
+            # — Redis SORT. Without
             # ``store`` it is a read: it rides the same
             # ReadIndex/lease path as a ``get``, so the order
             # reflects the committed state as of the read index
@@ -5463,7 +5464,8 @@ class RaftNode:
             # read/write split, so they ride into the command
             # as they stood — only the ones the client actually
             # gave, so the log entry names exactly the ordering
-            # asked for. Whether the source holds a sorted set
+            # asked for. Whether the source holds a list /
+            # sorted set
             # (and what the ordering stores) is decided at
             # apply time, like a zrangestore, not here.
             command["store"] = store_key
@@ -8733,14 +8735,15 @@ class RaftNode:
         field — read off the applied state machine the same
         way, so it is exactly as linearizable as a ``get``.
         ``sort_key`` serves an ordering query instead — the
-        members of the sorted set at that key, ordered by
-        ``sort_by`` / ``sort_alpha`` / ``sort_desc``, windowed
+        elements of the list / members of the sorted set at
+        that key, ordered by ``sort_by`` / ``sort_alpha`` / ``sort_desc``, windowed
         by ``sort_limit_offset`` / ``sort_limit_count``, and
         expanded through the ``sort_get`` patterns, Redis
         SORT (read-only; no STORE) — read off the applied
         state machine the same way, so it is exactly as
         linearizable as a ``get``; a value that is not a
-        sorted set is a client error, not a list. The reply
+        list or sorted set is a client error, not a list.
+        The reply
         carries ``members`` — the flat ordered list, None
         where a GET lookup missed.
         ``getrange_key`` serves a substring query instead — the
@@ -9295,10 +9298,11 @@ class RaftNode:
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if sort_key is not None:
-                # An ordering query: the members of the sorted
-                # set at this key, ordered — Redis SORT, with
-                # the same wrongtype rule as dump: a value that
-                # is not a sorted set is a client error, not a
+                # An ordering query: the elements of the list /
+                # members of the sorted set at this key, ordered
+                # — Redis SORT, with the same wrongtype rule as
+                # dump: a value that is not a list or sorted set
+                # is a client error, not a
                 # list, carried the same way, overriding the
                 # "ok" in the response literal. A non-numeric
                 # member under a numeric sort is the same kind

@@ -6802,9 +6802,33 @@ entries left in `log.jsonl` are dropped by their index on reload.
   SORT STORE produces cannot itself be sorted yet), and
   the stored list is the same JSON blob as every list
   here, re-encoded whole on every later push or pop.
+  Since v0.129.0 SORT takes a list source too: `sort key`
+  orders the elements of the list at the key exactly as it
+  orders sorted-set members — numeric by element value by
+  default (a non-numeric element the same
+  `sort_failed`/`not_a_number` under STORE, a client error
+  on the read form), `ALPHA`, `BY`/`GET` patterns, `LIMIT`,
+  and `DESC` all unchanged — so the list SORT STORE produces
+  can itself be sorted again, including in place with the
+  destination naming the source. Duplicates are kept, as
+  Redis keeps them, and `BY nosort` answers in list order
+  (the source's own order, as score order is a sorted set's).
+  No new plumbing: the read form rides the same
+  ReadIndex/lease path and the STORE form the same log write,
+  dedup, and watch events, since only the store's source-kind
+  check widened. `tests/test_sort.py` proves it: numeric /
+  alpha / desc ordering with duplicates kept, nosort in list
+  order with desc/alpha ignored, BY/GET/LIMIT over elements,
+  non-numeric failure writing nothing, STORE from a list and
+  in-place re-sort of a stored list, an empty LIMIT window
+  deleting the destination, and cluster read/session/
+  pipeline/module/CLI end to end. The honest limits: sets
+  are still not sortable (there is no set type here yet),
+  and sorting parses the whole JSON blob, O(list) before the
+  sort itself.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: SORT over a list source (the
-  type SORT STORE now produces), or OBJECT IDLETIME/FREQ on
-  top of last-access tracking designed for it (which TOUCH
-  would then feed).
+  by the next run — candidate: OBJECT IDLETIME/FREQ on top of
+  last-access tracking designed for it (which TOUCH would then
+  feed), or a set type (SADD/SMEMBERS) that SORT could then
+  take as a source.
