@@ -977,13 +977,46 @@ class Session:
             if alpha:
                 msg["alpha"] = True
             return self._write(msg)
-        if self.last_read_index > self.last_read_index:
+        return self._sort_read("sort", key, by=by, limit=limit,
+                               get=get, desc=desc, alpha=alpha)
+
+    def sort_ro(self, key: str, by: str | None = None,
+                limit: tuple[int, int] | None = None,
+                get: list[str] | None = None,
+                desc: bool = False,
+                alpha: bool = False) -> dict:
+        """Order the elements / members at ``key`` read-only:
+        Redis SORT_RO (v0.141.0). Exactly ``sort`` without
+        ``store`` — same ordering, options, ``members``
+        reply, ReadIndex path, session watermark, and
+        access noting — except there is no ``store``
+        parameter to pass, so this form can never write,
+        and the server refuses a STORE destination on the
+        ``sort_ro`` wire op outright. Use it where the
+        caller must be able to promise no write happened:
+        no log entry is appended and no destination is
+        created, overwritten, or deleted."""
+        return self._sort_read("sort_ro", key, by=by,
+                               limit=limit, get=get, desc=desc,
+                               alpha=alpha)
+
+    def _sort_read(self, op: str, key: str,
+                   by: str | None = None,
+                   limit: tuple[int, int] | None = None,
+                   get: list[str] | None = None,
+                   desc: bool = False,
+                   alpha: bool = False) -> dict:
+        """The read form shared by ``sort`` and ``sort_ro``:
+        one ReadIndex request carrying the session
+        watermark, advancing the read watermark from the
+        reply's ``read_index``."""
+        if self.last_read_index > self.last_write_index:
             min_index = self.last_read_index
             term = self.last_read_term
         else:
             min_index = self.last_write_index
             term = self.last_write_term
-        msg: dict = {"type": "client", "op": "sort", "key": key,
+        msg: dict = {"type": "client", "op": op, "key": key,
                      "client_id": self.client_id,
                      "min_commit_index": min_index,
                      "session_term": term}
@@ -5194,6 +5227,18 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                       "error": "pipeline op must be an object with "
                                "op, key, and value fields"}
     name = op.get("op")
+    if name == "sort_ro":
+        # Read-only by definition, so never a pipeline op:
+        # the pipeline carries writes only, and a STORE
+        # destination does not make it one — SORT_RO
+        # refuses STORE everywhere (v0.141.0). Refused here,
+        # client-side, so it never goes on the wire.
+        return None, {"type": "client_response",
+                      "status": "error",
+                      "error": "pipeline sort_ro is read-only "
+                               "(STORE is not allowed) and "
+                               "the pipeline carries writes "
+                               "only"}
     if name not in ("set", "del", "cas", "incr", "incrbyfloat",
                     "setnx", "getset",
                     "append", "getdel", "rename", "renamenx", "copy",
@@ -7356,6 +7401,39 @@ def sort(node_addr: tuple[str, int], key: str,
         msg["alpha"] = True
     if store is not None:
         msg["store"] = store
+    return request(node_addr, msg, timeout=timeout)
+
+
+def sort_ro(node_addr: tuple[str, int], key: str,
+            by: str | None = None,
+            limit: tuple[int, int] | None = None,
+            get: list[str] | None = None,
+            desc: bool = False, alpha: bool = False,
+            timeout: float = 12.0) -> dict:
+    """Order the elements / members at ``key`` read-only,
+    following leader redirects like ``request`` — Redis
+    SORT_RO (v0.141.0).
+
+    Exactly ``sort`` without ``store``: one request serves
+    the ordering through the leader's ReadIndex path, the
+    reply carrying ``members`` plus the ``read_index`` /
+    ``read_term`` it was measured at. There is no
+    ``store`` parameter, so this form can never write —
+    no log entry, no destination created or deleted —
+    and the server refuses STORE on the ``sort_ro`` wire
+    op outright. ``by`` / ``limit`` / ``get`` / ``desc``
+    / ``alpha`` mean what ``Session.sort`` documents."""
+    msg: dict = {"type": "client", "op": "sort_ro", "key": key}
+    if by is not None:
+        msg["by"] = by
+    if limit is not None:
+        msg["limit_offset"], msg["limit_count"] = limit
+    if get is not None:
+        msg["get"] = list(get)
+    if desc:
+        msg["desc"] = True
+    if alpha:
+        msg["alpha"] = True
     return request(node_addr, msg, timeout=timeout)
 
 
@@ -10931,6 +11009,38 @@ def main(argv: list[str] | None = None) -> int:
     p_sort.add_argument("--request-id", default=None,
                         help="id of this write within the "
                              "client session")
+    p_sort_ro = sub.add_parser(
+        "sort-ro",
+        help="print the elements of the list / members of "
+             "the sorted set at key, ordered, as a JSON "
+             "list (Redis SORT_RO); like sort, but "
+             "read-only — there is no --store, so it can "
+             "never write")
+    p_sort_ro.add_argument("key")
+    p_sort_ro.add_argument("--by", default=None,
+                           metavar="PATTERN",
+                           help="weight pattern: * stands "
+                                "for the member, key->field "
+                                "reads a hash field, nosort "
+                                "keeps the source's own order")
+    p_sort_ro.add_argument("--limit", nargs=2, type=int,
+                           default=None,
+                           metavar=("OFFSET", "COUNT"),
+                           help="window the ordered members; "
+                                "a negative count means all "
+                                "from the offset")
+    p_sort_ro.add_argument("--get", action="append",
+                           default=None, dest="get_patterns",
+                           metavar="PATTERN",
+                           help="expand each member through "
+                                "this pattern (# is the member "
+                                "itself); repeatable")
+    p_sort_ro.add_argument("--desc", action="store_true",
+                           help="reverse the order (Redis "
+                                "DESC)")
+    p_sort_ro.add_argument("--alpha", action="store_true",
+                           help="order lexicographically "
+                                "(Redis ALPHA)")
     p_restore = sub.add_parser(
         "restore",
         help="create key from a dump payload (prints OK); ttl "
@@ -12784,6 +12894,7 @@ def main(argv: list[str] | None = None) -> int:
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type", "object",
               "getdel", "rename", "renamenx", "copy", "dump", "sort",
+              "sort_ro",
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
@@ -12918,7 +13029,7 @@ def main(argv: list[str] | None = None) -> int:
         msg["newkey"] = args.newkey
     if op == "copy" and args.replace:
         msg["replace"] = True
-    if op == "sort":
+    if op in ("sort", "sort_ro"):
         if args.by is not None:
             msg["by"] = args.by
         if args.limit is not None:
@@ -12929,7 +13040,9 @@ def main(argv: list[str] | None = None) -> int:
             msg["desc"] = True
         if args.alpha:
             msg["alpha"] = True
-        if args.store is not None:
+        # sort-ro has no --store argument at all, so there
+        # is nothing to forward: the CLI form cannot write.
+        if op == "sort" and args.store is not None:
             msg["store"] = args.store
     if op == "restore":
         msg["ttl"] = args.ttl
@@ -13464,8 +13577,8 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "dump":
             payload = resp.get("serialized")
             print(payload if payload is not None else "(nil)")
-        elif op == "sort":
-            if args.store is not None:
+        elif op in ("sort", "sort_ro"):
+            if op == "sort" and args.store is not None:
                 print(resp.get("sort"))
             else:
                 print(json.dumps(resp.get("members")))

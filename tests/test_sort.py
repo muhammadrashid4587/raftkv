@@ -1,5 +1,5 @@
 """Tests for raftkv SORT (v0.119.0, STORE in v0.128.0, list
-source in v0.129.0).
+source in v0.129.0, SORT_RO in v0.141.0).
 
 ``sort key [BY pattern] [LIMIT offset count] [GET pattern ...]
 [ASC|DESC] [ALPHA] [STORE destination]`` orders the elements
@@ -15,6 +15,10 @@ a get and is not a pipeline op; with STORE it is a log write
 that lands the ordered result at the destination as a list —
 a GET miss stored as an empty string, an empty result deleting
 the destination — and answers how many elements were stored.
+SORT_RO is the read-only form: the same ordering and options
+with no STORE — the wire op refuses a destination outright,
+Session/module/store forms take no store parameter, the CLI
+has no --store flag, and it is never a pipeline op.
 """
 
 import json
@@ -26,11 +30,18 @@ import unittest
 from harness import Cluster, client_request
 from raftkv.client import Session
 from raftkv.client import sort as client_sort
+from raftkv.client import sort_ro as client_sort_ro
 from raftkv.store import KVStore
 
 
 def sort_req(addr, key="people", **extra):
     msg = {"type": "client", "op": "sort", "key": key}
+    msg.update(extra)
+    return client_request(addr, msg)
+
+
+def sort_ro_req(addr, key="people", **extra):
+    msg = {"type": "client", "op": "sort_ro", "key": key}
     msg.update(extra)
     return client_request(addr, msg)
 
@@ -150,6 +161,43 @@ class TestSortStore(unittest.TestCase):
             with self.assertRaises(ValueError, msg=kwargs):
                 store.sort("people", **{"alpha": True, **kwargs})
 
+
+    def test_sort_ro_store_level(self):
+        store = seed_people(KVStore())
+        # Same ordering/options as the sort read form,
+        # accessed collection included.
+        accessed = set()
+        self.assertEqual(
+            store.sort_ro("people", by="age:*",
+                          get=["#", "age:*"],
+                          accessed=accessed),
+            ["cy", None, "bob", "25", "amy", "30"])
+        self.assertEqual(accessed,
+                         {"age:amy", "age:bob", "age:cy"})
+        self.assertEqual(store.sort_ro("nope"), [])
+        self.assertEqual(
+            store.sort_ro("people", alpha=True, desc=True,
+                          limit_offset=0, limit_count=2),
+            ["cy", "bob"])
+        # No store parameter exists to pass, and a
+        # hand-built log command naming sort_ro is unknown:
+        # the read form never logs and never writes.
+        with self.assertRaises(TypeError):
+            store.sort_ro("people", alpha=True, store="out")
+        with self.assertRaises(ValueError):
+            store.apply({"op": "sort_ro", "key": "people",
+                         "alpha": True, "store": "out"})
+        self.assertNotIn("out", store.items())
+        # Wrongtype / non-numeric / bad args error exactly
+        # like sort.
+        with self.assertRaises(ValueError):
+            store.sort_ro("people")
+        store.apply({"op": "set", "key": "plain",
+                     "value": "x"})
+        with self.assertRaises(TypeError):
+            store.sort_ro("plain", alpha=True)
+        with self.assertRaises(ValueError):
+            store.sort_ro("people", by="")
 
     def test_store_into_list(self):
         store = seed_people(KVStore())
@@ -661,6 +709,160 @@ class TestSortCluster(unittest.TestCase):
                              (out.stdout, out.stderr))
             self.assertEqual(json.loads(out.stdout),
                              ["cy", "bob", "amy"])
+        finally:
+            cluster.stop_all()
+
+
+    def test_sort_ro_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("out", events.append)
+            write(addr, "zadd", key="people",
+                  pairs=[["amy", 3], ["bob", 1], ["cy", 2]])
+            write(addr, "set", key="age:amy", value="30")
+            write(addr, "set", key="age:bob", value="25")
+            write(addr, "set", key="plain", value="x")
+            write(addr, "set", key="out", value="keep")
+            events.clear()
+            # Read form: same ordering/options as sort, a
+            # read_index, and no log entry appended.
+            before = len(leader.log)
+            resp = sort_ro_req(addr, by="age:*",
+                               get=["#", "age:*"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             ["cy", None, "bob", "25",
+                              "amy", "30"], resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            self.assertEqual(
+                sort_ro_req(addr, alpha=True, desc=True,
+                            limit_offset=0, limit_count=2)
+                .get("members"), ["cy", "bob"])
+            self.assertEqual(sort_ro_req(addr, "nope")
+                             .get("members"), [])
+            # STORE is refused honestly — string destination
+            # or not — before anything is served or logged:
+            # the destination keeps its value, no watch event
+            # fires, and the log does not grow.
+            for extra in ({"store": "out"}, {"store": 1},
+                          {"store": "people"}):
+                resp = sort_ro_req(addr, **{"alpha": True,
+                                            **extra})
+                self.assertEqual(resp.get("status"), "error",
+                                 resp)
+                self.assertIn("read-only",
+                              resp.get("error", ""), resp)
+            # Wrongtype, non-numeric, and bad options error
+            # like sort, still logging nothing.
+            for key, extra in (("plain", {"alpha": True}),
+                               ("people", {}),
+                               ("people", {"by": ""}),
+                               ("people", {"desc": "yes"}),
+                               ("people",
+                                {"limit_offset": 0})):
+                resp = sort_ro_req(addr, key, **extra)
+                self.assertEqual(resp.get("status"), "error",
+                                 (key, extra, resp))
+            self.assertEqual(len(leader.log), before)
+            self.assertEqual(
+                [e for e in events
+                 if e.get("index") is not None], [], events)
+            with Session(addr) as session:
+                self.assertEqual(session.get("out")
+                                 .get("value"), "keep")
+                # Session form: read-your-writes, and no
+                # store parameter to pass.
+                session.zadd("crew", {"amy": 1, "bob": 2})
+                self.assertEqual(
+                    session.sort_ro("crew", alpha=True)
+                    .get("members"), ["amy", "bob"])
+                with self.assertRaises(TypeError):
+                    session.sort_ro("people", alpha=True,
+                                    store="out")
+                # Never a pipeline op, STORE or not; the
+                # ops around it still run.
+                replies = session.pipeline([
+                    {"op": "sort_ro", "key": "people",
+                     "alpha": True},
+                    {"op": "sort_ro", "key": "people",
+                     "alpha": True, "store": "out"},
+                    {"op": "set", "key": "x", "value": "1"},
+                ])
+                self.assertEqual(replies[0].get("status"),
+                                 "error", replies)
+                self.assertIn("read-only",
+                              replies[0].get("error", ""),
+                              replies)
+                self.assertEqual(replies[1].get("status"),
+                                 "error", replies)
+                self.assertEqual(replies[2].get("status"),
+                                 "ok", replies)
+            self.assertEqual(
+                client_sort_ro(addr, "people", by="age:*",
+                               desc=True).get("members"),
+                ["amy", "bob", "cy"])
+            # Access noting like sort: a fresh source and its
+            # BY target each rise 5 to 6 on the leader.
+            write(addr, "rpush", key="fresh",
+                  elements=["amy", "bob"])
+            write(addr, "set", key="w:amy", value="2")
+            write(addr, "set", key="w:bob", value="1")
+            self.assertEqual(
+                sort_ro_req(addr, "fresh", by="w:*")
+                .get("members"), ["bob", "amy"])
+            for key in ("fresh", "w:amy", "w:bob"):
+                resp = write(addr, "object", key=key,
+                             sub="FREQ")
+                self.assertEqual(resp.get("freq"), 6,
+                                 (key, resp))
+            # A follower redirects (client_request follows),
+            # and a stale read is served from its lease.
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            resp = sort_ro_req(cluster.addrs[follower.id],
+                               alpha=True)
+            self.assertEqual(resp.get("members"),
+                             ["amy", "bob", "cy"], resp)
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = sort_ro_req(
+                    cluster.addrs[follower.id], "people",
+                    alpha=True, stale_ok=True)
+                if (resp.get("members")
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("members"),
+                             ["amy", "bob", "cy"], resp)
+            self.assertEqual(resp.get("lease"), "follower",
+                             resp)
+            # CLI: sort-ro prints the JSON list; --store is
+            # not an argument it takes.
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "sort-ro",
+                 "people", "--by", "age:*", "--get", "#",
+                 "--get", "age:*"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0,
+                             (out.stdout, out.stderr))
+            self.assertEqual(json.loads(out.stdout),
+                             ["cy", None, "bob", "25",
+                              "amy", "30"])
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "sort-ro",
+                 "people", "--alpha", "--store", "out"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 2,
+                             (out.stdout, out.stderr))
+            self.assertIn("--store", out.stderr)
         finally:
             cluster.stop_all()
 

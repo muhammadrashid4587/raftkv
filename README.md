@@ -7250,7 +7250,54 @@ entries left in `log.jsonl` are dropped by their index on reload.
   key one small sort consults once gain the same single
   access, so FREQ measures sorts that touched the key,
   not lookups.
+  Since v0.141.0 SORT_RO is here: `sort-ro key [--by pattern]
+  [--limit offset count] [--get pattern ...] [--desc]
+  [--alpha]` (`Session.sort_ro(key, ...)`,
+  `client.sort_ro(addr, key, ...)`, `sort-ro` on the CLI
+  printing the flat result as a JSON list, and
+  `KVStore.sort_ro(...)` at the store) is Redis SORT_RO, the
+  read-only SORT form. The ordering is SORT's exactly — list,
+  set, sorted-set, and geo sources, numeric/ALPHA/DESC,
+  BY weights and `nosort`, LIMIT windows, GET expansion with
+  `#` and nulls, WRONGTYPE and non-numeric errors — and it
+  rides the same ReadIndex/lease path as the SORT read form,
+  session watermark, stale follower-lease reads, and access
+  noting for the source and its BY/GET pattern targets
+  (v0.140.0) included. What differs is the guarantee: there
+  is no STORE to ask for. The Session, module, and store
+  forms take no store parameter, the CLI has no `--store`
+  flag, the `sort_ro` wire op refuses a `store` destination
+  outright (`sort_ro is read-only: STORE is not allowed`)
+  before anything is served or logged — whatever shape the
+  destination took — and it is never a pipeline op, refused
+  client-side with or without a destination, since the
+  pipeline carries writes only. So a SORT_RO can never
+  append a log entry, create, overwrite, or delete a
+  destination, or fire a watch event; a hand-built log
+  command naming `sort_ro` is an unknown op, since the read
+  form never logs. That is the point Redis added it for: a
+  caller (a read-only replica, an ACL-restricted user, a
+  reporting job) can order a collection with a promise that
+  no write happened, where plain SORT might have stored.
+  The shared Session read helper also fixes the SORT read
+  watermark comparison, which compared the read index to
+  itself and so never carried a monotonic-read watermark
+  past the write watermark. `tests/test_sort.py` proves it:
+  store-level ordering/options/accessed collection with no
+  store parameter and an unknown-op log command, cluster
+  BY/GET/LIMIT/DESC reads logging nothing, STORE refused
+  with the destination and watch untouched, wrongtype /
+  non-numeric / bad-option errors, session read-your-writes,
+  pipeline refusal beside a running op, fresh source and BY
+  targets rising 5 to 6, follower redirect and stale
+  follower-lease reads, and CLI end to end including
+  `--store` rejected as an unknown flag. The honest limit:
+  this store has no ACLs or read-only replica mode for
+  SORT_RO to be the permitted spelling under — the
+  guarantee is in the command itself, not in a permission
+  system around it.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: SORT_RO, Redis's read-only
-  SORT form that can never store.
+  by the next run — candidate: EXPIRETIME / PEXPIRETIME,
+  reporting a key's absolute deadline, which here has to be
+  honest about log-entry versus wall-clock deadlines.

@@ -9758,6 +9758,31 @@ class KVStore:
                     else lookup(pattern, element))
         return expanded
 
+    def sort_ro(self, key: str, by: str | None = None,
+                limit_offset: int | None = None,
+                limit_count: int | None = None,
+                get: list[str] | None = None,
+                desc: bool = False, alpha: bool = False,
+                accessed: set[str] | None = None,
+                ) -> list[str | None]:
+        """``sort`` in its read-only form — Redis SORT_RO
+        (v0.141.0). The ordering, options, errors, and
+        ``accessed`` collection are exactly ``sort``'s; what
+        differs is what is absent: there is no ``store``
+        parameter to pass, so this form can never land the
+        result at a destination, delete one, or be mistaken
+        for the STORE write — the guarantee Redis added
+        SORT_RO for (a read-only replica / ACL user may run
+        it where SORT is refused). Pure read: no log entry,
+        no state change, and a hand-built log command naming
+        ``sort_ro`` is an unknown op in ``apply``, since the
+        read form never logs."""
+        return self.sort(key, by=by,
+                         limit_offset=limit_offset,
+                         limit_count=limit_count, get=get,
+                         desc=desc, alpha=alpha,
+                         accessed=accessed)
+
     def keys(self, prefix: str = "", start_after: str | None = None,
              limit: int = 1000) -> tuple[list[str], bool]:
         """One page of the store's keys, sorted, optionally

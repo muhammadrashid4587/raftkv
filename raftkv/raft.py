@@ -3970,6 +3970,7 @@ class RaftNode:
                       "incr", "incrbyfloat", "setnx", "getset",
                       "append", "strlen", "type", "object",
                       "getdel", "rename", "renamenx", "copy", "dump", "sort",
+                      "sort_ro",
                       "restore", "getrange", "setrange", "getex",
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
@@ -4141,10 +4142,14 @@ class RaftNode:
             return self._serve_read(dump_key=key, min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
-        if op == "sort":
+        if op in ("sort", "sort_ro"):
             # An ordering query: the elements of the list /
             # members of the sorted set at this key, ordered
-            # — Redis SORT. Without
+            # — Redis SORT, or SORT_RO (v0.141.0), its
+            # read-only form: the same ordering and options,
+            # but a ``store`` destination is refused outright
+            # below, so this op can never reach the write
+            # path or append a log entry. Without
             # ``store`` it is a read: it rides the same
             # ReadIndex/lease path as a ``get``, so the order
             # reflects the committed state as of the read index
@@ -4169,8 +4174,8 @@ class RaftNode:
                                    or not by):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "sort by must be a non-empty "
-                                 "string"}
+                        "error": f"{op} by must be a "
+                                 "non-empty string"}
             get = msg.get("get")
             if get is not None and (
                     not isinstance(get, list)
@@ -4179,8 +4184,8 @@ class RaftNode:
                            for pat in get)):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "sort get must be a list of at "
-                                 "most "
+                        "error": f"{op} get must be a list "
+                                 "of at most "
                                  f"{SORT_MAX_GET_PATTERNS} "
                                  "non-empty strings"}
             limit_offset = msg.get("limit_offset")
@@ -4188,8 +4193,8 @@ class RaftNode:
             if (limit_offset is None) != (limit_count is None):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "sort limit needs an offset "
-                                 "and a count"}
+                        "error": f"{op} limit needs an "
+                                 "offset and a count"}
             if limit_offset is not None and (
                     not isinstance(limit_offset, int)
                     or isinstance(limit_offset, bool)
@@ -4198,16 +4203,25 @@ class RaftNode:
                     or isinstance(limit_count, bool)):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "sort limit offset must be a "
-                                 "non-negative integer and "
-                                 "count an integer"}
+                        "error": f"{op} limit offset must "
+                                 "be a non-negative integer "
+                                 "and count an integer"}
             for flag in ("desc", "alpha"):
                 if flag in msg and not isinstance(msg[flag], bool):
                     return {"type": "client_response",
                             "status": "error",
-                            "error": f"sort {flag} must be a "
-                                     "boolean"}
+                            "error": f"{op} {flag} must be "
+                                     "a boolean"}
             store_key = msg.get("store")
+            if op == "sort_ro" and store_key is not None:
+                # Refused before anything is served or logged,
+                # whatever shape the destination took: STORE
+                # is the one thing SORT_RO exists to forbid,
+                # so the answer names that, not a type error.
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "sort_ro is read-only: "
+                                 "STORE is not allowed"}
             if store_key is not None and (
                     not isinstance(store_key, str)
                     or not isinstance(key, str)):
@@ -4229,7 +4243,9 @@ class RaftNode:
                     min_index=min_index,
                     session_term=session_term,
                     stale_ok=bool(msg.get("stale_ok")))
-            # With a store destination this is a write: fall
+            # With a store destination this is a write (sort
+            # only — sort_ro refused one above and always
+            # returns through the read path): fall
             # through the remaining read branches (none of
             # them matches "sort") to the write path, where
             # the command is built from the options validated
@@ -9135,9 +9151,10 @@ class RaftNode:
         that key, ordered by ``sort_by`` / ``sort_alpha`` / ``sort_desc``, windowed
         by ``sort_limit_offset`` / ``sort_limit_count``, and
         expanded through the ``sort_get`` patterns, Redis
-        SORT (read-only; no STORE) — read off the applied
-        state machine the same way, so it is exactly as
-        linearizable as a ``get``; a value that is not a
+        SORT / SORT_RO (read-only; no STORE — the dispatch
+        refuses one for ``sort_ro`` before serving) — read
+        off the applied state machine the same way, so it
+        is exactly as linearizable as a ``get``; a value that is not a
         list or sorted set is a client error, not a list.
         The reply
         carries ``members`` — the flat ordered list, None
