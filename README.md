@@ -6870,9 +6870,38 @@ entries left in `log.jsonl` are dropped by their index on reload.
   slice — no SREM/SCARD/SISMEMBER or set algebra yet — and
   every add re-encodes the whole JSON blob, O(set), fine at
   this scale and not a hash table.
+  Since v0.131.0 the set surface grows removal and queries:
+  `srem key member [member ...]` (`Session.srem(key, members)`,
+  `client.srem(addr, key, members)`, `srem` on the CLI with the
+  dedup flags, and a pipeline write op) removes members and
+  answers how many were actually present in the `srem` field —
+  a member repeated in one call counts once, an absent member
+  or a missing key answers 0, Redis SREM — and removing the
+  last member deletes the key outright, deadline and all, like
+  an hdel. `scard key` answers the set's size in the `scard`
+  field (0 for a missing key, Redis SCARD) and
+  `sismember key member` answers 1/0 presence in the
+  `sismember` field (Redis SISMEMBER), both through Session,
+  module, and CLI forms on the same ReadIndex/lease path as
+  SMEMBERS, and neither a pipeline op. SREM is a log write
+  decided at apply time: a dedup retry returns the first
+  attempt's count, a removal that removed something keeps the
+  deadline while members remain and fires a `set` watch event
+  with the new blob (a `del` when the key goes), a removal of
+  nothing fires nothing, and a non-set key fails
+  `srem_failed`/`wrongtype` writing nothing; at most 1000
+  members per call, the sadd cap. `tests/test_set.py` proves
+  it: remove counts with repeats and absent members, last-member
+  deletion, WRONGTYPE on all three ops, bad args logging
+  nothing, deadline kept and dropped with the key, the watch
+  sequence with no-op, failed, and dedup-retry removes firing
+  nothing, stale follower-lease SCARD, and session/module/
+  pipeline/CLI end to end. The honest limits: no set algebra
+  (SINTER/SUNION/SDIFF) or SPOP/SRANDMEMBER yet, and every
+  removal re-encodes the whole JSON blob, O(set).
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
   by the next run — candidate: OBJECT IDLETIME/FREQ on top of
   last-access tracking designed for it (which TOUCH would then
-  feed), or the rest of the set surface (SREM/SCARD/
-  SISMEMBER, then SINTER/SUNION/SDIFF).
+  feed), or set algebra (SINTER/SUNION/SDIFF, then the STORE
+  forms).

@@ -2798,6 +2798,71 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def srem(self, key: str, members: list[str]) -> dict:
+        """Remove ``members`` from the set at ``key``, Redis
+        SREM: the reply carries ``srem`` — how many were
+        actually present (a repeat counts once). A missing key
+        answers 0; removing the last member deletes the key.
+        Decided at apply time, so a retry returns the first
+        attempt's count. A non-set value fails with
+        ``srem_failed`` / ``wrongtype``."""
+        return self._write({"type": "client", "op": "srem",
+                            "key": key,
+                            "members": list(members)})
+
+    def scard(self, key: str) -> dict:
+        """Ask for the size of the set at ``key``, Redis SCARD:
+        the reply carries ``scard`` — 0 when the key does not
+        exist, a client error when it holds anything but a
+        set. Same ReadIndex path and session watermark as
+        ``smembers``."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "scard",
+                     "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def sismember(self, key: str, member: str) -> dict:
+        """Ask whether ``member`` is in the set at ``key``,
+        Redis SISMEMBER: the reply carries ``sismember`` — 1
+        when it is, 0 when the key or member is absent, a
+        client error when the key holds anything but a set.
+        Same ReadIndex path and session watermark as
+        ``smembers``."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "sismember",
+                     "key": key, "member": member,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def rpop(self, key: str, count: int | None = None) -> dict:
         """Remove and return the tail element(s) of the list at
         ``key``, Redis RPOP: without ``count`` the reply carries
@@ -4827,8 +4892,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``hset`` a string key and a
     non-empty list of at most 1000 [field, value] string pairs,
     ``hdel`` a string key and a non-empty list of at most 1000
-    string fields, ``sadd`` a string key and a non-empty list
-    of at most 1000 string members, ``setex`` a string key and
+    string fields, ``sadd`` / ``srem`` a string key and a
+    non-empty list of at most 1000 string members, ``setex`` a
+    string key and
     value plus an integer ``seconds`` from 1 to 1000000 — the
     wall-clock TTL, whose absolute deadline the leader fixes at
     log time — ``expireat`` a string key and a positive integer
@@ -4865,7 +4931,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel", "sadd", "lpush", "rpush", "lpop", "rpop",
+                    "hset", "hdel", "sadd", "srem", "lpush", "rpush", "lpop", "rpop",
                     "lrem", "lset", "ltrim", "linsert",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
@@ -4887,7 +4953,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, sadd, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, srem, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5258,8 +5324,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} elements must be "
                                    "a list of 1 to 1000 strings"}
         msg["elements"] = list(elements)
-    if name == "sadd":
-        # ``members`` rides along with a pipelined sadd,
+    if name in ("sadd", "srem"):
+        # ``members`` rides along with a pipelined sadd/srem,
         # validated here so a malformed one never goes on the
         # wire: a non-empty list of at most 1000 strings — the
         # same shape the server enforces.
@@ -5269,7 +5335,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                 or any(not isinstance(m, str) for m in members)):
             return None, {"type": "client_response",
                           "status": "error",
-                          "error": "pipeline sadd members must be "
+                          "error": f"pipeline {name} members must be "
                                    "a list of 1 to 1000 strings"}
         msg["members"] = list(members)
     if name in ("lpop", "rpop"):
@@ -8372,6 +8438,46 @@ def smembers(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def srem(node_addr: tuple[str, int], key: str,
+         members: list[str], timeout: float = 12.0) -> dict:
+    """Remove ``members`` from the set at ``key``, following
+    leader redirects like ``request`` — Redis SREM. The reply
+    carries ``srem`` (how many were present), or
+    ``srem_failed`` / ``wrongtype``. A missing key answers 0;
+    removing the last member deletes the key; at most 1000
+    members per call."""
+    return request(node_addr, {"type": "client", "op": "srem",
+                               "key": key,
+                               "members": list(members)},
+                   timeout=timeout)
+
+
+def scard(node_addr: tuple[str, int], key: str,
+          timeout: float = 12.0) -> dict:
+    """Ask for the size of the set at ``key``, following leader
+    redirects like ``request`` — Redis SCARD. Served through
+    the leader's ReadIndex path; the reply carries ``scard``
+    (0 for a missing key) plus ``read_index`` / ``read_term``.
+    A non-set value is a client error, not a count."""
+    return request(node_addr, {"type": "client", "op": "scard",
+                               "key": key},
+                   timeout=timeout)
+
+
+def sismember(node_addr: tuple[str, int], key: str, member: str,
+              timeout: float = 12.0) -> dict:
+    """Ask whether ``member`` is in the set at ``key``,
+    following leader redirects like ``request`` — Redis
+    SISMEMBER. Served through the leader's ReadIndex path;
+    the reply carries ``sismember`` (1 or 0) plus
+    ``read_index`` / ``read_term``. A non-set value is a
+    client error, not a 0."""
+    return request(node_addr, {"type": "client",
+                               "op": "sismember", "key": key,
+                               "member": member},
+                   timeout=timeout)
+
+
 def rpop(node_addr: tuple[str, int], key: str,
          count: int | None = None, timeout: float = 12.0) -> dict:
     """Remove and return the tail element(s) of the list at
@@ -11055,6 +11161,30 @@ def main(argv: list[str] | None = None) -> int:
         help="print every member of the set at key, sorted, as "
              "a JSON list ([] when the key does not exist)")
     p_smembers.add_argument("key")
+    p_srem = sub.add_parser(
+        "srem",
+        help="remove members from the set at key and print how "
+             "many were present; removing the last deletes it")
+    p_srem.add_argument("key")
+    p_srem.add_argument("members", nargs="+",
+                        help="members to remove (at most 1000)")
+    p_srem.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_srem.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_scard = sub.add_parser(
+        "scard",
+        help="print the size of the set at key "
+             "(0 when the key does not exist)")
+    p_scard.add_argument("key")
+    p_sismember = sub.add_parser(
+        "sismember",
+        help="print 1 when member is in the set at key, else 0")
+    p_sismember.add_argument("key")
+    p_sismember.add_argument("member")
     p_rpop = sub.add_parser(
         "rpop",
         help="remove and print the tail element of the list at "
@@ -12023,7 +12153,8 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
-              "sadd", "smembers",
+              "sadd", "smembers", "srem", "scard",
+              "sismember",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex", "lpos",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
@@ -12392,8 +12523,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("xinfo --full / --count are only for STREAM")
     if op in ("pfadd", "lpush", "rpush"):
         msg["elements"] = args.elements
-    if op == "sadd":
+    if op in ("sadd", "srem"):
         msg["members"] = args.members
+    if op == "sismember":
+        msg["member"] = args.member
     if op in ("lpop", "rpop") and args.count is not None:
         msg["count"] = args.count
     if op == "lindex":
@@ -12586,6 +12719,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
+              "srem",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -12810,6 +12944,12 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("sadd"))
         elif op == "smembers":
             print(json.dumps(resp.get("members")))
+        elif op == "srem":
+            print(resp.get("srem"))
+        elif op == "scard":
+            print(resp.get("scard"))
+        elif op == "sismember":
+            print(resp.get("sismember"))
         elif op == "lindex":
             element = resp.get("lindex")
             print(element if element is not None else "(nil)")

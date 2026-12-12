@@ -179,6 +179,9 @@ RPUSH_MAX_ELEMENTS = 1000
 # Largest number of members one ``sadd`` may carry — the lpush
 # cap above, for the same reason.
 SADD_MAX_MEMBERS = 1000
+# Largest number of members one ``srem`` may carry — the sadd
+# cap above, for the same reason.
+SREM_MAX_MEMBERS = 1000
 # Largest number of fields one ``hdel`` may carry. The fields
 # ride in one log entry and one frame, so an unbounded list would
 # let one entry grow without limit (and replicate that growth to
@@ -1974,6 +1977,26 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
+                elif (op == "srem" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("srem", 0) > 0):
+                    # An srem that removed members fires like
+                    # the change it made: a ``del`` when the
+                    # last member took the key with it, a
+                    # ``set`` with the new blob while members
+                    # remain. Removing nothing fires nothing,
+                    # like an hdel that removed nothing; a
+                    # failed srem wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
                 elif (op in ("lpush", "rpush")
                         and result is not None
                         and result.get("status") == "ok"):
@@ -2504,7 +2527,7 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "sadd",
+                           "sadd", "srem",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
@@ -3842,7 +3865,8 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
-                      "sadd", "smembers",
+                      "sadd", "smembers", "srem", "scard",
+                      "sismember",
                       "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
@@ -3884,7 +3908,8 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
-                             "sadd/smembers/"
+                             "sadd/smembers/srem/scard/"
+                             "sismember/"
                              "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
@@ -4251,6 +4276,34 @@ class RaftNode:
             if error is not None:
                 return error
             return self._serve_read(smembers_key=key,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "scard":
+            # The size of a set — Redis SCARD — on the same
+            # ReadIndex/lease path as smembers; a non-set key
+            # is a client error, not a count.
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(scard_key=key,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "sismember":
+            # One member's presence — Redis SISMEMBER — on the
+            # same ReadIndex/lease path as smembers; a non-set
+            # key is a client error, not a 0. The member must
+            # be a string — an empty one names a real member.
+            member = msg.get("member")
+            if not isinstance(member, str):
+                return {"type": "client_response", "status": "error",
+                        "error": "sismember member must be a string"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(sismember_key=key,
+                                    sismember_member=member,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -5700,6 +5753,20 @@ class RaftNode:
                         "error": "sadd members must be a list "
                                  "of 1 to "
                                  f"{SADD_MAX_MEMBERS} strings"}
+            command["members"] = list(members)
+        if op == "srem":
+            # Remove members from a set: the sadd shape and cap
+            # mirrored. Whether the key holds a set (and how
+            # many are present) is decided at apply time.
+            members = msg.get("members")
+            if (not isinstance(members, list) or not members
+                    or len(members) > SREM_MAX_MEMBERS
+                    or any(not isinstance(m, str)
+                           for m in members)):
+                return {"type": "client_response", "status": "error",
+                        "error": "srem members must be a list "
+                                 "of 1 to "
+                                 f"{SREM_MAX_MEMBERS} strings"}
             command["members"] = list(members)
         if op == "rpush":
             # Append elements to a list: the lpush shape and cap
@@ -8630,6 +8697,9 @@ class RaftNode:
                     lrange_stop: int = -1,
                     llen_key: str | None = None,
                     smembers_key: str | None = None,
+                    scard_key: str | None = None,
+                    sismember_key: str | None = None,
+                    sismember_member: str | None = None,
                     lindex_key: str | None = None,
                     lindex_index: int = 0,
                     lpos_key: str | None = None,
@@ -9465,6 +9535,21 @@ class RaftNode:
                 try:
                     return {"members": self.sm.smembers(
                         smembers_key)}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if scard_key is not None:
+                # The size of a set — Redis SCARD — with the
+                # same wrongtype rule as smembers.
+                try:
+                    return {"scard": self.sm.scard(scard_key)}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if sismember_key is not None:
+                # One member's presence — Redis SISMEMBER —
+                # with the same wrongtype rule as smembers.
+                try:
+                    return {"sismember": self.sm.sismember(
+                        sismember_key, sismember_member)}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if lindex_key is not None:

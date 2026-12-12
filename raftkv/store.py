@@ -1592,7 +1592,7 @@ class KVStore:
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
-        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "lpush",
+        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem", "lpush",
         "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
@@ -2899,6 +2899,59 @@ class KVStore:
                     existing | set(members))
             return {"type": "client_response", "status": "ok",
                     "sadd": added}
+        elif op == "srem":
+            # Remove members from a set, Redis SREM: the reply
+            # carries ``srem``, how many members were actually
+            # present (a member repeated in one call counts
+            # once, a member never there counts not at all).
+            # Decided at apply time, so a dedup retry returns
+            # the first attempt's count instead of removing
+            # again. A missing key is a no-op answering 0, not
+            # an error, like an hdel; a key holding anything
+            # but a set fails WRONGTYPE writing nothing.
+            # Removing the last member deletes the key outright,
+            # like Redis and an hdel: it leaves the sorted index
+            # and takes its deadline with it, and the reply
+            # carries ``deleted`` so the apply path fires a
+            # ``del`` watch event. Removing while members remain
+            # keeps the deadline. Members were validated on the
+            # leader; a hand-built entry with bad members raises.
+            key = command["key"]
+            members = command.get("members")
+            if (not isinstance(members, list) or not members
+                    or any(not isinstance(m, str)
+                           for m in members)):
+                raise ValueError(
+                    "srem members must be a non-empty list "
+                    "of strings")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "srem": 0}
+            if not is_set(current):
+                return {"type": "client_response",
+                        "status": "srem_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "srem failed: value of "
+                                 f"{key!r} is not a set"}
+            existing = set(_set_members(current))
+            removed = len(existing & set(members))
+            if removed:
+                remaining = existing - set(members)
+                if not remaining:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if idx < len(self._keys) and self._keys[idx] == key:
+                        del self._keys[idx]
+                    self._expiry.pop(key, None)
+                    self._wall_expiry.pop(key, None)
+                    return {"type": "client_response",
+                            "status": "ok", "srem": removed,
+                            "deleted": True}
+                self._data[key] = _set_value(remaining)
+            return {"type": "client_response", "status": "ok",
+                    "srem": removed}
         elif op == "rpush":
             # Append elements to a list, Redis RPUSH: each
             # element goes on the tail in argument order, so
@@ -6516,6 +6569,32 @@ class KVStore:
             raise TypeError(
                 f"smembers failed: value of {key!r} is not a set")
         return _set_members(value)
+
+    def scard(self, key: str) -> int:
+        """The size of the set at ``key`` — Redis SCARD: 0 when
+        the key does not exist. Raises TypeError when the value
+        is not a set, like ``smembers``. Pure read."""
+        value = self._data.get(key)
+        if value is None:
+            return 0
+        if not is_set(value):
+            raise TypeError(
+                f"scard failed: value of {key!r} is not a set")
+        return len(_set_members(value))
+
+    def sismember(self, key: str, member: str) -> int:
+        """Whether ``member`` is in the set at ``key`` — Redis
+        SISMEMBER: 1 when it is, 0 when the key does not exist
+        or the member is not there. Raises TypeError when the
+        value is not a set, like ``smembers``. Pure read."""
+        value = self._data.get(key)
+        if value is None:
+            return 0
+        if not is_set(value):
+            raise TypeError(
+                "sismember failed: value of "
+                f"{key!r} is not a set")
+        return 1 if member in _set_members(value) else 0
 
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty

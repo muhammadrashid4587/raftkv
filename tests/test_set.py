@@ -1,4 +1,5 @@
-"""Tests for raftkv sets: SADD / SMEMBERS (v0.130.0).
+"""Tests for raftkv sets: SADD / SMEMBERS (v0.130.0),
+SREM / SCARD / SISMEMBER (v0.131.0).
 
 ``sadd key member [member ...]`` adds members to the set at
 the key and answers how many were not already present, Redis
@@ -11,7 +12,11 @@ TYPE answers "set", and SORT takes it as a source (nosort in
 member-name order). SADD is a log write decided at apply time
 (dedup, watch event only when a member was added, deadline
 kept); SMEMBERS rides the ReadIndex/lease path like a get.
-No SREM/SCARD/SISMEMBER yet.
+``srem key member [member ...]`` removes members and answers
+how many were present, deleting the key when the last member
+goes, Redis SREM; ``scard key`` answers the size and
+``sismember key member`` 1/0 presence, Redis SCARD/SISMEMBER,
+both on the same read path. No set algebra yet.
 """
 
 import subprocess
@@ -22,7 +27,10 @@ import unittest
 from harness import Cluster, client_request
 from raftkv.client import Session
 from raftkv.client import sadd as client_sadd
+from raftkv.client import scard as client_scard
+from raftkv.client import sismember as client_sismember
 from raftkv.client import smembers as client_smembers
+from raftkv.client import srem as client_srem
 from raftkv.store import KVStore
 
 
@@ -255,6 +263,221 @@ class TestSetCluster(unittest.TestCase):
                     [sys.executable, "-m", "raftkv.client",
                      "--node", f"{host}:{port}", "sadd", "k",
                      "f", "--client-id", "cli-adder",
+                     "--request-id", "1"],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), "1")
+        finally:
+            cluster.stop_all()
+
+
+class TestSetRemoveStore(unittest.TestCase):
+    def test_remove_card_ismember(self):
+        store = KVStore()
+        self.assertEqual(store.scard("nope"), 0)
+        self.assertEqual(store.sismember("nope", "a"), 0)
+        resp = store.apply({"op": "srem", "key": "nope",
+                            "members": ["a"]})
+        self.assertEqual(resp.get("srem"), 0, resp)
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a", "b", "c", ""]})
+        self.assertEqual(store.scard("k"), 4)
+        self.assertEqual(store.sismember("k", ""), 1)
+        self.assertEqual(store.sismember("k", "z"), 0)
+        # A repeat counts once; an absent member not at all.
+        resp = store.apply({"op": "srem", "key": "k",
+                            "members": ["a", "a", "z"]})
+        self.assertEqual(resp.get("srem"), 1, resp)
+        self.assertNotIn("deleted", resp)
+        self.assertEqual(store.smembers("k"), ["", "b", "c"])
+        # Removing nothing changes nothing.
+        before = store.get("k")
+        resp = store.apply({"op": "srem", "key": "k",
+                            "members": ["z"]})
+        self.assertEqual(resp.get("srem"), 0, resp)
+        self.assertEqual(store.get("k"), before)
+        # Removing the last members deletes the key.
+        resp = store.apply({"op": "srem", "key": "k",
+                            "members": ["", "b", "c"]})
+        self.assertEqual(resp.get("srem"), 3, resp)
+        self.assertTrue(resp.get("deleted"), resp)
+        self.assertEqual(store.key_type("k"), "none")
+        self.assertEqual(store.scard("k"), 0)
+        self.assertEqual(store.exists(["k"]), 0)
+
+    def test_wrongtype_bad_args_and_deadline(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        resp = store.apply({"op": "srem", "key": "s",
+                            "members": ["x"]})
+        self.assertEqual(resp.get("status"), "srem_failed", resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("s"), "v")
+        for read in (lambda: store.scard("s"),
+                     lambda: store.sismember("s", "x")):
+            with self.assertRaises(TypeError):
+                read()
+        for bad in ([], ["a", 1], "a", None):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "srem", "key": "s",
+                             "members": bad})
+        # Deadline kept while members remain; gone with the key.
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a", "b"]}, index=1)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=2)
+        store.apply({"op": "srem", "key": "k",
+                     "members": ["a"]}, index=3)
+        self.assertEqual(store.smembers("k"), ["b"])
+        store.expire_up_to(7)
+        self.assertEqual(store.scard("k"), 0)
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a"]}, index=8)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=9)
+        store.apply({"op": "srem", "key": "k",
+                     "members": ["a"]}, index=10)
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["b"]}, index=11)
+        store.expire_up_to(14)
+        self.assertEqual(store.smembers("k"), ["b"])
+
+
+class TestSetRemoveCluster(unittest.TestCase):
+    def test_remove_watch_dedup_bad_args_and_stale(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("k", events.append)
+            write(addr, "sadd", key="k", members=["a", "b", "c"])
+            resp = write(addr, "scard", key="k")
+            self.assertEqual(resp.get("scard"), 3, resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            resp = write(addr, "sismember", key="k", member="a")
+            self.assertEqual(resp.get("sismember"), 1, resp)
+            resp = write(addr, "sismember", key="k", member="z")
+            self.assertEqual(resp.get("sismember"), 0, resp)
+            resp = write(addr, "sismember", key="k", member=1)
+            self.assertEqual(resp.get("status"), "error", resp)
+            resp = write(addr, "srem", key="k",
+                         members=["a", "a", "z"])
+            self.assertEqual(resp.get("srem"), 1, resp)
+            # No-op and missing-key removes answer 0.
+            resp = write(addr, "srem", key="k", members=["z"])
+            self.assertEqual(resp.get("srem"), 0, resp)
+            resp = write(addr, "srem", key="nope", members=["z"])
+            self.assertEqual(resp.get("srem"), 0, resp)
+            # Wrongtype both ways.
+            write(addr, "set", key="s", value="v")
+            resp = write(addr, "srem", key="s", members=["x"])
+            self.assertEqual(resp.get("status"), "srem_failed",
+                             resp)
+            for op, fields in (("scard", {}),
+                               ("sismember", {"member": "x"})):
+                resp = write(addr, op, key="s", **fields)
+                self.assertEqual(resp.get("status"), "error", resp)
+            # Bad args are client errors, nothing logged.
+            for bad in ([], ["a"] * 1001, [1], "a", None):
+                resp = write(addr, "srem", key="k", members=bad)
+                self.assertEqual(resp.get("status"), "error", resp)
+            # Dedup: a retry returns the first count.
+            first = write(addr, "srem", key="k", members=["b"],
+                          client_id="remover", request_id="1")
+            retry = write(addr, "srem", key="k", members=["b"],
+                          client_id="remover", request_id="1")
+            self.assertEqual(first.get("srem"), 1, first)
+            self.assertEqual(retry.get("srem"), 1, retry)
+            # Removing the last member deletes the key.
+            resp = write(addr, "srem", key="k", members=["c"])
+            self.assertEqual(resp.get("srem"), 1, resp)
+            resp = write(addr, "type", key="k")
+            self.assertEqual(resp.get("key_type"), "none", resp)
+            resp = write(addr, "scard", key="k")
+            self.assertEqual(resp.get("scard"), 0, resp)
+            # Events: sadd set, srem set, deduped srem set,
+            # final srem del; no-op/failed/bad/retry fired none.
+            deadline = time.monotonic() + 5.0
+            while len(events) < 4 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual([e["op"] for e in events],
+                             ["set", "set", "set", "del"], events)
+            # Stale scard from a follower lease.
+            write(addr, "sadd", key="k", members=["x", "y"])
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = write(cluster.addrs[follower.id],
+                             "scard", key="k", stale_ok=True)
+                if (resp.get("scard") == 2
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("scard"), 2, resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_module_cli_and_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                session.sadd("k", ["a", "b", "c"])
+                self.assertEqual(session.scard("k").get("scard"), 3)
+                self.assertEqual(
+                    session.sismember("k", "a").get("sismember"), 1)
+                self.assertEqual(
+                    session.srem("k", ["a", "z"]).get("srem"), 1)
+                # Read-your-writes through the session.
+                self.assertEqual(session.scard("k").get("scard"), 2)
+                self.assertEqual(
+                    session.sismember("k", "a").get("sismember"), 0)
+                replies = session.pipeline(
+                    [{"op": "srem", "key": "k", "members": ["b"]}])
+                self.assertEqual(replies[0].get("srem"), 1,
+                                 replies[0])
+                replies = session.pipeline(
+                    [{"op": "srem", "key": "k", "members": []},
+                     {"op": "scard", "key": "k"},
+                     {"op": "sismember", "key": "k",
+                      "member": "c"}])
+                for reply in replies:
+                    self.assertEqual(reply.get("status"), "error",
+                                     reply)
+            self.assertEqual(client_scard(addr, "k").get("scard"), 1)
+            self.assertEqual(
+                client_sismember(addr, "k", "c").get("sismember"), 1)
+            self.assertEqual(
+                client_srem(addr, "k", ["c", "z"]).get("srem"), 1)
+            self.assertEqual(client_scard(addr, "k").get("scard"), 0)
+            host, port = addr
+            for argv, expected in (
+                    (["sadd", "k", "a", "b"], "2"),
+                    (["scard", "k"], "2"),
+                    (["sismember", "k", "a"], "1"),
+                    (["sismember", "k", "z"], "0"),
+                    (["srem", "k", "a", "z"], "1"),
+                    (["scard", "nope"], "0")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+            # Dedup flags wire through the CLI.
+            for _ in range(2):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", "srem", "k",
+                     "b", "--client-id", "cli-remover",
                      "--request-id", "1"],
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(out.returncode, 0, out.stderr)
