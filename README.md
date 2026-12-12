@@ -7098,9 +7098,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   through them idles from its last write; and an overwrite
   keeps the counter where Redis's fresh object would
   restart it at 5.
+  Since v0.137.0 OBJECT also answers ENCODING:
+  `object encoding key` (`Session.object_encoding(key)`,
+  `client.object_encoding(addr, key)`, `object encoding`
+  on the CLI) answers the value's internal encoding name
+  in the `encoding` field — Redis OBJECT ENCODING, None
+  (Redis's nil, `(nil)` on the CLI) for a missing key, a
+  bad subcommand still a client error. The names describe
+  this store's actual representation, not Redis's: a
+  plain string is `raw`, stored as itself with no
+  int/embstr split (a numeric-looking string and a long
+  one are the same Python string), each typed kind is
+  its marker-prefixed JSON blob (`hash-json`,
+  `list-json`, `set-json`, `zset-json`, `geo-json`,
+  `stream-json`), and a HyperLogLog is `hll-registers`,
+  the marker plus one latin-1 character per register.
+  So ENCODING tells apart the two kinds TYPE deliberately
+  merges — a geo set from a plain sorted set, an HLL
+  from a plain string — while never claiming a listpack
+  or skiplist this store does not have, and the name
+  never changes with size, where Redis converts small
+  collections to hashtables and the like, because the
+  blob is re-encoded whole at every size. It rides the
+  same ReadIndex/lease path as IDLETIME/FREQ, but the
+  answer is a pure function of the applied value, so
+  every node at the read index the reply names answers
+  it the same, a stale follower lease included; the
+  query notes no access, and it is not a pipeline op,
+  since the pipeline carries writes only.
+  `tests/test_object.py` proves it: missing key,
+  every value kind's name (empty/numeric/long strings
+  all `raw`), query-is-not-an-access, an overwrite
+  re-encoding and a delete returning to nil, a
+  hand-built non-string value refused, cluster answers
+  for string and hash with the counter unmoved, a stale
+  follower-lease answer, and session/module/CLI end to
+  end. The honest limit: the names are this store's own,
+  so a client expecting Redis's encoding vocabulary
+  (listpack, hashtable, skiplist, int, embstr) will not
+  find it — answering those names would describe a
+  representation that is not here.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
   by the next run — candidate: noting access on the typed
   reads (HGET/LRANGE/ZRANGE/...) so OBJECT IDLETIME covers
-  every read path, or OBJECT ENCODING/REFCOUNT beside
-  IDLETIME/FREQ.
+  every read path, or OBJECT REFCOUNT beside
+  IDLETIME/FREQ/ENCODING.

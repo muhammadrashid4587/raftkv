@@ -1,4 +1,5 @@
-"""Tests for raftkv OBJECT IDLETIME/FREQ (v0.136.0).
+"""Tests for raftkv OBJECT IDLETIME/FREQ (v0.136.0) and
+OBJECT ENCODING (v0.137.0).
 
 ``object idletime key`` answers whole seconds since the
 serving node last noted an access to the key and ``object
@@ -13,9 +14,15 @@ halves are tracked at once and both queries always answer,
 where Redis gates each on the eviction policy — this store
 has no maxmemory policy. The counter starts at 5, grows
 with Redis's logarithmic probability, and decays one per
-idle minute. OBJECT rides the ReadIndex/lease path like a
-``get`` and is not a pipeline op: the pipeline carries
-writes only.
+idle minute. ``object encoding key`` answers the value's
+internal encoding name — ``raw`` for a plain string (no
+int/embstr split), the marker-JSON blob name for a typed
+kind, ``hll-registers`` for a HyperLogLog — None for a
+missing key, so it tells apart the kinds TYPE merges
+(geo from zset, HLL from string) without claiming Redis
+listpack/skiplist encodings this store does not have.
+OBJECT rides the ReadIndex/lease path like a ``get`` and
+is not a pipeline op: the pipeline carries writes only.
 """
 
 import subprocess
@@ -25,6 +32,7 @@ import unittest
 
 from harness import Cluster, client_request
 from raftkv.client import Session
+from raftkv.client import object_encoding as client_object_encoding
 from raftkv.client import object_freq as client_object_freq
 from raftkv.client import object_idletime as client_object_idletime
 from raftkv.store import KVStore
@@ -77,6 +85,61 @@ class TestObjectStore(unittest.TestCase):
         for key in ("h", "z", "x", "a", "b"):
             self.assertEqual(store.object_freq(key), 5, key)
             self.assertEqual(store.object_idletime(key), 0, key)
+
+    def test_encoding_every_value_kind(self):
+        store = KVStore()
+        self.assertIsNone(store.object_encoding("nope"))
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "set", "key": "empty", "value": ""})
+        # No int/embstr split: a numeric-looking string and
+        # a long one are the same plain string underneath.
+        store.apply({"op": "set", "key": "num", "value": "42"})
+        store.apply({"op": "set", "key": "long",
+                     "value": "x" * 500})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        store.apply({"op": "lpush", "key": "l",
+                     "elements": ["a"]})
+        store.apply({"op": "sadd", "key": "set",
+                     "members": ["a"]})
+        store.apply({"op": "zadd", "key": "z",
+                     "pairs": [["m", 1.0]]})
+        store.apply({"op": "geoadd", "key": "g",
+                     "members": [[0.0, 0.0, "place"]]})
+        store.apply({"op": "xadd", "key": "x", "id": "1-0",
+                     "pairs": [["f", "v"]]})
+        store.apply({"op": "pfadd", "key": "pf",
+                     "elements": ["a"]})
+        for key, encoding in (
+                ("s", "raw"), ("empty", "raw"),
+                ("num", "raw"), ("long", "raw"),
+                ("h", "hash-json"), ("l", "list-json"),
+                ("set", "set-json"), ("z", "zset-json"),
+                # The kinds TYPE merges, ENCODING separates:
+                # geo is not a plain zset blob, an HLL is not
+                # a plain string.
+                ("g", "geo-json"), ("x", "stream-json"),
+                ("pf", "hll-registers")):
+            self.assertEqual(store.object_encoding(key),
+                             encoding, key)
+        # The query is not an access, like the other OBJECT
+        # queries: the counter and idle clock do not move.
+        base = store._access["s"][0]
+        self.assertEqual(store.object_encoding("s"), "raw")
+        self.assertEqual(store.object_freq("s", now=base), 5)
+        self.assertEqual(
+            store.object_idletime("s", now=base + 10), 10)
+        # An overwrite re-encodes: the name follows the new
+        # value, and deleting the key returns to nil.
+        store.apply({"op": "set", "key": "h", "value": "plain"})
+        self.assertEqual(store.object_encoding("h"), "raw")
+        store.apply({"op": "del", "key": "h"})
+        self.assertIsNone(store.object_encoding("h"))
+        # A hand-built non-string value has no encoding,
+        # like key_type.
+        store.load({"n": 42})
+        with self.assertRaises(TypeError):
+            store.object_encoding("n")
 
     def test_freq_growth_is_logarithmic(self):
         store = KVStore()
@@ -188,7 +251,18 @@ class TestObjectCluster(unittest.TestCase):
             self.assertIsNone(resp.get("idletime"), resp)
             resp = object_query(addr, "FREQ", "a")
             self.assertIsNone(resp.get("freq"), resp)
+            resp = object_query(addr, "ENCODING", "a")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIsNone(resp.get("encoding"), resp)
             write(addr, "set", key="a", value="1")
+            resp = object_query(addr, "encoding", "a")
+            self.assertEqual(resp.get("encoding"), "raw", resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            write(addr, "hset", key="h", pairs=[["f", "v"]])
+            resp = object_query(addr, "ENCODING", "h")
+            self.assertEqual(resp.get("encoding"), "hash-json",
+                             resp)
+            # The encoding query noted no access on "a".
             resp = object_query(addr, "FREQ", "a")
             self.assertEqual(resp.get("freq"), 5, resp)
             self.assertIsNotNone(resp.get("read_index"), resp)
@@ -248,6 +322,12 @@ class TestObjectCluster(unittest.TestCase):
             self.assertEqual(resp.get("status"), "ok", resp)
             self.assertEqual(resp.get("freq"), 5, resp)
             self.assertEqual(resp.get("lease"), "follower", resp)
+            # Encoding is a pure function of the applied
+            # value, so the follower lease answers it too.
+            resp = object_query(cluster.addrs[follower.id],
+                                "ENCODING", "a", stale_ok=True)
+            self.assertEqual(resp.get("encoding"), "raw", resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
         finally:
             cluster.stop_all()
 
@@ -265,6 +345,11 @@ class TestObjectCluster(unittest.TestCase):
                     session.object_freq("a").get("freq"), 5)
                 self.assertIsNone(
                     session.object_idletime("b").get("idletime"))
+                self.assertEqual(
+                    session.object_encoding("a").get("encoding"),
+                    "raw")
+                self.assertIsNone(
+                    session.object_encoding("b").get("encoding"))
                 session.get("a")
                 self.assertEqual(
                     session.object_freq("a").get("freq"), 6)
@@ -277,6 +362,9 @@ class TestObjectCluster(unittest.TestCase):
                 client_object_freq(addr, "a").get("freq"), 6)
             self.assertIsNone(
                 client_object_idletime(addr, "b").get("idletime"))
+            self.assertEqual(
+                client_object_encoding(addr, "a").get("encoding"),
+                "raw")
             host, port = addr
             out = subprocess.run(
                 [sys.executable, "-m", "raftkv.client",
@@ -289,6 +377,20 @@ class TestObjectCluster(unittest.TestCase):
                 [sys.executable, "-m", "raftkv.client",
                  "--node", f"{host}:{port}",
                  "object", "idletime", "b"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "(nil)")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}",
+                 "object", "encoding", "a"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "raw")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}",
+                 "object", "encoding", "b"],
                 capture_output=True, text=True, timeout=15)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(out.stdout.strip(), "(nil)")

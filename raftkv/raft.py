@@ -4083,28 +4083,33 @@ class RaftNode:
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "object":
-            # An access-metadata query: OBJECT IDLETIME (whole
+            # An object query: OBJECT IDLETIME (whole
             # seconds since this node last noted an access to
-            # the key) or OBJECT FREQ (its LFU counter), None
-            # for a missing key, Redis's nil. It rides the
-            # same ReadIndex/lease path as a ``get`` so the
-            # key's existence is measured at the read index
-            # the reply names — but the metadata itself is
-            # this node's local clock, never replicated, so a
-            # stale follower-lease read answers from that
-            # follower's clock and a leader read from the
-            # leader's, and the two can honestly differ, the
-            # way Redis replicas differ. The query does not
+            # the key), OBJECT FREQ (its LFU counter), or
+            # OBJECT ENCODING (the value's internal encoding
+            # name), None for a missing key, Redis's nil. It
+            # rides the same ReadIndex/lease path as a
+            # ``get`` so the key's existence is measured at
+            # the read index the reply names — but the
+            # access metadata itself is this node's local
+            # clock, never replicated, so a stale
+            # follower-lease IDLETIME/FREQ read answers from
+            # that follower's clock and a leader read from
+            # the leader's, and the two can honestly differ,
+            # the way Redis replicas differ; the encoding is
+            # a pure function of the applied value, so every
+            # node at that index answers it the same. The
+            # query does not
             # count as an access. A subcommand that is not
-            # IDLETIME or FREQ is a client error, validated
-            # here before anything is served.
+            # IDLETIME, FREQ, or ENCODING is a client error,
+            # validated here before anything is served.
             sub = msg.get("sub")
             if not isinstance(sub, str) or sub.upper() not in (
-                    "IDLETIME", "FREQ"):
+                    "IDLETIME", "FREQ", "ENCODING"):
                 return {"type": "client_response",
                         "status": "error",
                         "error": "object subcommand must be "
-                                 "IDLETIME or FREQ"}
+                                 "IDLETIME, FREQ, or ENCODING"}
             min_index, session_term, error = self._parse_read_params(msg)
             if error is not None:
                 return error
@@ -9103,11 +9108,14 @@ class RaftNode:
         ``key_type`` field (``type`` names the frame kind) —
         read off the applied state machine the same way.
         ``object_key`` with ``object_sub`` serves an
-        access-metadata query instead — OBJECT IDLETIME in
-        the ``idletime`` field or OBJECT FREQ in the
-        ``freq`` field, None for a missing key — measured
-        against this node's local clock at the read index
-        the reply names; the query itself notes no access.
+        object query instead — OBJECT IDLETIME in the
+        ``idletime`` field, OBJECT FREQ in the ``freq``
+        field, or OBJECT ENCODING in the ``encoding``
+        field, None for a missing key — the first two
+        measured against this node's local clock at the
+        read index the reply names, the encoding read off
+        the applied state like a type query; the query
+        itself notes no access.
         ``dump_key`` serves a serialization query instead —
         the portable DUMP payload for the value at that key,
         None for a missing key, in the reply's ``serialized``
@@ -9669,17 +9677,32 @@ class RaftNode:
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if object_key is not None:
-                # An access-metadata query: OBJECT IDLETIME
-                # (whole seconds since this node last noted
-                # an access) or OBJECT FREQ (the LFU
-                # counter), None for a missing key, Redis's
-                # nil. The metadata is this node's local
-                # clock, so the answer is the serving node's
-                # view at the read index the reply names; the
-                # query notes no access itself.
+                # An object query: OBJECT IDLETIME (whole
+                # seconds since this node last noted an
+                # access), OBJECT FREQ (the LFU counter), or
+                # OBJECT ENCODING (the value's internal
+                # encoding name), None for a missing key,
+                # Redis's nil. The access metadata is this
+                # node's local clock, so those answers are
+                # the serving node's view at the read index
+                # the reply names; the encoding is a pure
+                # function of the applied value, so every
+                # node at that index answers the same. The
+                # query notes no access itself. A non-string
+                # value is a client error for ENCODING, with
+                # the same rule as type, carried the same
+                # way.
                 if object_sub == "FREQ":
                     return {"freq": self.sm.object_freq(
                         object_key)}
+                if object_sub == "ENCODING":
+                    try:
+                        return {"encoding":
+                                self.sm.object_encoding(
+                                    object_key)}
+                    except TypeError as e:
+                        return {"status": "error",
+                                "error": str(e)}
                 return {"idletime": self.sm.object_idletime(
                     object_key)}
             if dump_key is not None:

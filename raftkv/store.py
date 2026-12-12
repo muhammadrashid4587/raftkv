@@ -9428,6 +9428,56 @@ class KVStore:
         self._decay_access(entry, stamp)
         return entry[1]
 
+    def object_encoding(self, key: str) -> str | None:
+        """The internal encoding of the value at ``key`` —
+        Redis OBJECT ENCODING. None when the key does not
+        exist, Redis's nil. The names describe this store's
+        actual representation, not Redis's: a plain string
+        is ``"raw"`` (stored as itself, with no int/embstr
+        split — a numeric-looking or short string is the
+        same Python string as a long one), each typed kind
+        is its marker-prefixed JSON blob (``"hash-json"``,
+        ``"list-json"``, ``"set-json"``, ``"zset-json"``,
+        ``"geo-json"``, ``"stream-json"``), and a
+        HyperLogLog is ``"hll-registers"`` (the marker plus
+        one latin-1 character per register). So ENCODING
+        tells apart two kinds TYPE deliberately merges —
+        a geo set from a plain sorted set, an HLL from a
+        plain string — while never claiming a listpack or
+        skiplist this store does not have; the encoding
+        also never changes with size, where Redis converts
+        small collections to hashtables and the like,
+        because the blob is re-encoded whole at every size.
+        The blob markers decide, with the same collision
+        class every ``is_*`` check has: a plain string
+        hand-built to a blob's exact shape reports that
+        blob's encoding. Raises TypeError when the value
+        is not a string, like ``key_type``. Pure read: no
+        log entry, no state change, and — like the other
+        OBJECT queries — not itself an access."""
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError(
+                f"object encoding failed: value of {key!r} "
+                "is not a string")
+        if is_hash(value):
+            return "hash-json"
+        if is_list(value):
+            return "list-json"
+        if is_set(value):
+            return "set-json"
+        if is_geo(value):
+            return "geo-json"
+        if is_zset(value):
+            return "zset-json"
+        if is_stream(value):
+            return "stream-json"
+        if is_hll(value):
+            return "hll-registers"
+        return "raw"
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

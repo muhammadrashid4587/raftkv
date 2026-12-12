@@ -853,6 +853,24 @@ class Session:
         so it always answers."""
         return self._object("FREQ", key)
 
+    def object_encoding(self, key: str) -> dict:
+        """Ask the internal encoding of the value at
+        ``key``: the reply carries ``encoding`` — ``"raw"``
+        for a plain string, the marker-JSON blob name for
+        a typed kind (``"hash-json"``, ``"list-json"``,
+        ``"set-json"``, ``"zset-json"``, ``"geo-json"``,
+        ``"stream-json"``), ``"hll-registers"`` for a
+        HyperLogLog, or None when the key does not exist —
+        Redis OBJECT ENCODING, with names for this store's
+        actual representation rather than Redis's listpack
+        / skiplist encodings it does not have. It rides
+        the same ReadIndex path as ``get`` with the same
+        session watermark, like ``object_idletime``: an
+        encoding query after your own write names the
+        encoding that write produced, and the query itself
+        notes no access."""
+        return self._object("ENCODING", key)
+
     def dump(self, key: str) -> dict:
         """Serialize the value at ``key``: the reply carries
         ``serialized`` — a portable payload ``restore`` turns
@@ -7147,6 +7165,30 @@ def object_freq(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def object_encoding(node_addr: tuple[str, int], key: str,
+                    timeout: float = 12.0) -> dict:
+    """Ask the internal encoding of the value at ``key``,
+    following leader redirects like ``request`` — Redis
+    OBJECT ENCODING.
+
+    One request serves the answer through the leader's
+    ReadIndex path, like ``object_idletime``, so the
+    encoding names the value as of one read index. The
+    reply is the plain object response (``status`` ``ok``
+    with ``encoding`` — ``"raw"`` for a plain string, the
+    marker-JSON blob name for a typed kind
+    (``"hash-json"`` / ``"list-json"`` / ``"set-json"`` /
+    ``"zset-json"`` / ``"geo-json"`` / ``"stream-json"``),
+    ``"hll-registers"`` for a HyperLogLog, or None when
+    the key does not exist — plus the ``read_index`` /
+    ``read_term``). The names describe this store's
+    actual blobs, not Redis's listpack / skiplist
+    encodings; the query notes no access itself."""
+    return request(node_addr, {"type": "client", "op": "object",
+                               "sub": "ENCODING", "key": key},
+                   timeout=timeout)
+
+
 def getdel(node_addr: tuple[str, int], key: str,
            timeout: float = 12.0) -> dict:
     """Atomically get a key's value and delete it, following leader
@@ -10736,12 +10778,16 @@ def main(argv: list[str] | None = None) -> int:
     p_type.add_argument("key")
     p_object = sub.add_parser(
         "object",
-        help="print a key's access metadata: idletime (whole "
+        help="print a key's object metadata: idletime (whole "
              "seconds since the serving node last noted an "
-             "access) or freq (the LFU counter, 5 for a new "
-             "key); (nil) when the key does not exist — Redis "
-             "OBJECT IDLETIME/FREQ")
-    p_object.add_argument("sub", choices=("idletime", "freq"),
+             "access), freq (the LFU counter, 5 for a new "
+             "key), or encoding (the value's internal "
+             "encoding name, e.g. raw or hash-json); (nil) "
+             "when the key does not exist — Redis OBJECT "
+             "IDLETIME/FREQ/ENCODING")
+    p_object.add_argument("sub",
+                          choices=("idletime", "freq",
+                                   "encoding"),
                           help="which metadata to print")
     p_object.add_argument("key")
     p_getdel = sub.add_parser(
@@ -13363,8 +13409,7 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "type":
             print(resp.get("key_type"))
         elif op == "object":
-            value = resp.get("idletime" if args.sub == "idletime"
-                             else "freq")
+            value = resp.get(args.sub)
             print(value if value is not None else "(nil)")
         elif op == "getdel":
             old = resp.get("value")
