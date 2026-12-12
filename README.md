@@ -6599,9 +6599,46 @@ entries left in `log.jsonl` are dropped by their index on reload.
   so both are O(list) — fine at this scale, not a quicklist —
   and there is still no RPOP/LINDEX/LREM or SORT STORE into a
   list yet.
+  Since v0.123.0 the list surface is finished at both ends:
+  `rpop key [count]` (`Session.rpop(key, count=None)`,
+  `client.rpop(addr, key, count=...)`, `rpop` on the CLI with
+  the `--client-id`/`--request-id` dedup flags, and a pipeline
+  write op) is LPOP mirrored at the tail — it removes and
+  returns the tail element in the `rpop` field, None for a
+  missing key, or with a count (0 or more; a negative count is
+  a client error rejected before anything logs) the list of up
+  to that many tail elements, tail first, the order they pop,
+  an empty list for a missing key or a count of 0. Popping the
+  last element deletes the key outright, deadlines and all,
+  and fires a `del` watch event; a pop that leaves elements
+  behind keeps the deadline and fires `set`; a missing-key pop
+  changes nothing, fires nothing, still commits, and a dedup
+  retry returns the first attempt's element instead of popping
+  the next one; a non-list key fails
+  `rpop_failed`/`wrongtype` writing nothing. `lindex key index`
+  (`Session.lindex(key, index)`, `client.lindex(addr, key,
+  index)`, `lindex` on the CLI) reads one element in the
+  `lindex` field — 0 the head, -1 the tail, negative indexes
+  counting back from the tail, None for a missing key or an
+  out-of-range index either way, Redis LINDEX — riding the
+  same ReadIndex/lease path as LLEN, a non-list key or a
+  non-integer index a client error, and not a pipeline op,
+  since the pipeline carries writes only. `tests/test_list.py`
+  proves it: head/tail/negative/out-of-range indexes,
+  single/count/zero/over-count tail pops in pop order,
+  empty-string elements, last-element deletion taking the
+  deadline, WRONGTYPE both ways, bad args logging nothing,
+  deadline kept and log-TTL expiry, the watch set/set/del
+  sequence with a missing-key pop firing nothing, a dedup
+  retry returning the first popped element, stale
+  follower-lease LINDEX, and session/module/pipeline/CLI end
+  to end. The honest limits are the encoding's, as before:
+  every pop re-encodes the whole JSON blob, so it is O(list)
+  — fine at this scale, not a quicklist — and there is still
+  no LREM/LINSERT/LSET or SORT STORE into a list yet.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: RPOP/LINDEX to finish the list
-  surface, SORT STORE into a list (the type now exists for
+  by the next run — candidate: LREM or LSET to round out list
+  mutation, SORT STORE into a list (the type now exists for
   it), or OBJECT IDLETIME/FREQ on top of last-access tracking
   designed for it (which TOUCH would then feed).

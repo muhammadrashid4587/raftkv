@@ -156,7 +156,8 @@ def _hash_value(fields: dict[str, str]) -> str:
                                     separators=(",", ":"))
 
 
-# Lists (LPUSH / RPUSH / LPOP / LRANGE / LLEN), Redis-style
+# Lists (LPUSH / RPUSH / LPOP / RPOP / LRANGE / LLEN / LINDEX),
+# Redis-style
 # ordered string sequences. A
 # list rides in _data as a JSON array with a marker prefix, the
 # same trick the hash uses — one string in the same keyspace
@@ -1543,7 +1544,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
-        "rpush", "lpop",
+        "rpush", "lpop", "rpop",
         "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -2764,6 +2765,63 @@ class KVStore:
             remaining = items[len(popped):]
             result = {"type": "client_response", "status": "ok",
                       "lpop": (popped[0] if popped else None)
+                              if count is None else popped}
+            if not popped:
+                return result
+            if not remaining:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                result["deleted"] = True
+                return result
+            self._data[key] = _list_value(remaining)
+            return result
+        elif op == "rpop":
+            # Remove and return tail element(s), Redis RPOP:
+            # LPOP mirrored. Without ``count`` the reply carries
+            # ``rpop`` — the tail element, or None when the key
+            # does not exist; with a count (0 or more) it carries
+            # the list of up to that many tail elements, tail
+            # first (the order they pop), an empty list for a
+            # missing key or a count of 0. Decided here at apply
+            # time, so a dedup retry returns the first attempt's
+            # element instead of popping the next one. Popping
+            # the last element deletes the key outright —
+            # sorted index, deadlines and all — and the reply
+            # carries ``deleted`` so the apply path fires a
+            # ``del`` watch event; a pop that leaves elements
+            # behind keeps the deadline and fires ``set``. A
+            # missing key (or count 0) changes nothing and fires
+            # nothing, but the entry still committed. A non-list
+            # key fails WRONGTYPE writing nothing. The count was
+            # validated on the leader — a hand-built log entry
+            # with a bad count still raises.
+            key = command["key"]
+            count = command.get("count")
+            if count is not None and (
+                    not isinstance(count, int)
+                    or isinstance(count, bool) or count < 0):
+                raise ValueError(
+                    "rpop count must be a non-negative integer")
+            current = self._data.get(key)
+            if current is not None and not is_list(current):
+                return {"type": "client_response",
+                        "status": "rpop_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "rpop failed: value of "
+                                 f"{key!r} is not a list"}
+            items = (_list_items(current)
+                     if current is not None else [])
+            n = 1 if count is None else count
+            popped = (list(reversed(items[max(len(items) - n, 0):]))
+                      if n else [])
+            remaining = items[:len(items) - len(popped)]
+            result = {"type": "client_response", "status": "ok",
+                      "rpop": (popped[0] if popped else None)
                               if count is None else popped}
             if not popped:
                 return result
@@ -5905,6 +5963,31 @@ class KVStore:
             raise TypeError(
                 f"llen failed: value of {key!r} is not a list")
         return len(_list_items(value))
+
+    def lindex(self, key: str, index: int) -> str | None:
+        """The element at ``index`` in the list at ``key`` —
+        Redis LINDEX. 0 is the head, -1 the tail, negative
+        indexes count back from the tail; None when the key
+        does not exist or the index is out of range either
+        way. Raises TypeError when the value is not a list:
+        a LINDEX reads a list, not bytes, so any other kind
+        is WRONGTYPE, like an llen on a plain string. Raises
+        ValueError when index is not an integer (a bool is
+        not one). Pure read: no log entry, no state change."""
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise ValueError("lindex index must be an integer")
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not is_list(value):
+            raise TypeError(
+                f"lindex failed: value of {key!r} is not a list")
+        items = _list_items(value)
+        if index < 0:
+            index += len(items)
+        if index < 0 or index >= len(items):
+            return None
+        return items[index]
 
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty

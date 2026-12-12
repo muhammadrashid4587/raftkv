@@ -1942,20 +1942,20 @@ class RaftNode:
                                       self.sm.get(entry["command"]["key"]),
                                       "set",
                                       index=self.last_applied)
-                elif (op == "lpop" and result is not None
+                elif (op in ("lpop", "rpop") and result is not None
                         and result.get("status") == "ok"
-                        and result.get("lpop") not in (None, [])):
-                    # An lpop that popped something fires like
+                        and result.get(op) not in (None, [])):
+                    # A pop that popped something fires like
                     # the change it made: a ``del`` when the last
                     # element took the key with it, a ``set``
                     # with the new (list blob) value while
                     # elements remain. A pop of a missing key (or
-                    # a count of 0) changed nothing — its ``lpop``
-                    # is None or [] — so it fires nothing, like
-                    # an hdel that removed nothing; an empty
+                    # a count of 0) changed nothing — its reply
+                    # field is None or [] — so it fires nothing,
+                    # like an hdel that removed nothing; an empty
                     # string element is a real pop and fires,
                     # since "" is neither None nor []. A failed
-                    # lpop wrote nothing either.
+                    # pop wrote nothing either.
                     if result.get("deleted"):
                         self.watch.notify(entry["command"]["key"],
                                           None, "del",
@@ -2398,7 +2398,7 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "lpush", "rpush", "lpop",
+                           "lpush", "rpush", "lpop", "rpop",
                            "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -3734,7 +3734,8 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
-                      "lpush", "rpush", "lpop", "lrange", "llen",
+                      "lpush", "rpush", "lpop", "rpop", "lrange", "llen",
+                      "lindex",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
@@ -3774,7 +3775,7 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
-                             "lpush/rpush/lpop/lrange/llen/"
+                             "lpush/rpush/lpop/rpop/lrange/llen/lindex/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
@@ -4153,6 +4154,35 @@ class RaftNode:
             if error is not None:
                 return error
             return self._serve_read(llen_key=key,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "lindex":
+            # One element of a list by index: 0 the head, -1
+            # the tail, negative indexes counting back from
+            # the tail — Redis LINDEX, None for a missing key
+            # or an out-of-range index. It rides the same
+            # ReadIndex/lease path as a ``get``, so the element
+            # reflects the committed state as of the read index
+            # it names, exactly as linearizable, and a session
+            # read carries the same watermark a get would. A
+            # non-list key is a client error, not an element:
+            # the payload carries its own "status": "error"
+            # (see _serve_read), like llen's wrongtype. The
+            # index must be an integer (a bool is not one) — a
+            # bad index is a client error; the store validates
+            # it itself too.
+            index = msg.get("index")
+            if (not isinstance(index, int)
+                    or isinstance(index, bool)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lindex index must be an integer"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(lindex_key=key,
+                                    lindex_index=index,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -5455,6 +5485,21 @@ class RaftNode:
                     return {"type": "client_response",
                             "status": "error",
                             "error": "lpop count must be a "
+                                     "non-negative integer"}
+                command["count"] = count
+        if op == "rpop":
+            # Remove tail element(s): the lpop shape mirrored —
+            # the optional count must be a non-negative integer
+            # (a bool is not one). Whether the key holds a list,
+            # and what pops, is decided at apply time, like a
+            # CAS, not here.
+            count = msg.get("count")
+            if count is not None:
+                if (not isinstance(count, int)
+                        or isinstance(count, bool) or count < 0):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "rpop count must be a "
                                      "non-negative integer"}
                 command["count"] = count
         if op == "hdel":
@@ -8256,6 +8301,8 @@ class RaftNode:
                     lrange_start: int = 0,
                     lrange_stop: int = -1,
                     llen_key: str | None = None,
+                    lindex_key: str | None = None,
+                    lindex_index: int = 0,
                     hget_key: str | None = None,
                     hget_field: str | None = None,
                     hgetall_key: str | None = None,
@@ -8460,6 +8507,12 @@ class RaftNode:
         non-list value is a client error, not a slice or a
         count. The lrange reply carries ``elements``, head
         first; the llen reply carries ``llen``.
+        ``lindex_key`` serves one element of a list instead —
+        the element at ``lindex_index`` (0 the head, -1 the
+        tail), Redis LINDEX, None for a missing key or an
+        out-of-range index, read off the applied state machine
+        the same way; a non-list value is a client error, not
+        an element. The lindex reply carries ``lindex``.
         ``hget_key`` serves one field of a hash instead — the value
         of ``hget_field`` in the hash at that key, None for a
         missing key or a missing field, Redis HGET — read off the
@@ -9056,6 +9109,20 @@ class RaftNode:
                 try:
                     return {"llen": self.sm.llen(llen_key)}
                 except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if lindex_key is not None:
+                # One element of a list by index — None for a
+                # missing key or an out-of-range index, Redis
+                # LINDEX — with the same wrongtype rule as
+                # llen: a non-list value is a client error, not
+                # an element, carried the same way, overriding
+                # the "ok" in the response literal. A bad index
+                # is the same kind of error, from the store's
+                # own validation.
+                try:
+                    return {"lindex": self.sm.lindex(
+                        lindex_key, lindex_index)}
+                except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if hget_key is not None:
                 # One field of a hash: the value of the field at
