@@ -6905,3 +6905,32 @@ entries left in `log.jsonl` are dropped by their index on reload.
   last-access tracking designed for it (which TOUCH would then
   feed), or set algebra (SINTER/SUNION/SDIFF, then the STORE
   forms).
+  Since v0.132.0 the set surface gains read-only algebra:
+  `sinter key [key ...]`, `sunion key [key ...]`, and
+  `sdiff key [key ...]` (`Session.sinter/sunion/sdiff(keys)`,
+  `client.sinter/sunion/sdiff(addr, keys)`, and the same names
+  on the CLI printing a JSON list) answer the members present
+  in every source, in any source, or in the first source and
+  no later one, in the `members` field, sorted — Redis
+  SINTER/SUNION/SDIFF (Redis promises no order; sorted is the
+  deterministic order a replica read needs, as SMEMBERS). A
+  missing source counts as an empty set — an intersection
+  with one is empty, a union ignores it, a difference against
+  one keeps the first set whole — one source alone is the set
+  itself for all three, and a non-set source is a client
+  error wherever it sits. All three ride the same
+  ReadIndex/lease path as SMEMBERS, take 1 to 1000 source
+  keys, and are not pipeline ops. `tests/test_set.py` proves
+  it: intersection/union/difference over two and three
+  sources, single-source and repeated-source forms, missing
+  sources, WRONGTYPE in every position, bad key lists,
+  stale follower-lease SUNION, and session/module/CLI end to
+  end with the pipeline rejection. The honest limits: no
+  SINTERSTORE/SUNIONSTORE/SDIFFSTORE or SPOP/SRANDMEMBER yet,
+  and every source blob is parsed whole, O(total members).
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: the set STORE forms
+  (SINTERSTORE/SUNIONSTORE/SDIFFSTORE), SPOP/SRANDMEMBER, or
+  OBJECT IDLETIME/FREQ on top of last-access tracking designed
+  for it (which TOUCH would then feed).

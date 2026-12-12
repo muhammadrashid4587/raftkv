@@ -2863,6 +2863,58 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def _set_algebra_read(self, op: str,
+                          keys: list[str]) -> dict:
+        """Ask for the intersection / union / difference of the
+        sets at ``keys``, sorted — Redis SINTER / SUNION /
+        SDIFF, by ``op``: the reply carries ``members``. A
+        missing source counts as an empty set, and a source
+        holding anything but a set is a client error, not a
+        list. It rides the same ReadIndex path as ``get``, so
+        it carries the same session watermark and advances the
+        read watermark from ``read_index``: a query after your
+        own sadd shows the members that sadd added. An empty
+        list is a client error — the server rejects it — so
+        this returns the error response instead of sending it."""
+        if not keys:
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} takes a list of 1-1000 keys"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": op,
+                     "keys": list(keys),
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def sinter(self, keys: list[str]) -> dict:
+        """Members present in every set at ``keys``, sorted —
+        Redis SINTER. See _set_algebra_read."""
+        return self._set_algebra_read("sinter", keys)
+
+    def sunion(self, keys: list[str]) -> dict:
+        """Members present in any set at ``keys``, sorted —
+        Redis SUNION. See _set_algebra_read."""
+        return self._set_algebra_read("sunion", keys)
+
+    def sdiff(self, keys: list[str]) -> dict:
+        """Members of the first set at ``keys`` held by no
+        later source, sorted — Redis SDIFF. See
+        _set_algebra_read."""
+        return self._set_algebra_read("sdiff", keys)
+
     def rpop(self, key: str, count: int | None = None) -> dict:
         """Remove and return the tail element(s) of the list at
         ``key``, Redis RPOP: without ``count`` the reply carries
@@ -8478,6 +8530,47 @@ def sismember(node_addr: tuple[str, int], key: str, member: str,
                    timeout=timeout)
 
 
+def _set_algebra_request(node_addr: tuple[str, int], op: str,
+                         keys: list[str],
+                         timeout: float = 12.0) -> dict:
+    """Ask for the intersection / union / difference of the
+    sets at ``keys``, sorted, following leader redirects like
+    ``request`` — Redis SINTER / SUNION / SDIFF, by ``op``.
+    Served through the leader's ReadIndex path; the reply
+    carries ``members`` plus ``read_index`` / ``read_term``.
+    A missing source counts as an empty set; at most 1000
+    source keys per call. A non-set source is a client error,
+    not a list. An empty list never goes on the wire and
+    returns the server's error shape instead."""
+    if not keys:
+        return {"type": "client_response", "status": "error",
+                "error": f"{op} takes a list of 1-1000 keys"}
+    return request(node_addr, {"type": "client", "op": op,
+                               "keys": list(keys)},
+                   timeout=timeout)
+
+
+def sinter(node_addr: tuple[str, int], keys: list[str],
+           timeout: float = 12.0) -> dict:
+    """Members present in every set at ``keys``, sorted —
+    Redis SINTER. See _set_algebra_request."""
+    return _set_algebra_request(node_addr, "sinter", keys, timeout)
+
+
+def sunion(node_addr: tuple[str, int], keys: list[str],
+           timeout: float = 12.0) -> dict:
+    """Members present in any set at ``keys``, sorted —
+    Redis SUNION. See _set_algebra_request."""
+    return _set_algebra_request(node_addr, "sunion", keys, timeout)
+
+
+def sdiff(node_addr: tuple[str, int], keys: list[str],
+          timeout: float = 12.0) -> dict:
+    """Members of the first set at ``keys`` held by no later
+    source, sorted — Redis SDIFF. See _set_algebra_request."""
+    return _set_algebra_request(node_addr, "sdiff", keys, timeout)
+
+
 def rpop(node_addr: tuple[str, int], key: str,
          count: int | None = None, timeout: float = 12.0) -> dict:
     """Remove and return the tail element(s) of the list at
@@ -11185,6 +11278,17 @@ def main(argv: list[str] | None = None) -> int:
         help="print 1 when member is in the set at key, else 0")
     p_sismember.add_argument("key")
     p_sismember.add_argument("member")
+    for _op, _help in (
+            ("sinter", "print the members present in every set "
+                       "at the keys, sorted, as a JSON list"),
+            ("sunion", "print the members present in any set "
+                       "at the keys, sorted, as a JSON list"),
+            ("sdiff", "print the members of the first set held "
+                      "by no later set, sorted, as a JSON list")):
+        _p = sub.add_parser(_op, help=_help)
+        _p.add_argument("keys", nargs="+",
+                        help="source keys (at most 1000; a "
+                             "missing key counts as empty)")
     p_rpop = sub.add_parser(
         "rpop",
         help="remove and print the tail element of the list at "
@@ -12192,6 +12296,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["keys"] = args.keys
     elif op in ("exists", "touch"):
         msg["keys"] = args.keys
+    elif op in ("sinter", "sunion", "sdiff"):
+        msg["keys"] = args.keys
     elif op in ("zdiff", "zunion", "zinter"):
         msg["keys"] = args.keys
         msg["withscores"] = args.withscores
@@ -13068,7 +13174,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zrangestore"))
         elif op == "zdiffstore":
             print(resp.get("zdiffstore"))
-        elif op in ("zdiff", "zunion", "zinter"):
+        elif op in ("sinter", "sunion", "sdiff",
+                    "zdiff", "zunion", "zinter"):
             print(json.dumps(resp.get("members")))
         elif op == "zintercard":
             print(resp.get("zintercard"))

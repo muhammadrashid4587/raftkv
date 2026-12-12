@@ -401,6 +401,13 @@ ZMSCORE_MAX_MEMBERS = 1000
 # limit — the same scale as the bitop cap, for the same reason.
 ZUNIONSTORE_MAX_KEYS = 1000
 
+# Largest number of source keys one ``sinter`` / ``sunion`` /
+# ``sdiff`` may carry. The keys ride in one request and the
+# reply in one frame, so an unbounded list would let one call
+# grow without limit — the same scale as the zunionstore cap,
+# for the same reason.
+SET_ALGEBRA_MAX_KEYS = 1000
+
 # Largest number of GET patterns one ``sort`` may carry. The
 # patterns ride in one request and multiply the reply (one value
 # per pattern per element returned), so an unbounded list would
@@ -6595,6 +6602,63 @@ class KVStore:
                 "sismember failed: value of "
                 f"{key!r} is not a set")
         return 1 if member in _set_members(value) else 0
+
+    def _set_algebra(self, op: str, keys: list[str]) -> list[str]:
+        """Combine the sets at ``keys`` — Redis SINTER / SUNION /
+        SDIFF, by ``op``: the members present in every source,
+        in any source, or in the first source and no later one,
+        sorted (Redis promises no order; sorted is the
+        deterministic order a replica read needs, as SMEMBERS).
+        A missing source counts as an empty set — so an
+        intersection with one is empty, a union ignores it, and
+        a difference against one keeps the first set whole — and
+        one source alone is the set itself for all three.
+        Raises TypeError when a source value is not a set, like
+        ``smembers``, and ValueError for a bad key list — not a
+        list, empty, longer than SET_ALGEBRA_MAX_KEYS, or
+        holding a non-string — checked before any source is
+        looked up, so a bad list is an error even when every
+        source is missing, like zdiff. Pure read: no log entry,
+        no state change."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > SET_ALGEBRA_MAX_KEYS
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                f"{op} keys must be a list of 1 to "
+                f"{SET_ALGEBRA_MAX_KEYS} strings")
+        sources: list[set[str]] = []
+        for source in keys:
+            current = self._data.get(source)
+            if current is None:
+                sources.append(set())
+                continue
+            if not is_set(current):
+                raise TypeError(
+                    f"{op} failed: value of {source!r} "
+                    "is not a set")
+            sources.append(set(_set_members(current)))
+        if op == "sinter":
+            result = set.intersection(*sources)
+        elif op == "sunion":
+            result = set.union(*sources)
+        else:
+            result = sources[0].difference(*sources[1:])
+        return sorted(result)
+
+    def sinter(self, keys: list[str]) -> list[str]:
+        """Members present in every set at ``keys``, sorted —
+        Redis SINTER. See _set_algebra."""
+        return self._set_algebra("sinter", keys)
+
+    def sunion(self, keys: list[str]) -> list[str]:
+        """Members present in any set at ``keys``, sorted —
+        Redis SUNION. See _set_algebra."""
+        return self._set_algebra("sunion", keys)
+
+    def sdiff(self, keys: list[str]) -> list[str]:
+        """Members of the first set at ``keys`` held by no later
+        source, sorted — Redis SDIFF. See _set_algebra."""
+        return self._set_algebra("sdiff", keys)
 
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty

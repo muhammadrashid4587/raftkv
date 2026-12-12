@@ -182,6 +182,12 @@ SADD_MAX_MEMBERS = 1000
 # Largest number of members one ``srem`` may carry — the sadd
 # cap above, for the same reason.
 SREM_MAX_MEMBERS = 1000
+# Largest number of source keys one ``sinter`` / ``sunion`` /
+# ``sdiff`` may carry. The keys ride in one request and the
+# reply in one frame, so an unbounded list would let one call
+# grow without limit — the same scale as the sadd cap, for
+# the same reason.
+SET_ALGEBRA_MAX_KEYS = 1000
 # Largest number of fields one ``hdel`` may carry. The fields
 # ride in one log entry and one frame, so an unbounded list would
 # let one entry grow without limit (and replicate that growth to
@@ -3322,6 +3328,38 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_set_algebra(self, msg: dict, op: str) -> dict:
+        """Serve a set intersection / union / difference: the
+        members present in every source, in any source, or in
+        the first source and no later one, sorted — Redis
+        SINTER / SUNION / SDIFF — through the same
+        ReadIndex/lease path as a ``get``, so the members
+        reflect the committed state as of the read index it
+        names, exactly as linearizable, and a session read
+        carries the same watermark a get would. The sources
+        are a non-empty list of at most SET_ALGEBRA_MAX_KEYS
+        string keys — the same cap as a zdiff, for the same
+        reason — validated here, so a malformed request is a
+        client error, not a list of nonsense; the store
+        validates them itself too. A missing source counts as
+        an empty set and a non-set source is a client error,
+        both decided at serve time (see _serve_read)."""
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > SET_ALGEBRA_MAX_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} takes a list of 1-"
+                             f"{SET_ALGEBRA_MAX_KEYS} keys"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(set_algebra_op=op,
+                                set_algebra_keys=keys,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_zdiff(self, msg: dict) -> dict:
         """Serve a sorted-set difference: the members of the
         first source held by no later source, with their scores
@@ -3576,6 +3614,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_touch(msg)
+        if op in ("sinter", "sunion", "sdiff"):
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_set_algebra(msg, op)
         if op == "zdiff":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -8700,6 +8743,8 @@ class RaftNode:
                     scard_key: str | None = None,
                     sismember_key: str | None = None,
                     sismember_member: str | None = None,
+                    set_algebra_op: str | None = None,
+                    set_algebra_keys: list[str] | None = None,
                     lindex_key: str | None = None,
                     lindex_index: int = 0,
                     lpos_key: str | None = None,
@@ -9551,6 +9596,20 @@ class RaftNode:
                     return {"sismember": self.sm.sismember(
                         sismember_key, sismember_member)}
                 except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if set_algebra_op is not None:
+                # The intersection / union / difference of
+                # several sets, sorted — Redis SINTER / SUNION /
+                # SDIFF — with the same wrongtype rule as
+                # smembers: a non-set source is a client error,
+                # not a member list, carried the same way. A
+                # bad key list is the same kind of error, from
+                # the store's own validation. A missing source
+                # counts as an empty set.
+                try:
+                    combine = getattr(self.sm, set_algebra_op)
+                    return {"members": combine(set_algebra_keys)}
+                except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if lindex_key is not None:
                 # One element of a list by index — None for a

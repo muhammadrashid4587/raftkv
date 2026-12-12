@@ -1,5 +1,6 @@
 """Tests for raftkv sets: SADD / SMEMBERS (v0.130.0),
-SREM / SCARD / SISMEMBER (v0.131.0).
+SREM / SCARD / SISMEMBER (v0.131.0),
+SINTER / SUNION / SDIFF (v0.132.0).
 
 ``sadd key member [member ...]`` adds members to the set at
 the key and answers how many were not already present, Redis
@@ -16,7 +17,11 @@ kept); SMEMBERS rides the ReadIndex/lease path like a get.
 how many were present, deleting the key when the last member
 goes, Redis SREM; ``scard key`` answers the size and
 ``sismember key member`` 1/0 presence, Redis SCARD/SISMEMBER,
-both on the same read path. No set algebra yet.
+both on the same read path. ``sinter key [key ...]`` /
+``sunion key [key ...]`` / ``sdiff key [key ...]`` answer the
+members in every / any / only the first source, sorted, a
+missing source counting as empty, Redis SINTER/SUNION/SDIFF,
+on the same read path; no STORE forms yet.
 """
 
 import subprocess
@@ -28,6 +33,9 @@ from harness import Cluster, client_request
 from raftkv.client import Session
 from raftkv.client import sadd as client_sadd
 from raftkv.client import scard as client_scard
+from raftkv.client import sdiff as client_sdiff
+from raftkv.client import sinter as client_sinter
+from raftkv.client import sunion as client_sunion
 from raftkv.client import sismember as client_sismember
 from raftkv.client import smembers as client_smembers
 from raftkv.client import srem as client_srem
@@ -482,6 +490,163 @@ class TestSetRemoveCluster(unittest.TestCase):
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 self.assertEqual(out.stdout.strip(), "1")
+        finally:
+            cluster.stop_all()
+
+
+class TestSetAlgebraStore(unittest.TestCase):
+    def test_intersection_union_difference(self):
+        store = KVStore()
+        store.apply({"op": "sadd", "key": "a",
+                     "members": ["x", "y", ""]})
+        store.apply({"op": "sadd", "key": "b",
+                     "members": ["y", "z"]})
+        store.apply({"op": "sadd", "key": "c",
+                     "members": ["y", "w"]})
+        self.assertEqual(store.sinter(["a", "b"]), ["y"])
+        self.assertEqual(store.sinter(["a", "b", "c"]), ["y"])
+        self.assertEqual(store.sunion(["a", "b"]),
+                         ["", "x", "y", "z"])
+        self.assertEqual(store.sdiff(["a", "b"]), ["", "x"])
+        self.assertEqual(store.sdiff(["b", "a"]), ["z"])
+        self.assertEqual(store.sdiff(["a", "b", "c"]), ["", "x"])
+        # One source alone is the set itself for all three.
+        for read in (store.sinter, store.sunion, store.sdiff):
+            self.assertEqual(read(["a"]), ["", "x", "y"])
+        # A missing source counts as an empty set; a repeated
+        # source changes nothing.
+        self.assertEqual(store.sinter(["a", "nope"]), [])
+        self.assertEqual(store.sunion(["a", "nope"]),
+                         ["", "x", "y"])
+        self.assertEqual(store.sdiff(["a", "nope"]),
+                         ["", "x", "y"])
+        self.assertEqual(store.sdiff(["nope", "a"]), [])
+        self.assertEqual(store.sunion(["nope"]), [])
+        self.assertEqual(store.sinter(["a", "a"]), ["", "x", "y"])
+        self.assertEqual(store.sdiff(["a", "a"]), [])
+        # Pure reads: sources unchanged.
+        self.assertEqual(store.smembers("a"), ["", "x", "y"])
+
+    def test_wrongtype_and_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "sadd", "key": "a",
+                     "members": ["x"]})
+        for read in (store.sinter, store.sunion, store.sdiff):
+            # A non-set source is wrongtype wherever it sits.
+            for keys in (["s"], ["a", "s"], ["s", "a"]):
+                with self.assertRaises(TypeError):
+                    read(keys)
+            for bad in ([], ["a"] * 1001, ["a", 1], "a", None):
+                with self.assertRaises(ValueError):
+                    read(bad)
+
+
+class TestSetAlgebraCluster(unittest.TestCase):
+    def test_algebra_bad_args_wrongtype_and_stale(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            write(addr, "sadd", key="a", members=["x", "y"])
+            write(addr, "sadd", key="b", members=["y", "z"])
+            for op, keys, expected in (
+                    ("sinter", ["a", "b"], ["y"]),
+                    ("sunion", ["a", "b"], ["x", "y", "z"]),
+                    ("sdiff", ["a", "b"], ["x"]),
+                    ("sdiff", ["b", "a"], ["z"]),
+                    ("sinter", ["a", "nope"], []),
+                    ("sunion", ["nope"], [])):
+                resp = write(addr, op, keys=keys)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get("members"), expected,
+                                 resp)
+                self.assertIsNotNone(resp.get("read_index"), resp)
+            # Wrongtype and bad args are client errors.
+            write(addr, "set", key="s", value="v")
+            for op in ("sinter", "sunion", "sdiff"):
+                resp = write(addr, op, keys=["a", "s"])
+                self.assertEqual(resp.get("status"), "error", resp)
+                for bad in ([], ["a"] * 1001, [1], "a", None):
+                    resp = write(addr, op, keys=bad)
+                    self.assertEqual(resp.get("status"), "error",
+                                     resp)
+            # Stale sunion from a follower lease.
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = write(cluster.addrs[follower.id],
+                             "sunion", keys=["a", "b"],
+                             stale_ok=True)
+                if (resp.get("members") == ["x", "y", "z"]
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("members"),
+                             ["x", "y", "z"], resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_module_cli_and_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                session.sadd("a", ["x", "y"])
+                session.sadd("b", ["y", "z"])
+                # Read-your-writes through the session.
+                self.assertEqual(
+                    session.sinter(["a", "b"]).get("members"),
+                    ["y"])
+                self.assertEqual(
+                    session.sunion(["a", "b"]).get("members"),
+                    ["x", "y", "z"])
+                self.assertEqual(
+                    session.sdiff(["a", "b"]).get("members"),
+                    ["x"])
+                for read in (session.sinter, session.sunion,
+                             session.sdiff):
+                    self.assertEqual(
+                        read([]).get("status"), "error")
+                # Reads are not pipeline ops.
+                replies = session.pipeline(
+                    [{"op": "sinter", "keys": ["a", "b"]},
+                     {"op": "sunion", "keys": ["a", "b"]},
+                     {"op": "sdiff", "keys": ["a", "b"]}])
+                for reply in replies:
+                    self.assertEqual(reply.get("status"), "error",
+                                     reply)
+            self.assertEqual(
+                client_sinter(addr, ["a", "b"]).get("members"),
+                ["y"])
+            self.assertEqual(
+                client_sunion(addr, ["a", "nope"]).get("members"),
+                ["x", "y"])
+            self.assertEqual(
+                client_sdiff(addr, ["b", "a"]).get("members"),
+                ["z"])
+            for fn in (client_sinter, client_sunion, client_sdiff):
+                self.assertEqual(fn(addr, []).get("status"),
+                                 "error")
+            host, port = addr
+            for argv, expected in (
+                    (["sinter", "a", "b"], '["y"]'),
+                    (["sunion", "a", "b"], '["x", "y", "z"]'),
+                    (["sdiff", "a", "b"], '["x"]'),
+                    (["sdiff", "b", "a"], '["z"]'),
+                    (["sinter", "a", "nope"], "[]")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
         finally:
             cluster.stop_all()
 
