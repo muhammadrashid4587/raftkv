@@ -1601,7 +1601,8 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
-        "sinterstore", "sunionstore", "sdiffstore", "spop", "lpush",
+        "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
+        "lpush",
         "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
@@ -3035,6 +3036,94 @@ class KVStore:
                     "spop": (popped[0] if count is None and popped
                              else popped if count is not None
                              else None)}
+        elif op == "smove":
+            # Move one member from the set at ``key`` to the set
+            # at ``destination``, Redis SMOVE: the reply carries
+            # ``smove`` — 1 when the member was in the source
+            # (and now is in the destination), 0 when the source
+            # does not exist or does not hold the member, in
+            # which case nothing changes and the destination is
+            # not even created. Decided at apply time, so a
+            # dedup retry returns the first attempt's 1 instead
+            # of moving a member a later write put back. The
+            # checks run in Redis's order: a non-set source
+            # fails WRONGTYPE, an absent member answers 0
+            # without looking at the destination at all (so a
+            # non-set destination only fails when the member is
+            # actually there to move), and a non-set destination
+            # then fails WRONGTYPE writing nothing — the member
+            # stays in the source. Moving within one key is a
+            # successful no-op answering 1, deadline and all
+            # untouched, unlike a rename. A real move that takes
+            # the source's last member deletes the source
+            # outright, deadline and all, like an srem, and the
+            # reply carries ``deleted`` so the apply path fires
+            # a ``del`` watch event for it; a source that keeps
+            # members keeps its deadline, as does a destination
+            # that already existed, like an sadd. The reply
+            # also carries ``added`` — whether the destination
+            # actually gained the member — so the apply path
+            # fires no destination event when the member was
+            # already there. Destination and member were
+            # validated on the leader; a hand-built entry with
+            # bad ones still raises.
+            key = command["key"]
+            destination = command.get("destination")
+            member = command.get("member")
+            if not isinstance(destination, str):
+                raise ValueError(
+                    "smove destination must be a string")
+            if not isinstance(member, str):
+                raise ValueError("smove member must be a string")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "smove": 0}
+            if not is_set(current):
+                return {"type": "client_response",
+                        "status": "smove_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "smove failed: value of "
+                                 f"{key!r} is not a set"}
+            source_members = set(_set_members(current))
+            if member not in source_members:
+                return {"type": "client_response", "status": "ok",
+                        "smove": 0}
+            if destination == key:
+                return {"type": "client_response", "status": "ok",
+                        "smove": 1, "added": False,
+                        "deleted": False}
+            dest_current = self._data.get(destination)
+            if dest_current is not None and not is_set(dest_current):
+                return {"type": "client_response",
+                        "status": "smove_failed",
+                        "reason": "wrongtype",
+                        "current": dest_current,
+                        "error": "smove failed: value of "
+                                 f"{destination!r} is not a set"}
+            dest_members = (set(_set_members(dest_current))
+                            if dest_current is not None else set())
+            added = member not in dest_members
+            if added:
+                if destination not in self._data:
+                    bisect.insort(self._keys, destination)
+                self._data[destination] = _set_value(
+                    dest_members | {member})
+            remaining = source_members - {member}
+            deleted = not remaining
+            if deleted:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+            else:
+                self._data[key] = _set_value(remaining)
+            return {"type": "client_response", "status": "ok",
+                    "smove": 1, "added": added,
+                    "deleted": deleted}
         elif op in ("sinterstore", "sunionstore", "sdiffstore"):
             # Store the intersection / union / difference of
             # several sets at the destination key, Redis

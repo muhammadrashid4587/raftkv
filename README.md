@@ -7014,8 +7014,47 @@ entries left in `log.jsonl` are dropped by their index on reload.
   predictable to anyone who can read the log — fine for a
   portfolio store, not a lottery — and every pop re-encodes
   the whole JSON blob, O(set).
+  Since v0.135.0 a member can move between sets:
+  `smove source destination member` (`Session.smove(source,
+  destination, member)`, `client.smove(addr, source,
+  destination, member)`, `smove` on the CLI with the dedup
+  flags, and a pipeline write op) answers 1 in the `smove`
+  field when the member was in the source — and now is in the
+  destination, created if it did not exist — and 0 when the
+  source does not exist or does not hold the member, in which
+  case nothing changes and the destination is not even
+  created — Redis SMOVE. The checks run in Redis's order: a
+  non-set source fails `smove_failed`/`wrongtype`, an absent
+  member answers 0 without looking at the destination at all
+  (so a non-set destination only fails when the member is
+  actually there to move), and a non-set destination then
+  fails writing nothing, the member staying in the source.
+  Moving within one key is a successful no-op answering 1,
+  unlike a rename. It is a log write decided at apply time,
+  so a dedup retry returns the first attempt's 1 instead of
+  moving a member a later write put back. Taking the
+  source's last member deletes the source outright, deadline
+  and all, like an srem; a source that keeps members keeps
+  its deadline, as does a destination that already existed,
+  like an sadd. A move fires both watch halves at the
+  entry's index, destination first (a `set` with the new
+  blob, but only when the destination actually gained the
+  member — the reply's `added` flag — since already holding
+  it changed nothing there), then the source (`del` when its
+  last member went, else `set`), so a prefix watcher never
+  sees the member nowhere; a 0, a same-key move, a failure,
+  and a dedup retry fire nothing. `tests/test_set.py` proves
+  it: move forms with destination creation, already-present
+  member, absent member/missing source creating nothing,
+  last-member source deletion, and same-key no-op, WRONGTYPE
+  in both positions with Redis's check order, bad args
+  logging nothing, both deadlines kept, the watch sequence
+  destination-before-source, dedup retry after the member is
+  put back, and session/module/pipeline/CLI end to end. The
+  honest limit: both blobs are re-encoded whole, O(source +
+  destination), like every set write here.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
   by the next run — candidate: OBJECT IDLETIME/FREQ on top of
   last-access tracking designed for it (which TOUCH would then
-  feed), or SMOVE between sets.
+  feed).

@@ -2,7 +2,7 @@
 SREM / SCARD / SISMEMBER (v0.131.0),
 SINTER / SUNION / SDIFF (v0.132.0),
 SINTERSTORE / SUNIONSTORE / SDIFFSTORE (v0.133.0),
-SPOP / SRANDMEMBER (v0.134.0).
+SPOP / SRANDMEMBER (v0.134.0), SMOVE (v0.135.0).
 
 ``sadd key member [member ...]`` adds members to the set at
 the key and answers how many were not already present, Redis
@@ -36,6 +36,11 @@ set as of the entry's log position (dedup, watch set/del,
 deadline kept while members remain, last member deletes the
 key). ``srandmember key [count]`` draws random member(s)
 without removing them, Redis SRANDMEMBER, on the read path.
+``smove source destination member`` moves one member between
+sets and answers 1 when it moved, 0 when the source does not
+hold it, Redis SMOVE: a log write decided at apply time
+(dedup, watch destination-then-source, deadlines kept, the
+source deleted with its last member).
 """
 
 import subprocess
@@ -57,6 +62,7 @@ from raftkv.client import sismember as client_sismember
 from raftkv.client import smembers as client_smembers
 from raftkv.client import srem as client_srem
 from raftkv.client import spop as client_spop
+from raftkv.client import smove as client_smove
 from raftkv.client import srandmember as client_srandmember
 from raftkv.store import KVStore
 
@@ -1224,6 +1230,295 @@ class TestSetPopCluster(unittest.TestCase):
             self.assertIn(outputs[0], ("m", "n"))
             resp = write(addr, "scard", key="c")
             self.assertEqual(resp.get("scard"), 1, resp)
+        finally:
+            cluster.stop_all()
+
+
+class TestSetMoveStore(unittest.TestCase):
+    def test_move_forms(self):
+        store = KVStore()
+        store.apply({"op": "sadd", "key": "src",
+                     "members": ["a", "b", ""]})
+        # A move creates the destination; "" is a real member.
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "dst", "member": ""})
+        self.assertEqual(resp.get("smove"), 1, resp)
+        self.assertTrue(resp.get("added"), resp)
+        self.assertFalse(resp.get("deleted"), resp)
+        self.assertEqual(store.smembers("src"), ["a", "b"])
+        self.assertEqual(store.smembers("dst"), [""])
+        # Member already in the destination: still 1, the
+        # destination gains nothing, the source still loses it.
+        store.apply({"op": "sadd", "key": "dst",
+                     "members": ["a"]})
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "dst", "member": "a"})
+        self.assertEqual(resp.get("smove"), 1, resp)
+        self.assertFalse(resp.get("added"), resp)
+        self.assertEqual(store.smembers("src"), ["b"])
+        self.assertEqual(store.smembers("dst"), ["", "a"])
+        # Absent member and missing source answer 0 and create
+        # nothing.
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "new", "member": "zz"})
+        self.assertEqual(resp.get("smove"), 0, resp)
+        self.assertEqual(store.key_type("new"), "none")
+        resp = store.apply({"op": "smove", "key": "nope",
+                            "destination": "new", "member": "b"})
+        self.assertEqual(resp.get("smove"), 0, resp)
+        self.assertEqual(store.key_type("new"), "none")
+        # Moving the last member deletes the source.
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "dst", "member": "b"})
+        self.assertEqual(resp.get("smove"), 1, resp)
+        self.assertTrue(resp.get("deleted"), resp)
+        self.assertEqual(store.key_type("src"), "none")
+        self.assertEqual(store.smembers("dst"), ["", "a", "b"])
+        # Within one key: 1 when present, 0 when absent, and
+        # the set is untouched either way.
+        before = store.get("dst")
+        resp = store.apply({"op": "smove", "key": "dst",
+                            "destination": "dst", "member": "a"})
+        self.assertEqual(resp.get("smove"), 1, resp)
+        resp = store.apply({"op": "smove", "key": "dst",
+                            "destination": "dst", "member": "zz"})
+        self.assertEqual(resp.get("smove"), 0, resp)
+        self.assertEqual(store.get("dst"), before)
+
+    def test_wrongtype_bad_args_and_deadline(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"},
+                    index=1)
+        store.apply({"op": "sadd", "key": "src",
+                     "members": ["a", "b"]}, index=2)
+        # Non-set source fails; non-set destination fails only
+        # when the member is there to move (Redis's order) —
+        # an absent member answers 0 without checking it.
+        resp = store.apply({"op": "smove", "key": "s",
+                            "destination": "dst", "member": "a"},
+                           index=3)
+        self.assertEqual(resp.get("status"), "smove_failed",
+                         resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "s", "member": "a"},
+                           index=4)
+        self.assertEqual(resp.get("status"), "smove_failed",
+                         resp)
+        self.assertEqual(store.smembers("src"), ["a", "b"])
+        self.assertEqual(store.get("s"), "v")
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "s", "member": "zz"},
+                           index=5)
+        self.assertEqual(resp.get("smove"), 0, resp)
+        resp = store.apply({"op": "smove", "key": "nope",
+                            "destination": "s", "member": "a"},
+                           index=6)
+        self.assertEqual(resp.get("smove"), 0, resp)
+        for bad in ({"destination": 1, "member": "a"},
+                    {"member": "a"},
+                    {"destination": "dst", "member": 1},
+                    {"destination": "dst"}):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "smove", "key": "src", **bad},
+                            index=7)
+        # Both deadlines survive a move that leaves members in
+        # the source and adds to an existing destination.
+        store.apply({"op": "sadd", "key": "dst",
+                     "members": ["z"]}, index=8)
+        store.apply({"op": "expire", "key": "src",
+                     "ttl_entries": 5}, index=9)
+        store.apply({"op": "expire", "key": "dst",
+                     "ttl_entries": 5}, index=10)
+        resp = store.apply({"op": "smove", "key": "src",
+                            "destination": "dst", "member": "a"},
+                           index=11)
+        self.assertEqual(resp.get("smove"), 1, resp)
+        # Deadlines are index 14 (src) and 15 (dst): both
+        # survived the move at index 11 unchanged.
+        store.expire_up_to(13)
+        self.assertEqual(store.smembers("src"), ["b"])
+        self.assertEqual(store.smembers("dst"), ["a", "z"])
+        store.expire_up_to(14)
+        self.assertEqual(store.key_type("src"), "none")
+        self.assertEqual(store.key_type("dst"), "set")
+        store.expire_up_to(15)
+        self.assertEqual(store.key_type("dst"), "none")
+
+
+class TestSetMoveCluster(unittest.TestCase):
+    def test_move_watch_dedup_wrongtype_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("s:", events.append, prefix=True)
+            write(addr, "sadd", key="s:src",
+                  members=["a", "b", "c"])
+            resp = write(addr, "smove", key="s:src",
+                         destination="s:dst", member="a")
+            self.assertEqual(resp.get("smove"), 1, resp)
+            resp = write(addr, "smembers", key="s:dst")
+            self.assertEqual(resp.get("members"), ["a"], resp)
+            # Absent member / missing source / same key.
+            resp = write(addr, "smove", key="s:src",
+                         destination="s:dst", member="zz")
+            self.assertEqual(resp.get("smove"), 0, resp)
+            resp = write(addr, "smove", key="s:nope",
+                         destination="s:dst", member="b")
+            self.assertEqual(resp.get("smove"), 0, resp)
+            resp = write(addr, "smove", key="s:src",
+                         destination="s:src", member="b")
+            self.assertEqual(resp.get("smove"), 1, resp)
+            # Wrongtype both ways; bad args log nothing.
+            write(addr, "set", key="s:str", value="v")
+            for fields in ({"key": "s:str",
+                            "destination": "s:dst",
+                            "member": "a"},
+                           {"key": "s:src",
+                            "destination": "s:str",
+                            "member": "b"}):
+                resp = write(addr, "smove", **fields)
+                self.assertEqual(resp.get("status"),
+                                 "smove_failed", resp)
+                self.assertEqual(resp.get("reason"),
+                                 "wrongtype", resp)
+            for fields in ({"key": "s:src", "member": "b"},
+                           {"key": "s:src",
+                            "destination": "s:dst"},
+                           {"key": "s:src",
+                            "destination": 1, "member": "b"},
+                           {"key": "s:src",
+                            "destination": "s:dst",
+                            "member": 1}):
+                resp = write(addr, "smove", **fields)
+                self.assertEqual(resp.get("status"), "error",
+                                 resp)
+            resp = write(addr, "smembers", key="s:src")
+            self.assertEqual(resp.get("members"), ["b", "c"],
+                             resp)
+            # Dedup: a retry returns the first attempt's 1 and
+            # moves nothing more, even after the member is put
+            # back in the source.
+            first = write(addr, "smove", key="s:src",
+                          destination="s:dst", member="b",
+                          client_id="mover", request_id="1")
+            self.assertEqual(first.get("smove"), 1, first)
+            write(addr, "sadd", key="s:src", members=["b"])
+            retry = write(addr, "smove", key="s:src",
+                          destination="s:dst", member="b",
+                          client_id="mover", request_id="1")
+            self.assertEqual(retry.get("smove"), 1, retry)
+            resp = write(addr, "smembers", key="s:src")
+            self.assertEqual(resp.get("members"), ["b", "c"],
+                             resp)
+            # Moving the rest out deletes the source.
+            write(addr, "smove", key="s:src",
+                  destination="s:dst", member="b")
+            resp = write(addr, "smove", key="s:src",
+                         destination="s:dst", member="c")
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = write(addr, "type", key="s:src")
+            self.assertEqual(resp.get("key_type"), "none", resp)
+            resp = write(addr, "smembers", key="s:dst")
+            self.assertEqual(resp.get("members"),
+                             ["a", "b", "c"], resp)
+            # Events, destination before source per move: sadd
+            # src; move a (dst set, src set); set s:str; move b
+            # (dst set, src set); sadd b back; move b again
+            # (src set only — dst already held it); move c
+            # (dst set, src del). The 0/same-key/wrongtype/
+            # bad-arg/retry writes fired nothing.
+            deadline = time.monotonic() + 5.0
+            while len(events) < 10 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual(
+                [(e["key"], e["op"]) for e in events],
+                [("s:src", "set"),
+                 ("s:dst", "set"), ("s:src", "set"),
+                 ("s:str", "set"),
+                 ("s:dst", "set"), ("s:src", "set"),
+                 ("s:src", "set"),
+                 ("s:src", "set"),
+                 ("s:dst", "set"), ("s:src", "del")],
+                events)
+        finally:
+            cluster.stop_all()
+
+    def test_session_module_cli_and_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                session.sadd("src", ["a", "b", "c"])
+                resp = session.smove("src", "dst", "a")
+                self.assertEqual(resp.get("smove"), 1, resp)
+                # Read-your-writes through the session.
+                resp = session.smembers("dst")
+                self.assertEqual(resp.get("members"), ["a"],
+                                 resp)
+                resp = session.smove("src", "dst", "zz")
+                self.assertEqual(resp.get("smove"), 0, resp)
+                replies = session.pipeline(
+                    [{"op": "smove", "key": "src",
+                      "destination": "dst", "member": "b"},
+                     {"op": "smove", "key": "src",
+                      "destination": "src", "member": "c"},
+                     {"op": "smove", "key": "src",
+                      "destination": "dst"},
+                     {"op": "smove", "key": "src",
+                      "member": "c"}])
+                self.assertEqual(replies[0].get("smove"), 1,
+                                 replies)
+                self.assertEqual(replies[1].get("smove"), 1,
+                                 replies)
+                # Malformed ops never go on the wire.
+                self.assertEqual(replies[2].get("status"),
+                                 "error", replies)
+                self.assertEqual(replies[3].get("status"),
+                                 "error", replies)
+                resp = session.smembers("src")
+                self.assertEqual(resp.get("members"), ["c"],
+                                 resp)
+            resp = client_smove(addr, "src", "dst", "c")
+            self.assertEqual(resp.get("smove"), 1, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = client_smove(addr, "src", "dst", "c")
+            self.assertEqual(resp.get("smove"), 0, resp)
+            host, port = addr
+            write(addr, "sadd", key="c", members=["only"])
+            for argv, expected in (
+                    (["smove", "c", "d", "only"], "1"),
+                    (["smove", "c", "d", "only"], "0"),
+                    (["smove", "d", "d", "only"], "1")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+            # Dedup flags wire through the CLI: the same
+            # client/request id moves once and prints 1 twice.
+            write(addr, "sadd", key="c", members=["m", "n"])
+            outputs = []
+            for _ in range(2):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", "smove", "c",
+                     "d", "m",
+                     "--client-id", "cli-mover",
+                     "--request-id", "1"],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                outputs.append(out.stdout.strip())
+            self.assertEqual(outputs, ["1", "1"])
+            resp = write(addr, "smembers", key="c")
+            self.assertEqual(resp.get("members"), ["n"], resp)
         finally:
             cluster.stop_all()
 

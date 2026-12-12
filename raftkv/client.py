@@ -245,7 +245,7 @@ class Session:
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
                     "sinterstore_failed", "sunionstore_failed",
-                    "sdiffstore_failed", "spop_failed",
+                    "sdiffstore_failed", "spop_failed", "smove_failed",
                     "rename_failed", "renamenx_failed", "copy_failed",
                     "sort_failed",
                     "restore_failed",
@@ -551,7 +551,7 @@ class Session:
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
                             "sinterstore_failed", "sunionstore_failed",
-                            "sdiffstore_failed", "spop_failed",
+                            "sdiffstore_failed", "spop_failed", "smove_failed",
                             "rename_failed", "renamenx_failed",
                             "copy_failed", "sort_failed",
                             "restore_failed")
@@ -2980,6 +2980,31 @@ class Session:
             msg["count"] = count
         return self._write(msg)
 
+    def smove(self, source: str, destination: str,
+              member: str) -> dict:
+        """Move ``member`` from the set at ``source`` to the
+        set at ``destination``, Redis SMOVE: the reply carries
+        ``smove`` — 1 when the member was in the source (and
+        now is in the destination, created if it did not
+        exist), 0 when the source does not exist or does not
+        hold the member, in which case nothing changes.
+        Moving within one key answers 1 and changes nothing.
+        Removing the source's last member deletes the source,
+        deadline and all; a source that keeps members keeps
+        its deadline, as does a destination that already
+        existed. The outcome is decided at apply time, so a
+        retry with the same session id returns the first
+        attempt's 1 instead of moving a member a later write
+        put back. A non-set source — or, when the member is
+        present, a non-set destination — fails with
+        ``smove_failed`` / ``wrongtype`` writing nothing. The
+        write watermark advances from the reply's index, like
+        any other write."""
+        return self._write({"type": "client", "op": "smove",
+                            "key": source,
+                            "destination": destination,
+                            "member": member})
+
     def srandmember(self, key: str,
                     count: int | None = None) -> dict:
         """Draw random member(s) of the set at ``key`` without
@@ -5048,6 +5073,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     string fields, ``sadd`` / ``srem`` a string key and a
     non-empty list of at most 1000 string members, ``spop`` a
     string key plus an optional non-negative integer ``count``,
+    ``smove`` a string source key plus a string ``destination``
+    and a string ``member`` (the destination may be the source
+    itself),
     ``setex`` a
     string key and
     value plus an integer ``seconds`` from 1 to 1000000 — the
@@ -5088,7 +5116,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel", "sadd", "srem", "spop",
+                    "hset", "hdel", "sadd", "srem", "spop", "smove",
                     "sinterstore",
                     "sunionstore", "sdiffstore",
                     "lpush", "rpush", "lpop", "rpop",
@@ -5113,7 +5141,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, sadd, srem, spop, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5513,6 +5541,26 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                        "be a non-negative integer"}
             msg["count"] = count
 
+    if name == "smove":
+        # ``destination`` and ``member`` ride along with a
+        # pipelined smove, validated here so a malformed one
+        # never goes on the wire: both strings — the same
+        # shapes the server enforces. The destination may be
+        # the source itself, unlike a rename/copy newkey.
+        destination = op.get("destination")
+        if not isinstance(destination, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline smove needs a "
+                                   "string destination"}
+        member = op.get("member")
+        if not isinstance(member, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline smove needs a "
+                                   "string member"}
+        msg["destination"] = destination
+        msg["member"] = member
     if name == "lrem":
         # ``count`` (any-sign integer) and ``element`` (string)
         # ride along with a pipelined lrem, validated here so
@@ -8747,6 +8795,28 @@ def spop(node_addr: tuple[str, int], key: str,
     return request(node_addr, msg, timeout=timeout)
 
 
+def smove(node_addr: tuple[str, int], source: str,
+          destination: str, member: str,
+          timeout: float = 12.0) -> dict:
+    """Move ``member`` from the set at ``source`` to the set
+    at ``destination``, following leader redirects like
+    ``request`` — Redis SMOVE. One request appends the smove
+    entry, so whether the member moves is decided at the
+    entry's position in the log: the reply carries ``smove``
+    — 1 when the member was in the source (and now is in the
+    destination, created if it did not exist), 0 when the
+    source does not exist or does not hold the member — or
+    ``smove_failed`` / ``wrongtype`` when the source, or (with
+    the member present) the destination, is not a set.
+    Moving within one key answers 1 and changes nothing;
+    removing the source's last member deletes the source."""
+    return request(node_addr, {"type": "client", "op": "smove",
+                               "key": source,
+                               "destination": destination,
+                               "member": member},
+                   timeout=timeout)
+
+
 def srandmember(node_addr: tuple[str, int], key: str,
                 count: int | None = None,
                 timeout: float = 12.0) -> dict:
@@ -11530,6 +11600,22 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_spop.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_smove = sub.add_parser(
+        "smove",
+        help="move member from the set at source to the set "
+             "at destination and print 1 when it moved, 0 "
+             "when the source does not hold it; removing the "
+             "source's last member deletes the source")
+    p_smove.add_argument("key", help="source key")
+    p_smove.add_argument("destination", help="destination key")
+    p_smove.add_argument("member")
+    p_smove.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_smove.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_srandmember = sub.add_parser(
         "srandmember",
         help="print a random member of the set at key without "
@@ -12511,7 +12597,7 @@ def main(argv: list[str] | None = None) -> int:
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "sadd", "smembers", "srem", "scard",
-              "sismember", "spop", "srandmember",
+              "sismember", "spop", "srandmember", "smove",
               "sinterstore", "sunionstore",
               "sdiffstore",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
@@ -12888,6 +12974,9 @@ def main(argv: list[str] | None = None) -> int:
         msg["members"] = args.members
     if op == "sismember":
         msg["member"] = args.member
+    if op == "smove":
+        msg["destination"] = args.destination
+        msg["member"] = args.member
     if op in ("lpop", "rpop", "spop",
               "srandmember") and args.count is not None:
         msg["count"] = args.count
@@ -13082,7 +13171,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
-              "srem", "spop", "sinterstore", "sunionstore", "sdiffstore",
+              "srem", "spop", "smove", "sinterstore", "sunionstore", "sdiffstore",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -13319,6 +13408,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(popped))
             else:
                 print(popped if popped is not None else "(nil)")
+        elif op == "smove":
+            print(resp.get("smove"))
         elif op == "srandmember":
             if "members" in resp:
                 print(json.dumps(resp.get("members")))

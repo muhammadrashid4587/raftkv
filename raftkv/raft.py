@@ -1703,7 +1703,7 @@ class RaftNode:
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
                 # zunionstore, zinterstore, zrangestore, zdiffstore,
-                # sinterstore, sunionstore, sdiffstore, spop,
+                # sinterstore, sunionstore, sdiffstore, spop, smove,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -2028,6 +2028,40 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+                elif (op == "smove" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("smove") == 1
+                        and entry["command"]["destination"]
+                        != entry["command"]["key"]):
+                    # A smove that moved a member fires both
+                    # halves at this entry's index, destination
+                    # first — a ``set`` with the new blob, but
+                    # only when the destination actually gained
+                    # the member (``added``; already holding it
+                    # changed nothing there, like a sadd that
+                    # added nothing) — then the source: a
+                    # ``del`` when its last member went, a
+                    # ``set`` with the new blob while members
+                    # remain. Destination first, like a rename,
+                    # so a prefix watcher never sees the member
+                    # nowhere. A move within one key, an absent
+                    # member, and a failed smove changed nothing
+                    # and fire nothing.
+                    if result.get("added"):
+                        self.watch.notify(
+                            entry["command"]["destination"],
+                            self.sm.get(
+                                entry["command"]["destination"]),
+                            "set", index=self.last_applied)
+                    if result.get("deleted"):
+                        self.watch.notify(
+                            entry["command"]["key"], None, "del",
+                            index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set", index=self.last_applied)
                 elif (op in ("lpush", "rpush")
                         and result is not None
                         and result.get("status") == "ok"):
@@ -2561,7 +2595,8 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "sadd", "srem", "spop", "sinterstore",
+                           "sadd", "srem", "spop", "smove",
+                           "sinterstore",
                            "sunionstore", "sdiffstore",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
@@ -2678,7 +2713,7 @@ class RaftNode:
         count of members in the stored set, or wrongtype for a
         zrangestore / zdiffstore / sinterstore / sunionstore /
         sdiffstore; the member(s) popped, or wrongtype for a
-        spop; the entry
+        spop; 1 or 0, or wrongtype, for a smove; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3940,7 +3975,7 @@ class RaftNode:
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
                       "sadd", "smembers", "srem", "scard",
-                      "sismember", "spop", "srandmember",
+                      "sismember", "spop", "srandmember", "smove",
                       "sinterstore", "sunionstore",
                       "sdiffstore",
                       "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
@@ -3985,7 +4020,7 @@ class RaftNode:
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "sadd/smembers/srem/scard/"
-                             "sismember/spop/srandmember/"
+                             "sismember/spop/srandmember/smove/"
                              "sinterstore/sunionstore/"
                              "sdiffstore/"
                              "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
@@ -5913,6 +5948,27 @@ class RaftNode:
                                      "non-negative integer"}
                 command["count"] = count
             command["seed"] = random.getrandbits(64)
+        if op == "smove":
+            # Move one member between sets: ``destination`` and
+            # ``member`` must be strings (an empty member names
+            # a real member, like a sismember's). Naming the
+            # source itself is allowed — Redis answers 1 for a
+            # member that is there — unlike a rename. Whether
+            # either key holds a set, and whether the member is
+            # present, is decided at apply time, like a CAS.
+            destination = msg.get("destination")
+            if not isinstance(destination, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "smove destination must be a "
+                                 "string"}
+            member = msg.get("member")
+            if not isinstance(member, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "smove member must be a string"}
+            command["destination"] = destination
+            command["member"] = member
         if op in ("sinterstore", "sunionstore", "sdiffstore"):
             # Store set algebra at the destination (this
             # message's key): the sources must be a non-empty
