@@ -4907,6 +4907,59 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def expiretime(self, key: str) -> dict:
+        """Ask when ``key`` dies, as an absolute Unix time in
+        seconds (v0.142.0): the reply carries ``expiretime`` —
+        Redis EXPIRETIME's convention (-2 the key does not
+        exist, -1 it exists with no wall-clock deadline,
+        otherwise the whole seconds of its wall deadline) —
+        plus ``wall_deadline``, the exact deadline or None,
+        and ``deadline``, the key's log-entry deadline index
+        or None. The last field keeps the -1 honest: a key
+        expiring by log position has no Unix time to report,
+        so it answers -1 and still names the index at which
+        it is purged. It rides the same ReadIndex path as
+        ``get``, carrying the session watermark and advancing
+        the read watermark from the reply's ``read_index``
+        exactly like ``ttl``."""
+        return self._expiretime_read("expiretime", key)
+
+    def pexpiretime(self, key: str) -> dict:
+        """Ask when ``key`` dies, as an absolute Unix time in
+        milliseconds (v0.142.0): the reply carries
+        ``pexpiretime`` — Redis PEXPIRETIME's convention (-2
+        the key does not exist, -1 it exists with no
+        wall-clock deadline, otherwise its wall deadline in
+        milliseconds) — plus the exact ``wall_deadline`` and
+        the log-entry ``deadline``, exactly as ``expiretime``
+        reports them. Same ReadIndex path and session
+        watermark as ``expiretime``."""
+        return self._expiretime_read("pexpiretime", key)
+
+    def _expiretime_read(self, op: str, key: str) -> dict:
+        """The read shared by ``expiretime`` and
+        ``pexpiretime``: one ReadIndex request carrying the
+        session watermark, advancing the read watermark from
+        the reply's ``read_index``."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": op, "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def mget(self, keys: list[str]) -> dict:
         """Read many keys with one ``mget`` RPC: one leadership
         confirmation and one apply wait for the whole batch, and the
@@ -6939,6 +6992,46 @@ def ttl(node_addr: tuple[str, int], key: str,
     ``deadline``, the absolute log index at which the key is
     purged, or None without one)."""
     return request(node_addr, {"type": "client", "op": "ttl",
+                               "key": key}, timeout=timeout)
+
+
+def expiretime(node_addr: tuple[str, int], key: str,
+               timeout: float = 12.0) -> dict:
+    """Ask when ``key`` dies, as an absolute Unix time in
+    seconds (v0.142.0), following leader redirects like
+    ``request``.
+
+    One request serves the query through the leader's
+    ReadIndex path, so the answer reflects the committed
+    state as of one read index. The reply is the plain
+    ``expiretime`` response (``status`` ``ok`` with
+    ``expiretime`` — Redis EXPIRETIME's convention: -2 the
+    key does not exist, -1 it exists with no wall-clock
+    deadline, otherwise the whole seconds of its wall
+    deadline — plus ``wall_deadline``, the exact deadline or
+    None, and ``deadline``, the key's log-entry deadline
+    index or None, so a log-entry key's -1 still names its
+    purge index)."""
+    return request(node_addr, {"type": "client",
+                               "op": "expiretime",
+                               "key": key}, timeout=timeout)
+
+
+def pexpiretime(node_addr: tuple[str, int], key: str,
+                timeout: float = 12.0) -> dict:
+    """Ask when ``key`` dies, as an absolute Unix time in
+    milliseconds (v0.142.0), following leader redirects like
+    ``request``.
+
+    The reply is the plain ``pexpiretime`` response
+    (``status`` ``ok`` with ``pexpiretime`` — Redis
+    PEXPIRETIME's convention: -2 the key does not exist, -1
+    it exists with no wall-clock deadline, otherwise its
+    wall deadline in milliseconds — plus the exact
+    ``wall_deadline`` and the log-entry ``deadline``, exactly
+    as ``expiretime`` reports them)."""
+    return request(node_addr, {"type": "client",
+                               "op": "pexpiretime",
                                "key": key}, timeout=timeout)
 
 
@@ -10678,6 +10771,21 @@ def main(argv: list[str] | None = None) -> int:
              "prints the remaining entries (-2 the key does not "
              "exist, -1 it exists with no deadline)")
     p_ttl.add_argument("key")
+    p_expiretime = sub.add_parser(
+        "expiretime",
+        help="when this key dies, as an absolute Unix time in "
+             "seconds, Redis EXPIRETIME: prints the deadline "
+             "(-2 the key does not exist, -1 it exists with no "
+             "wall-clock deadline — a key expiring by log "
+             "position has no Unix time to print)")
+    p_expiretime.add_argument("key")
+    p_pexpiretime = sub.add_parser(
+        "pexpiretime",
+        help="when this key dies, as an absolute Unix time in "
+             "milliseconds, Redis PEXPIRETIME: prints the "
+             "deadline (-2 the key does not exist, -1 it "
+             "exists with no wall-clock deadline)")
+    p_pexpiretime.add_argument("key")
     p_expire = sub.add_parser(
         "expire",
         help="set a deadline on an existing key: prints 1 when the "
@@ -12890,7 +12998,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(resp))
         return 0
     msg: dict = {"type": "client", "op": op}
-    if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
+    if op in ("set", "get", "del", "cas", "ttl", "expiretime",
+              "pexpiretime", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type", "object",
               "getdel", "rename", "renamenx", "copy", "dump", "sort",
@@ -13539,6 +13648,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("value") if resp.get("value") is not None else "(nil)")
         elif op == "ttl":
             print(resp.get("ttl"))
+        elif op in ("expiretime", "pexpiretime"):
+            print(resp.get(op))
         elif op == "expire":
             print(resp.get("expire"))
         elif op == "expireat":

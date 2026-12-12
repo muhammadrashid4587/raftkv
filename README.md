@@ -7296,8 +7296,48 @@ entries left in `log.jsonl` are dropped by their index on reload.
   SORT_RO to be the permitted spelling under — the
   guarantee is in the command itself, not in a permission
   system around it.
-  The roadmap is exhausted again, so the next real thing is a
-  new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: EXPIRETIME / PEXPIRETIME,
-  reporting a key's absolute deadline, which here has to be
-  honest about log-entry versus wall-clock deadlines.
+  Since v0.142.0 EXPIRETIME / PEXPIRETIME are here: `expiretime key`
+  / `pexpiretime key` (`Session.expiretime(key)` /
+  `Session.pexpiretime(key)`, `client.expiretime(addr, key)` /
+  `client.pexpiretime(addr, key)`, both spellings on the CLI
+  printing the bare answer, and `KVStore.expiretime(...)` /
+  `KVStore.pexpiretime(...)` at the store) report when a key dies as
+  an absolute Unix time — seconds / milliseconds, Redis EXPIRETIME /
+  PEXPIRETIME: -2 the key does not exist, -1 it exists with no wall-
+  clock deadline, otherwise its wall deadline (whole seconds,
+  fraction dropped, for EXPIRETIME; rounded to the nearest
+  millisecond for PEXPIRETIME, since the stored deadline is float
+  seconds). They ride the same ReadIndex/lease path as `ttl` —
+  session watermark, stale follower-lease reads included — note no
+  access, are never pipeline ops, and never append a log entry; a
+  hand-built log command naming either is an unknown op. The honest
+  part is the second deadline kind: a key expiring by log position
+  has no Unix time to report, and inventing one from the clock would
+  promise a moment the log may reach much sooner or later, so it
+  answers -1 for the wall side while the reply still names its purge
+  index in `deadline`, beside `wall_deadline`, the exact wall
+  deadline or None — the same dual reporting the TTL query does, so
+  -1 here means "no wall-clock deadline", not Redis's "no expiry at
+  all", and `deadline` is how a caller tells the two apart. Landing
+  it also closed the one gap in the at-most-one-kind-of-TTL rule:
+  `expire` set a log deadline without dropping a wall one (and
+  `getex`'s log options and PERSIST did the same), so such a key
+  died at whichever came first while each query reported only its
+  own side; now setting either kind drops the other, and PERSIST
+  clears whichever is recorded. `tests/test_expiretime.py` proves
+  it: store-level -2/-1/deadline in both units, a log key answering
+  -1 with its index, deadline-kind transitions (expire, expireat,
+  plain set, getex options and PERSIST), expired/deleted keys at -2,
+  unknown-op log commands, and cluster answers for wall (seconds and
+  millisecond), log-entry, plain, and missing keys logging nothing
+  and firing no watch event, no access noted, session read-your-
+  writes for both kinds, pipeline refusal beside a running op,
+  module forms, follower redirect and stale follower-lease reads,
+  and CLI end to end. The honest limit: EXPIRETIME cannot name a
+  log-entry key's death in Unix time at all — that is the price of a
+  deadline every replica agrees on without a clock — so a caller
+  that needs a wall moment must set a wall deadline. The roadmap is
+  exhausted again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the next run —
+  candidate: PTTL, the remaining wall-clock milliseconds, with the
+  same honest dual reporting of the log-entry side.

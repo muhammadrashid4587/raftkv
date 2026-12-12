@@ -1963,6 +1963,14 @@ class KVStore:
                         "expire": 0}
             deadline = index + ttl
             self._expiry[key] = deadline
+            # Like a set with a TTL, this drops any wall-clock
+            # deadline the key had (v0.142.0): a key holds at
+            # most one kind of TTL, and expireat already drops
+            # the log side the same way — expire was the one
+            # path that left both recorded, so the key died at
+            # whichever came first while each query reported
+            # only its own side.
+            self._wall_expiry.pop(key, None)
             return {"type": "client_response", "status": "ok",
                     "expire": 1, "deadline": deadline}
         elif op in ("expireat", "pexpireat"):
@@ -2592,7 +2600,11 @@ class KVStore:
                         "value": None, "getex": 0}
             value = self._data[key]
             if command.get("persist"):
+                # PERSIST clears the deadline, whichever kind
+                # it is (v0.142.0): clearing only the log side
+                # left a wall deadline still counting down.
                 self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
                 return {"type": "client_response", "status": "ok",
                         "value": value, "getex": 1, "deadline": None}
             deadline = None
@@ -2627,6 +2639,10 @@ class KVStore:
                     return {"type": "client_response", "status": "ok",
                             "value": None, "getex": 0, "deleted": True}
                 self._expiry[key] = deadline
+                # A log-entry deadline replaces a wall-clock
+                # one (v0.142.0), like expire: at most one
+                # kind of TTL per key.
+                self._wall_expiry.pop(key, None)
             return {"type": "client_response", "status": "ok",
                     "value": value, "getex": 1,
                     "deadline": self._expiry.get(key)}
@@ -6715,6 +6731,59 @@ class KVStore:
         if deadline is None:
             return -1, None
         return deadline - index, deadline
+
+    def expiretime(self, key: str) -> tuple[int, float | None,
+                                            int | None]:
+        """The absolute wall-clock deadline of ``key`` in Unix
+        seconds — Redis EXPIRETIME: -2 when the key does not
+        exist, -1 when it exists with no wall-clock deadline,
+        otherwise the whole seconds of the deadline (its
+        fractional part dropped, as Redis reports the seconds
+        of a millisecond deadline). The second value is the
+        exact wall deadline itself, or None without one; the
+        third is the key's log-entry deadline index, or None
+        without one. That third value is what keeps the -1
+        honest here: a key expiring by log position has no
+        Unix time to report — inventing one from the clock
+        would promise a moment the log may reach much sooner
+        or later — so it answers -1 for the wall side and
+        still names its log deadline, the same dual reporting
+        ``ttl`` does. A key holds at most one kind of deadline,
+        so at most one of the two is ever set. Pure read: no
+        log entry, no state change, no access noted."""
+        return self._expiretime(key, milliseconds=False)
+
+    def pexpiretime(self, key: str) -> tuple[int, float | None,
+                                             int | None]:
+        """The absolute wall-clock deadline of ``key`` in Unix
+        milliseconds — Redis PEXPIRETIME: -2 when the key does
+        not exist, -1 when it exists with no wall-clock
+        deadline, otherwise the deadline in milliseconds
+        (rounded to the nearest millisecond, since the stored
+        deadline is float seconds). The second and third
+        values are the exact wall deadline and the log-entry
+        deadline index, exactly as ``expiretime`` reports
+        them, so a log-entry key answers -1 here too while
+        still naming the index at which it is purged. Pure
+        read: no log entry, no state change, no access
+        noted."""
+        return self._expiretime(key, milliseconds=True)
+
+    def _expiretime(self, key: str,
+                    milliseconds: bool) -> tuple[int, float | None,
+                                                  int | None]:
+        """The shared body of ``expiretime`` / ``pexpiretime``:
+        the -2/-1 convention and the dual deadline reporting,
+        differing only in the unit of the first value."""
+        if key not in self._data:
+            return -2, None, None
+        wall_deadline = self._wall_expiry.get(key)
+        deadline = self._expiry.get(key)
+        if wall_deadline is None:
+            return -1, None, deadline
+        if milliseconds:
+            return round(wall_deadline * 1000), wall_deadline, deadline
+        return int(wall_deadline), wall_deadline, deadline
 
     def get(self, key: str) -> str | None:
         return self._data.get(key)
