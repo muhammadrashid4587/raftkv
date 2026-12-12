@@ -9578,7 +9578,7 @@ class RaftNode:
         # in the block wait measures from the same top.
         _xread_resolved: list[list[str] | None] = [None]
 
-        def _values() -> dict:
+        def _values_payload() -> dict:
             """The read payload, from the applied state machine
             (lock held at every call site): ``value`` for one key,
             ``values`` aligned with ``keys`` for a multi-get — None
@@ -10472,16 +10472,71 @@ class RaftNode:
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if keys is not None:
-                # A served GET/MGET notes the access in this
-                # node's local access metadata (OBJECT
-                # IDLETIME/FREQ), like Redis's lookupKeyRead;
-                # a miss notes nothing. Other typed reads do
-                # not note access yet.
-                for k in keys:
-                    self.sm.note_access(k)
                 return {"values": [self.sm.get(k) for k in keys]}
-            self.sm.note_access(key)
             return {"value": self.sm.get(key)}
+
+        # Access noting for OBJECT IDLETIME/FREQ (v0.138.0):
+        # every served read that names a key notes that key
+        # once in this node's local access metadata, like
+        # Redis's lookupKeyRead — GET/MGET (since v0.136.0)
+        # and now every typed read too (HGET, LRANGE,
+        # ZRANGE, XREAD, ...), so a key read only through
+        # its type's commands no longer idles from its last
+        # write. The notouch queries note nothing: OBJECT
+        # itself, TYPE, EXISTS, TTL, and SCAN (enumerating
+        # the keyspace is not reading each key in it);
+        # TOUCH notes inside the store, so it is excluded
+        # here or it would count twice. A read that answers
+        # an error (wrongtype, bad bound) notes nothing —
+        # the lookup failed to serve a value — and a miss
+        # notes nothing, since note_access records only
+        # present keys. Multi-key reads note every named
+        # key, duplicates included, like MGET/TOUCH. SORT
+        # notes its source key only: the BY/GET pattern
+        # target keys are looked up per member inside the
+        # store and are not named by the request, so they
+        # do not note. Noting happens once per served
+        # request, on the first payload: a blocking XREAD
+        # re-reads while it waits, and those re-reads are
+        # one logical read, not several accesses.
+        _access_noted = [False]
+
+        def _values() -> dict:
+            payload = _values_payload()
+            if (_access_noted[0]
+                    or payload.get("status") == "error"):
+                return payload
+            _access_noted[0] = True
+            named: list = []
+            for candidate in (
+                    key, strlen_key, dump_key, sort_key,
+                    getrange_key, getbit_key, bitcount_key,
+                    pfcount_key, geodist_key,
+                    lrange_key, llen_key, lindex_key, lpos_key,
+                    smembers_key, scard_key, sismember_key,
+                    srandmember_key,
+                    hget_key, hgetall_key, hlen_key,
+                    hexists_key, hkeys_key, hvals_key,
+                    hmget_key, hscan_key,
+                    zrange_key, zscore_key, zcard_key,
+                    zrevrange_key, zrank_key, zrevrank_key,
+                    zrangebyscore_key, zrevrangebyscore_key,
+                    zcount_key, zmscore_key, zrangebylex_key,
+                    zrevrangebylex_key, zlexcount_key,
+                    zrandmember_key, zscan_key,
+                    xlen_key, xrange_key, xrevrange_key,
+                    xpending_key, xpending_entries_key,
+                    xinfo_key):
+                if candidate is not None:
+                    named.append(candidate)
+            for group in (keys, set_algebra_keys, zdiff_keys,
+                          zcombine_keys, zintercard_keys,
+                          xread_keys):
+                if group is not None:
+                    named.extend(group)
+            for named_key in named:
+                self.sm.note_access(named_key)
+            return payload
 
         with self.lock:
             if self.role != "leader":

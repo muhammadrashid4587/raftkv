@@ -1,5 +1,6 @@
-"""Tests for raftkv OBJECT IDLETIME/FREQ (v0.136.0) and
-OBJECT ENCODING (v0.137.0).
+"""Tests for raftkv OBJECT IDLETIME/FREQ (v0.136.0),
+OBJECT ENCODING (v0.137.0), and typed-read access noting
+(v0.138.0).
 
 ``object idletime key`` answers whole seconds since the
 serving node last noted an access to the key and ``object
@@ -7,9 +8,9 @@ freq key`` its LFU logarithmic counter — Redis OBJECT
 IDLETIME / FREQ, None (Redis's nil) for a missing key. The
 tracking underneath is local access metadata, never
 replicated and never in a snapshot, like Redis's LRU/LFU
-clock: writes a node applies note access, GET/MGET and
-TOUCH reads it serves note access, the OBJECT query itself
-does not, and a snapshot install restamps every key. Both
+clock: writes a node applies note access, reads it serves
+note access (GET/MGET, TOUCH, and every typed read), the
+OBJECT query itself does not, and a snapshot install restamps every key. Both
 halves are tracked at once and both queries always answer,
 where Redis gates each on the eviction policy — this store
 has no maxmemory policy. The counter starts at 5, grows
@@ -293,6 +294,120 @@ class TestObjectCluster(unittest.TestCase):
             resp = object_query(cluster.addrs[follower],
                                 "FREQ", "a")
             self.assertGreaterEqual(resp.get("freq"), 6, resp)
+        finally:
+            cluster.stop_all()
+
+    def test_typed_reads_note_access(self):
+        # v0.138.0: a served typed read notes access on the
+        # serving node, like GET/MGET already did — the
+        # first access after creation raises the counter
+        # 5 -> 6 with probability 1, so each read below
+        # gets a fresh key and a deterministic answer.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+
+            def freq(key, at=None, **extra):
+                resp = object_query(at or addr, "FREQ", key,
+                                    **extra)
+                return resp.get("freq")
+
+            cases = [
+                # (setup write, read op, key)
+                (("hset", {"key": "h",
+                           "pairs": [["f", "v"]]}),
+                 ("hget", {"key": "h", "field": "f"}), "h"),
+                (("lpush", {"key": "l", "elements": ["a"]}),
+                 ("lrange", {"key": "l", "start": 0,
+                             "stop": -1}), "l"),
+                (("sadd", {"key": "s", "members": ["a"]}),
+                 ("smembers", {"key": "s"}), "s"),
+                (("zadd", {"key": "z",
+                           "pairs": [["m", 1.0]]}),
+                 ("zrange", {"key": "z", "start": 0,
+                             "stop": -1}), "z"),
+                (("xadd", {"key": "x", "id": "1-0",
+                           "pairs": [["f", "v"]]}),
+                 ("xlen", {"key": "x"}), "x"),
+                (("set", {"key": "str", "value": "hello"}),
+                 ("strlen", {"key": "str"}), "str"),
+            ]
+            for (wop, wfields), (rop, rfields), key in cases:
+                resp = write(addr, wop, **wfields)
+                self.assertEqual(resp.get("status"), "ok",
+                                 resp)
+                self.assertEqual(freq(key), 5, key)
+                resp = write(addr, rop, **rfields)
+                self.assertEqual(resp.get("status"), "ok",
+                                 resp)
+                self.assertEqual(freq(key), 6, key)
+                resp = object_query(addr, "IDLETIME", key)
+                self.assertEqual(resp.get("idletime"), 0,
+                                 resp)
+            # A multi-key typed read notes every named key:
+            # SINTER over two fresh sets raises both.
+            write(addr, "sadd", key="s1", members=["a"])
+            write(addr, "sadd", key="s2", members=["a"])
+            resp = write(addr, "sinter", keys=["s1", "s2"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(freq("s1"), 6)
+            self.assertEqual(freq("s2"), 6)
+            # A wrongtype read answers an error and notes
+            # nothing; a miss notes nothing either.
+            write(addr, "set", key="plain", value="v")
+            resp = write(addr, "hget", key="plain",
+                         field="f")
+            self.assertEqual(resp.get("status"), "error",
+                             resp)
+            self.assertEqual(freq("plain"), 5)
+            resp = write(addr, "hget", key="ghost",
+                         field="f")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIsNone(freq("ghost"))
+            # The notouch queries note nothing: TYPE,
+            # EXISTS, TTL, and a keyspace scan leave the
+            # counter at its creation value.
+            write(addr, "set", key="meta", value="v")
+            for op, fields in (
+                    ("type", {"key": "meta"}),
+                    ("exists", {"keys": ["meta"]}),
+                    ("ttl", {"key": "meta"}),
+                    ("keys", {})):
+                resp = write(addr, op, **fields)
+                self.assertEqual(resp.get("status"), "ok",
+                                 resp)
+            self.assertEqual(freq("meta"), 5)
+            # A stale typed read notes on the follower that
+            # served it, not the leader: the follower's
+            # counter rises while the leader's stays put.
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            write(addr, "hset", key="fh",
+                  pairs=[["f", "v"]])
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = object_query(cluster.addrs[follower.id],
+                                    "FREQ", "fh",
+                                    stale_ok=True)
+                if (resp.get("freq") is not None
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("freq"), 5, resp)
+            resp = client_request(
+                cluster.addrs[follower.id],
+                {"type": "client", "op": "hget", "key": "fh",
+                 "field": "f", "stale_ok": True})
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("lease"), "follower",
+                             resp)
+            self.assertEqual(
+                freq("fh", at=cluster.addrs[follower.id],
+                     stale_ok=True), 6)
+            self.assertEqual(freq("fh"), 5)
         finally:
             cluster.stop_all()
 

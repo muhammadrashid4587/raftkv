@@ -829,7 +829,8 @@ class Session:
         """Ask how long ``key`` has been idle: the reply
         carries ``idletime`` — whole seconds since the
         serving node last noted an access (a write it
-        applied, a GET/MGET or TOUCH it served), or None
+        applied, or a read it served — GET/MGET, TOUCH,
+        or any typed read), or None
         when the key does not exist — Redis OBJECT IDLETIME.
         It rides the same ReadIndex path as ``get``, so it
         carries the same session watermark and advances the
@@ -7135,7 +7136,7 @@ def object_idletime(node_addr: tuple[str, int], key: str,
     committed state as of one read index, exactly as
     linearizable as a ``get``; the idle time itself is the
     serving node's local access clock (whole seconds since
-    it last noted a write, GET/MGET, or TOUCH for the key),
+    it last noted a write or a served read for the key),
     never replicated. The reply is the plain object
     response (``status`` ``ok`` with ``idletime`` — None
     when the key does not exist — plus the ``read_index`` /

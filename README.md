@@ -7094,8 +7094,9 @@ entries left in `log.jsonl` are dropped by their index on reload.
   this store has no maxmemory policy and still evicts
   nothing, so the counter is reporting metadata, not an
   eviction input; typed reads other than GET/MGET (HGET,
-  LRANGE, ...) do not note access yet, so a key read only
-  through them idles from its last write; and an overwrite
+  LRANGE, ...) did not note access yet, so a key read only
+  through them idled from its last write (closed in
+  v0.138.0, below); and an overwrite
   keeps the counter where Redis's fresh object would
   restart it at 5.
   Since v0.137.0 OBJECT also answers ENCODING:
@@ -7138,9 +7139,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   (listpack, hashtable, skiplist, int, embstr) will not
   find it — answering those names would describe a
   representation that is not here.
+  Since v0.138.0 every served read notes access, not just
+  GET/MGET and TOUCH: a typed read (HGET, LRANGE, ZRANGE,
+  SMEMBERS, XLEN, STRLEN, GEODIST, XREAD, and the rest of
+  the ReadIndex read forms) notes each key it names once
+  in the serving node's local access metadata, like
+  Redis's lookupKeyRead, so a key read only through its
+  type's commands no longer idles from its last write and
+  its OBJECT FREQ counter rises with typed reads exactly
+  as it does with GET. Multi-key reads (SINTER, ZDIFF,
+  XREAD, ...) note every named key, duplicates included,
+  like MGET. The notouch queries still note nothing —
+  OBJECT itself, TYPE, EXISTS, TTL, and the keyspace scan
+  (enumerating keys is not reading each one) — and neither
+  does a read that answers an error (a wrongtype HGET
+  leaves the counter where it was) or a miss. Noting is
+  once per served request: a blocking XREAD re-reads while
+  it waits, and those re-reads are one logical read, not
+  several accesses. A stale typed read notes on the
+  follower that served it, not the leader, the same
+  locality a stale GET already had. `tests/test_object.py`
+  proves it: hash/list/set/zset/stream/string typed reads
+  each raising a fresh key 5 to 6 and restarting idleness,
+  a multi-key SINTER raising both sources, wrongtype and
+  miss noting nothing, TYPE/EXISTS/TTL/scan noting
+  nothing, and a stale follower HGET raising only the
+  follower's counter. The honest limit: SORT notes its
+  source key only — the BY/GET pattern target keys are
+  looked up per member inside the store and are not named
+  by the request, so they do not note.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: noting access on the typed
-  reads (HGET/LRANGE/ZRANGE/...) so OBJECT IDLETIME covers
-  every read path, or OBJECT REFCOUNT beside
-  IDLETIME/FREQ/ENCODING.
+  by the next run — candidate: OBJECT REFCOUNT beside
+  IDLETIME/FREQ/ENCODING, or noting SORT's BY/GET pattern
+  target keys.

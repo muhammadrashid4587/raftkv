@@ -9391,11 +9391,13 @@ class KVStore:
         notouch), so asking twice a second apart answers
         one more, not 0. The clock is this node's monotonic
         clock and the accesses are the ones this node noted
-        — writes it applied, GET/MGET and TOUCH reads it
-        served — so two nodes can honestly disagree, the
-        way Redis replicas do; other typed reads (HGET,
-        LRANGE, ...) do not note access yet, so a key read
-        only through them idles from its last write here.
+        — writes it applied and reads it served (GET/MGET,
+        TOUCH, and since v0.138.0 every typed read: HGET,
+        LRANGE, ZRANGE, XREAD, ...) — so two nodes can
+        honestly disagree, the way Redis replicas do. The
+        notouch queries (OBJECT itself, TYPE, EXISTS, TTL,
+        SCAN) note nothing, and neither does a read that
+        answers an error or misses.
         Redis refuses IDLETIME under an LFU eviction policy
         (its metadata bits hold the counter instead); this
         store tracks both halves and has no policy, so it
