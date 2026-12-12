@@ -767,7 +767,8 @@ class Session:
     def type(self, key: str) -> dict:
         """Ask the type of the value at ``key``: the reply
         carries ``key_type`` — "none" when the key does not
-        exist, else "string" / "hash" / "list" / "zset" / "stream", a
+        exist, else "string" / "hash" / "list" / "set" / "zset" /
+        "stream", a
         geo set answering "zset" and a HyperLogLog "string"
         exactly as Redis TYPE answers (the field is
         ``key_type``, not ``type``: ``type`` names the frame
@@ -832,8 +833,8 @@ class Session:
              get: list[str] | None = None,
              desc: bool = False, alpha: bool = False,
              store: str | None = None) -> dict:
-        """Order the elements of the list / members of the
-        sorted set at ``key``: Redis SORT (a geo set sorts by
+        """Order the elements of the list / members of the set
+        or sorted set at ``key``: Redis SORT (a geo set sorts by
         its members, as TYPE calls it a zset; a list keeps
         its duplicates). Without ``store`` the reply carries
         ``members`` — the flat ordered list. By default
@@ -2741,6 +2742,50 @@ class Session:
             min_index = self.last_write_index
             term = self.last_write_term
         msg: dict = {"type": "client", "op": "llen", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def sadd(self, key: str, members: list[str]) -> dict:
+        """Add ``members`` to the set at ``key``, Redis SADD:
+        the reply carries ``sadd`` — how many members were not
+        already present (a repeat in one call counts once). A
+        missing key is created. The outcome is decided at
+        apply time, so a retry with the same session id
+        returns the first attempt's count, and a successful
+        add keeps the key's TTL deadline, like an hset. A
+        non-set value fails with ``sadd_failed`` / ``wrongtype``.
+        The write watermark advances from the reply's index,
+        like any other write."""
+        return self._write({"type": "client", "op": "sadd",
+                            "key": key,
+                            "members": list(members)})
+
+    def smembers(self, key: str) -> dict:
+        """Ask for every member of the set at ``key``, sorted,
+        Redis SMEMBERS: the reply carries ``members`` — an
+        empty list when the key does not exist, and a client
+        error when it holds anything but a set. It rides the
+        same ReadIndex path as ``get``, so it carries the same
+        session watermark and advances the read watermark from
+        ``read_index``: a query after your own sadd shows the
+        members that sadd added."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "smembers",
+                     "key": key,
                      "client_id": self.client_id,
                      "min_commit_index": min_index,
                      "session_term": term}
@@ -4782,7 +4827,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``hset`` a string key and a
     non-empty list of at most 1000 [field, value] string pairs,
     ``hdel`` a string key and a non-empty list of at most 1000
-    string fields, ``setex`` a string key and
+    string fields, ``sadd`` a string key and a non-empty list
+    of at most 1000 string members, ``setex`` a string key and
     value plus an integer ``seconds`` from 1 to 1000000 — the
     wall-clock TTL, whose absolute deadline the leader fixes at
     log time — ``expireat`` a string key and a positive integer
@@ -4819,7 +4865,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel", "lpush", "rpush", "lpop", "rpop",
+                    "hset", "hdel", "sadd", "lpush", "rpush", "lpop", "rpop",
                     "lrem", "lset", "ltrim", "linsert",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
@@ -4841,7 +4887,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5212,6 +5258,20 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} elements must be "
                                    "a list of 1 to 1000 strings"}
         msg["elements"] = list(elements)
+    if name == "sadd":
+        # ``members`` rides along with a pipelined sadd,
+        # validated here so a malformed one never goes on the
+        # wire: a non-empty list of at most 1000 strings — the
+        # same shape the server enforces.
+        members = op.get("members")
+        if (not isinstance(members, list) or not members
+                or len(members) > 1000
+                or any(not isinstance(m, str) for m in members)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline sadd members must be "
+                                   "a list of 1 to 1000 strings"}
+        msg["members"] = list(members)
     if name in ("lpop", "rpop"):
         # The optional ``count`` rides along with a pipelined
         # pop, validated here so a malformed one never goes on
@@ -6709,7 +6769,8 @@ def type(node_addr: tuple[str, int], key: str,
     one read index, exactly as linearizable as a ``get``.
     The reply is the plain type response (``status`` ``ok``
     with ``key_type`` — "none" when the key does not exist,
-    else "string" / "hash" / "list" / "zset" / "stream", a geo set
+    else "string" / "hash" / "list" / "set" / "zset" / "stream",
+    a geo set
     answering "zset" and a HyperLogLog "string" as Redis
     answers; the field is ``key_type`` because ``type``
     names the frame kind — plus the ``read_index`` /
@@ -8280,6 +8341,33 @@ def llen(node_addr: tuple[str, int], key: str,
     ``read_index`` / ``read_term`` it was measured at). A
     non-list value is a client error, not a count."""
     return request(node_addr, {"type": "client", "op": "llen",
+                               "key": key},
+                   timeout=timeout)
+
+
+def sadd(node_addr: tuple[str, int], key: str,
+         members: list[str], timeout: float = 12.0) -> dict:
+    """Add ``members`` to the set at ``key``, following leader
+    redirects like ``request`` — Redis SADD. The reply is the
+    plain sadd response (``status`` ``ok`` with ``sadd`` — how
+    many members were newly added — or ``sadd_failed`` /
+    ``wrongtype``). A missing key is created; at most 1000
+    members per call; a successful add keeps the TTL deadline."""
+    return request(node_addr, {"type": "client", "op": "sadd",
+                               "key": key,
+                               "members": list(members)},
+                   timeout=timeout)
+
+
+def smembers(node_addr: tuple[str, int], key: str,
+             timeout: float = 12.0) -> dict:
+    """Ask for every member of the set at ``key``, sorted,
+    following leader redirects like ``request`` — Redis
+    SMEMBERS. Served through the leader's ReadIndex path; the
+    reply carries ``members`` (empty for a missing key) plus
+    ``read_index`` / ``read_term``. A non-set value is a client
+    error, not a member list."""
+    return request(node_addr, {"type": "client", "op": "smembers",
                                "key": key},
                    timeout=timeout)
 
@@ -10948,6 +11036,25 @@ def main(argv: list[str] | None = None) -> int:
         help="print the number of elements in the list at key "
              "(0 when the key does not exist)")
     p_llen.add_argument("key")
+    p_sadd = sub.add_parser(
+        "sadd",
+        help="add members to the set at key and print how many "
+             "were newly added; a missing key is created")
+    p_sadd.add_argument("key")
+    p_sadd.add_argument("members", nargs="+",
+                        help="members to add (at most 1000)")
+    p_sadd.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_sadd.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_smembers = sub.add_parser(
+        "smembers",
+        help="print every member of the set at key, sorted, as "
+             "a JSON list ([] when the key does not exist)")
+    p_smembers.add_argument("key")
     p_rpop = sub.add_parser(
         "rpop",
         help="remove and print the tail element of the list at "
@@ -11916,6 +12023,7 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
+              "sadd", "smembers",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex", "lpos",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
@@ -12284,6 +12392,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("xinfo --full / --count are only for STREAM")
     if op in ("pfadd", "lpush", "rpush"):
         msg["elements"] = args.elements
+    if op == "sadd":
+        msg["members"] = args.members
     if op in ("lpop", "rpop") and args.count is not None:
         msg["count"] = args.count
     if op == "lindex":
@@ -12475,7 +12585,7 @@ def main(argv: list[str] | None = None) -> int:
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "sort", "restore", "getex", "setrange",
-              "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
+              "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -12696,6 +12806,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(popped if popped is not None else "(nil)")
         elif op == "llen":
             print(resp.get("llen"))
+        elif op == "sadd":
+            print(resp.get("sadd"))
+        elif op == "smembers":
+            print(json.dumps(resp.get("members")))
         elif op == "lindex":
             element = resp.get("lindex")
             print(element if element is not None else "(nil)")

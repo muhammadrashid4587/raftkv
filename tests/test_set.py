@@ -1,0 +1,267 @@
+"""Tests for raftkv sets: SADD / SMEMBERS (v0.130.0).
+
+``sadd key member [member ...]`` adds members to the set at
+the key and answers how many were not already present, Redis
+SADD; ``smembers key`` answers every member, sorted (Redis
+promises no order; sorted is deterministic), Redis SMEMBERS.
+A set rides in the keyspace as a marker-prefixed JSON blob of
+sorted unique members, like a list, so snapshots, TTL expiry,
+copy/rename, and DUMP/RESTORE treat it like any other key,
+TYPE answers "set", and SORT takes it as a source (nosort in
+member-name order). SADD is a log write decided at apply time
+(dedup, watch event only when a member was added, deadline
+kept); SMEMBERS rides the ReadIndex/lease path like a get.
+No SREM/SCARD/SISMEMBER yet.
+"""
+
+import subprocess
+import sys
+import time
+import unittest
+
+from harness import Cluster, client_request
+from raftkv.client import Session
+from raftkv.client import sadd as client_sadd
+from raftkv.client import smembers as client_smembers
+from raftkv.store import KVStore
+
+
+def write(addr, op, **fields):
+    msg = {"type": "client", "op": op}
+    msg.update(fields)
+    return client_request(addr, msg)
+
+
+class TestSetStore(unittest.TestCase):
+    def test_add_and_members(self):
+        store = KVStore()
+        self.assertEqual(store.smembers("nope"), [])
+        resp = store.apply({"op": "sadd", "key": "k",
+                            "members": ["b", "a", "b", ""]})
+        # A repeat in one call counts once; "" is a member.
+        self.assertEqual(resp.get("sadd"), 3, resp)
+        self.assertEqual(store.smembers("k"), ["", "a", "b"])
+        resp = store.apply({"op": "sadd", "key": "k",
+                            "members": ["a", "c"]})
+        self.assertEqual(resp.get("sadd"), 1, resp)
+        self.assertEqual(store.smembers("k"),
+                         ["", "a", "b", "c"])
+        # Adding only existing members changes nothing.
+        before = store.get("k")
+        resp = store.apply({"op": "sadd", "key": "k",
+                            "members": ["c", "a"]})
+        self.assertEqual(resp.get("sadd"), 0, resp)
+        self.assertEqual(store.get("k"), before)
+        self.assertEqual(store.key_type("k"), "set")
+        self.assertEqual(store.touch(["k"]), 1)
+        self.assertEqual(store.exists(["k", "k"]), 2)
+        # SORT takes a set source; nosort is member-name order.
+        self.assertEqual(store.sort("k", alpha=True),
+                         ["", "a", "b", "c"])
+        self.assertEqual(store.sort("k", by="nosort"),
+                         ["", "a", "b", "c"])
+        store.apply({"op": "sadd", "key": "n",
+                     "members": ["10", "2", "1"]})
+        self.assertEqual(store.sort("n"), ["1", "2", "10"])
+        self.assertEqual(store.sort("n", desc=True),
+                         ["10", "2", "1"])
+        # A set blob is not a string weight for BY/GET lookups.
+        store.apply({"op": "sadd", "key": "w",
+                     "members": ["5"]})
+        self.assertEqual(
+            store.sort("n", get=["w"]), [None, None, None])
+
+    def test_wrongtype_and_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "lpush", "key": "l",
+                     "elements": ["a"]})
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a"]})
+        for key in ("s", "l"):
+            resp = store.apply({"op": "sadd", "key": key,
+                                "members": ["x"]})
+            self.assertEqual(resp.get("status"), "sadd_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype",
+                             resp)
+            with self.assertRaises(TypeError):
+                store.smembers(key)
+        # A list op on a set is wrongtype too.
+        resp = store.apply({"op": "lpush", "key": "k",
+                            "elements": ["x"]})
+        self.assertEqual(resp.get("status"), "lpush_failed",
+                         resp)
+        # Failed adds wrote nothing.
+        self.assertEqual(store.get("s"), "v")
+        self.assertEqual(store.smembers("k"), ["a"])
+        for bad in ([], ["a", 1], "a", None):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "sadd", "key": "k",
+                             "members": bad})
+
+    def test_deadline_kept_and_expiry(self):
+        store = KVStore()
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a"]}, index=1)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=2)
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["b"]}, index=3)
+        self.assertEqual(store.smembers("k"), ["a", "b"])
+        store.expire_up_to(7)
+        self.assertEqual(store.smembers("k"), [])
+        self.assertEqual(store.key_type("k"), "none")
+
+
+class TestSetCluster(unittest.TestCase):
+    def test_add_members_watch_dedup_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("k", events.append)
+            resp = write(addr, "sadd", key="k",
+                         members=["b", "a", "b"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("sadd"), 2, resp)
+            resp = write(addr, "smembers", key="k")
+            self.assertEqual(resp.get("members"), ["a", "b"],
+                             resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            resp = write(addr, "type", key="k")
+            self.assertEqual(resp.get("key_type"), "set", resp)
+            # No-new-member add answers 0.
+            resp = write(addr, "sadd", key="k", members=["a"])
+            self.assertEqual(resp.get("sadd"), 0, resp)
+            # SORT over the set, read and STORE forms.
+            write(addr, "sadd", key="n",
+                  members=["10", "2", "1"])
+            resp = write(addr, "sort", key="n")
+            self.assertEqual(resp.get("members"),
+                             ["1", "2", "10"], resp)
+            resp = write(addr, "sort", key="n", store="out")
+            self.assertEqual(resp.get("sort"), 3, resp)
+            resp = write(addr, "lrange", key="out", start=0,
+                         stop=-1)
+            self.assertEqual(resp.get("elements"),
+                             ["1", "2", "10"], resp)
+            # Wrongtype both ways.
+            write(addr, "set", key="s", value="v")
+            resp = write(addr, "sadd", key="s", members=["x"])
+            self.assertEqual(resp.get("status"), "sadd_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype",
+                             resp)
+            resp = write(addr, "smembers", key="s")
+            self.assertEqual(resp.get("status"), "error", resp)
+            # Bad args are client errors, nothing logged.
+            for bad in ([], ["a"] * 1001, [1], "a", None):
+                resp = write(addr, "sadd", key="k", members=bad)
+                self.assertEqual(resp.get("status"), "error",
+                                 resp)
+            # Dedup: a retry returns the first count.
+            first = write(addr, "sadd", key="k",
+                          members=["c"], client_id="adder",
+                          request_id="1")
+            retry = write(addr, "sadd", key="k",
+                          members=["c"], client_id="adder",
+                          request_id="1")
+            self.assertEqual(first.get("sadd"), 1, first)
+            self.assertEqual(retry.get("sadd"), 1, retry)
+            resp = write(addr, "smembers", key="k")
+            self.assertEqual(resp.get("members"),
+                             ["a", "b", "c"], resp)
+            # Events: first add + deduped add = 2 set; the
+            # no-new-member add, failed add, bad args, and
+            # retry fired nothing.
+            deadline = time.monotonic() + 5.0
+            while len(events) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual([e["op"] for e in events],
+                             ["set", "set"], events)
+            # Stale smembers from a follower lease.
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = write(cluster.addrs[follower.id],
+                             "smembers", key="k", stale_ok=True)
+                if (resp.get("members") == ["a", "b", "c"]
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("members"),
+                             ["a", "b", "c"], resp)
+            self.assertEqual(resp.get("lease"), "follower",
+                             resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_module_cli_and_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.sadd("k", ["b", "a"]).get("sadd"), 2)
+                # Read-your-writes through the session.
+                self.assertEqual(
+                    session.smembers("k").get("members"),
+                    ["a", "b"])
+                self.assertEqual(
+                    session.sadd("k", ["a"]).get("sadd"), 0)
+                replies = session.pipeline(
+                    [{"op": "sadd", "key": "k",
+                      "members": ["c", "c"]}])
+                self.assertEqual(replies[0].get("sadd"), 1,
+                                 replies[0])
+                replies = session.pipeline(
+                    [{"op": "sadd", "key": "k", "members": []},
+                     {"op": "smembers", "key": "k"}])
+                self.assertEqual(replies[0].get("status"),
+                                 "error", replies[0])
+                self.assertEqual(replies[1].get("status"),
+                                 "error", replies[1])
+            self.assertEqual(
+                client_sadd(addr, "k", ["d"]).get("sadd"), 1)
+            self.assertEqual(
+                client_smembers(addr, "k").get("members"),
+                ["a", "b", "c", "d"])
+            self.assertEqual(
+                client_smembers(addr, "nope").get("members"), [])
+            host, port = addr
+            for argv, expected in (
+                    (["sadd", "k", "e", "a"], "1"),
+                    (["smembers", "k"],
+                     '["a", "b", "c", "d", "e"]'),
+                    (["smembers", "nope"], "[]"),
+                    (["type", "k"], "set")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+            # Dedup flags wire through the CLI.
+            for _ in range(2):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", "sadd", "k",
+                     "f", "--client-id", "cli-adder",
+                     "--request-id", "1"],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), "1")
+        finally:
+            cluster.stop_all()
+
+
+if __name__ == "__main__":
+    unittest.main()

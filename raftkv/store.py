@@ -211,6 +211,51 @@ def _list_value(items: list[str]) -> str:
     return LIST_PREFIX + json.dumps(items, separators=(",", ":"))
 
 
+# Sets (SADD / SMEMBERS), Redis-style unordered unique string
+# members. A set rides in _data as a JSON array with a marker
+# prefix, the same trick the list uses, so snapshots, TTL expiry,
+# copy/rename, and DUMP/RESTORE treat a set key like any other
+# key. The array is stored sorted and deduplicated, so the
+# encoding is a pure function of the members: every node applying
+# the same log computes the same bytes, and SMEMBERS / SORT
+# nosort answer in member-name order deterministically (Redis
+# promises no order; a replica read must). The honest limit is
+# the encoding itself: a plain `get` returns the blob, and every
+# add re-encodes the whole set, O(set) — fine at this scale, not
+# a hash table.
+SET_PREFIX = "\x00raftkv-set\x00"
+
+
+def is_set(value) -> bool:
+    """Whether ``value`` is a set blob: a string carrying the
+    marker prefix and a JSON array of strings behind it. A plain
+    string can only pass this by being hand-built to the exact
+    shape — the same class of collision the list check has."""
+    if not isinstance(value, str) or not value.startswith(SET_PREFIX):
+        return False
+    try:
+        members = json.loads(value[len(SET_PREFIX):])
+    except (ValueError, TypeError):
+        return False
+    return (isinstance(members, list)
+            and all(isinstance(m, str) for m in members))
+
+
+def _set_members(value: str) -> list[str]:
+    """The members behind a set blob, sorted. Only called on
+    values ``is_set`` already accepted."""
+    return sorted(set(json.loads(value[len(SET_PREFIX):])))
+
+
+def _set_value(members) -> str:
+    """A member collection as a stored blob: the marker prefix
+    plus the members as a sorted, deduplicated JSON array, no
+    spaces, so the same members always encode to the same bytes
+    on every node."""
+    return SET_PREFIX + json.dumps(sorted(set(members)),
+                                   separators=(",", ":"))
+
+
 # Geo (GEOADD / GEODIST), Redis-style member positions. A geo set
 # rides in _data as a JSON object with a marker prefix, the same
 # trick the hash uses — one string in the same keyspace every other
@@ -1547,7 +1592,7 @@ class KVStore:
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
-        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
+        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "lpush",
         "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
@@ -2268,14 +2313,15 @@ class KVStore:
                     "non-negative integer and count an integer")
             current = self._data.get(key)
             if (current is not None and not is_list(current)
+                    and not is_set(current)
                     and not is_zset(current)
                     and not is_geo(current)):
                 return {"type": "client_response",
                         "status": "sort_failed",
                         "reason": "wrongtype",
                         "error": "sort failed: value of "
-                                 f"{key!r} is not a list "
-                                 "or sorted set"}
+                                 f"{key!r} is not a list, "
+                                 "set, or sorted set"}
             try:
                 elements = self.sort(
                     key, by=by, limit_offset=limit_offset,
@@ -2813,6 +2859,46 @@ class KVStore:
             self._data[key] = _list_value(items)
             return {"type": "client_response", "status": "ok",
                     "lpush": len(items)}
+        elif op == "sadd":
+            # Add members to a set, Redis SADD: the reply
+            # carries ``sadd``, how many members were not
+            # already present (a member repeated in one call
+            # counts once). Decided at apply time, so a dedup
+            # retry returns the first attempt's count instead
+            # of adding again. A missing key is created; a key
+            # holding anything but a set fails WRONGTYPE
+            # writing nothing. Adding only existing members
+            # changes nothing and answers 0. A successful add
+            # keeps the key's deadline, like an hset. Members
+            # were validated on the leader (a non-empty list
+            # of at most SADD_MAX_MEMBERS strings); a
+            # hand-built entry with bad members still raises.
+            key = command["key"]
+            members = command.get("members")
+            if (not isinstance(members, list) or not members
+                    or any(not isinstance(m, str)
+                           for m in members)):
+                raise ValueError(
+                    "sadd members must be a non-empty list "
+                    "of strings")
+            current = self._data.get(key)
+            if current is not None and not is_set(current):
+                return {"type": "client_response",
+                        "status": "sadd_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "sadd failed: value of "
+                                 f"{key!r} is not a set"}
+            existing = (set(_set_members(current))
+                        if current is not None else set())
+            added = len(set(members) - existing)
+            if added or current is None:
+                if key not in self._data:
+                    bisect.insort(self._keys, key)
+                self._data[key] = _set_value(
+                    existing | set(members))
+            return {"type": "client_response", "status": "ok",
+                    "sadd": added}
         elif op == "rpush":
             # Append elements to a list, Redis RPUSH: each
             # element goes on the tail in argument order, so
@@ -6415,6 +6501,22 @@ class KVStore:
                 break
         return found if count is not None else None
 
+    def smembers(self, key: str) -> list[str]:
+        """Every member of the set at ``key``, sorted — Redis
+        SMEMBERS (Redis promises no order; sorted is the
+        deterministic order a replica read needs, and it is the
+        stored order). An empty list when the key does not
+        exist. Raises TypeError when the value is not a set:
+        any other kind is WRONGTYPE, like an lrange on a plain
+        string. Pure read: no log entry, no state change."""
+        value = self._data.get(key)
+        if value is None:
+            return []
+        if not is_set(value):
+            raise TypeError(
+                f"smembers failed: value of {key!r} is not a set")
+        return _set_members(value)
+
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty
         dict when the key does not exist, Redis HGETALL. Raises
@@ -8664,8 +8766,8 @@ class KVStore:
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else
-        ``"string"``, ``"hash"``, ``"list"``, ``"zset"``, or
-        ``"stream"``.
+        ``"string"``, ``"hash"``, ``"list"``, ``"set"``,
+        ``"zset"``, or ``"stream"``.
         A geo set answers ``"zset"`` and a HyperLogLog answers
         ``"string"``, exactly as Redis answers for its own geo
         sets (sorted sets underneath) and HyperLogLogs (string
@@ -8692,6 +8794,8 @@ class KVStore:
             return "hash"
         if is_list(value):
             return "list"
+        if is_set(value):
+            return "set"
         if is_zset(value) or is_geo(value):
             return "zset"
         if is_stream(value):
@@ -8724,8 +8828,8 @@ class KVStore:
              get: list[str] | None = None,
              desc: bool = False, alpha: bool = False,
              ) -> list[str | None]:
-        """The elements of the list / members of the sorted
-        set at ``key``, ordered — Redis SORT, read form (the
+        """The elements of the list / members of the set or
+        sorted set at ``key``, ordered — Redis SORT, read form (the
         STORE form is the ``sort`` log command in ``apply``,
         which orders through this method and lands the result
         as a list, so a stored result can itself be sorted
@@ -8747,7 +8851,7 @@ class KVStore:
         sorting (``desc`` / ``alpha`` then have no effect) and
         answers in the source's own order — list order for a
         list, score order for a sorted set, member-name order
-        for a geo set, which stores no scores. ``desc``
+        for a set or geo set, which store no scores. ``desc``
         reverses the order. Ties break by
         member name, so the answer is a pure function of the
         state (Redis's qsort promises no tie order; a replica
@@ -8789,6 +8893,8 @@ class KVStore:
             return []
         if is_list(value):
             elements = _list_items(value)
+        elif is_set(value):
+            elements = _set_members(value)
         elif is_zset(value):
             elements = [member for member, _score
                         in _zset_ordered(_zset_members(value))]
@@ -8797,7 +8903,7 @@ class KVStore:
         else:
             raise TypeError(
                 f"sort failed: value of {key!r} is not a "
-                "list or sorted set")
+                "list, set, or sorted set")
 
         def lookup(pattern: str, element: str) -> str | None:
             # ``*`` stands for the member; ``key->field`` then
@@ -8814,7 +8920,7 @@ class KVStore:
             if (found is None or is_hash(found)
                     or is_zset(found) or is_geo(found)
                     or is_stream(found) or is_hll(found)
-                    or is_list(found)):
+                    or is_list(found) or is_set(found)):
                 return None
             return found
 

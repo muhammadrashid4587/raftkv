@@ -6826,9 +6826,53 @@ entries left in `log.jsonl` are dropped by their index on reload.
   are still not sortable (there is no set type here yet),
   and sorting parses the whole JSON blob, O(list) before the
   sort itself.
+  Since v0.130.0 there is a set type: `sadd key member
+  [member ...]` (`Session.sadd(key, members)`,
+  `client.sadd(addr, key, members)`, `sadd` on the CLI with
+  the dedup flags, and a pipeline write op) adds members and
+  answers how many were not already present in the `sadd`
+  field — a member repeated in one call counts once, adding
+  only existing members answers 0 and changes nothing, Redis
+  SADD — and `smembers key` (`Session.smembers(key)`,
+  `client.smembers(addr, key)`, `smembers` on the CLI
+  printing a JSON list) answers every member in the
+  `members` field, sorted, an empty list for a missing key,
+  Redis SMEMBERS. A set rides in the keyspace as a
+  marker-prefixed JSON blob of sorted unique members, the
+  same trick the list uses, so snapshots, TTL expiry,
+  copy/rename, and DUMP/RESTORE treat a set key like any
+  other key, TYPE answers `set`, EXISTS/TOUCH count it, and
+  a plain `get` returns the encoded blob, exactly as for a
+  hash or list. The stored order being sorted makes the
+  encoding a pure function of the members — every replica
+  computes the same bytes — and SMEMBERS deterministic,
+  where Redis promises no order. SADD is a log write decided
+  at apply time: a dedup retry returns the first attempt's
+  count, a successful add keeps the key's deadline like an
+  hset and fires a `set` watch event with the new blob, an
+  add that added nothing fires nothing, and a non-set key
+  fails `sadd_failed`/`wrongtype` writing nothing; at most
+  1000 members per call, the lpush cap. SMEMBERS rides the
+  same ReadIndex/lease path as LLEN — a non-set key is a
+  client error, a stale query is served from a follower
+  lease, and it is not a pipeline op. SORT now takes a set
+  source too, read and STORE forms alike, with `BY nosort`
+  answering in member-name order, and a set blob weighs as a
+  miss in BY/GET lookups like every other non-string kind.
+  `tests/test_set.py` proves it: add counts with repeats and
+  empty-string members, no-new-member no-op, WRONGTYPE both
+  ways against string and list, bad args logging nothing,
+  deadline kept and log-TTL expiry, SORT numeric/alpha/
+  nosort/STORE over a set, the watch sequence with no-op,
+  failed, and dedup-retry adds firing nothing, stale
+  follower-lease SMEMBERS, and session/module/pipeline/CLI
+  end to end. The honest limits: this is the smallest set
+  slice — no SREM/SCARD/SISMEMBER or set algebra yet — and
+  every add re-encodes the whole JSON blob, O(set), fine at
+  this scale and not a hash table.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
   by the next run — candidate: OBJECT IDLETIME/FREQ on top of
   last-access tracking designed for it (which TOUCH would then
-  feed), or a set type (SADD/SMEMBERS) that SORT could then
-  take as a source.
+  feed), or the rest of the set surface (SREM/SCARD/
+  SISMEMBER, then SINTER/SUNION/SDIFF).
