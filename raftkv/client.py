@@ -25,8 +25,8 @@ import math
 import sys
 import uuid
 
-from .store import (_parse_zlex_bound, _parse_zscore_bound,
-                    deserialize_value)
+from .store import (SORT_MAX_GET_PATTERNS, _parse_zlex_bound,
+                    _parse_zscore_bound, deserialize_value)
 from .transport import ConnectionPool, PipelinedConnection, send_rpc
 
 MAX_REDIRECTS = 10
@@ -245,6 +245,7 @@ class Session:
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
                     "rename_failed", "renamenx_failed", "copy_failed",
+                    "sort_failed",
                     "restore_failed",
                     "xadd_failed", "xtrim_failed",
                     "xdel_failed",
@@ -548,7 +549,8 @@ class Session:
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
                             "rename_failed", "renamenx_failed",
-                            "copy_failed", "restore_failed")
+                            "copy_failed", "sort_failed",
+                            "restore_failed")
                         and resp.get("index") is not None):
                     index = int(resp["index"])
                     if index > self.last_write_index:
@@ -828,30 +830,57 @@ class Session:
     def sort(self, key: str, by: str | None = None,
              limit: tuple[int, int] | None = None,
              get: list[str] | None = None,
-             desc: bool = False, alpha: bool = False) -> dict:
-        """Order the members of the sorted set at ``key``: the
-        reply carries ``members`` — the flat ordered list —
-        Redis SORT, read-only form (no STORE yet, and lists
-        are not sortable yet either; a geo set sorts by its
-        members, as TYPE
-        calls it a zset). By default members order numerically
-        by their own value (a non-numeric member is an
-        error); ``alpha`` orders lexicographically. ``by`` is
-        a weight pattern — ``*`` stands for the member, the
-        substituted key's string value (or the hash field in
-        ``key->field``) is the weight, a miss weighing 0 (or
-        "" under ``alpha``) — and ``by="nosort"`` answers in
-        score order. ``limit`` is an (offset, count) window,
-        a negative count meaning all from the offset.
-        ``get`` expands each surviving member into one value
-        per pattern (``#`` is the member itself, None a
-        miss), flat like Redis. It rides the same ReadIndex
-        path as ``get``, so it carries the same session
-        watermark and advances the read watermark from the
-        reply's ``read_index`` exactly the same way: a sort
-        after your own write orders the members that write
-        produced."""
-        if self.last_read_index > self.last_write_index:
+             desc: bool = False, alpha: bool = False,
+             store: str | None = None) -> dict:
+        """Order the members of the sorted set at ``key``:
+        Redis SORT. Without ``store`` the reply carries
+        ``members`` — the flat ordered list (lists are not
+        sortable yet; a geo set sorts by its members, as
+        TYPE calls it a zset). By default members order
+        numerically by their own value (a non-numeric member
+        is an error); ``alpha`` orders lexicographically.
+        ``by`` is a weight pattern — ``*`` stands for the
+        member, the substituted key's string value (or the
+        hash field in ``key->field``) is the weight, a miss
+        weighing 0 (or "" under ``alpha``) — and
+        ``by="nosort"`` answers in score order. ``limit`` is
+        an (offset, count) window, a negative count meaning
+        all from the offset. ``get`` expands each surviving
+        member into one value per pattern (``#`` is the
+        member itself, None a miss), flat like Redis. The
+        read form rides the same ReadIndex path as ``get``,
+        so it carries the same session watermark and
+        advances the read watermark from the reply's
+        ``read_index`` exactly the same way: a sort after
+        your own write orders the members that write
+        produced. With ``store`` naming a destination key
+        it is a write instead — SORT ... STORE lands the
+        ordered result there as a list (a GET miss stored
+        as an empty string, an empty result deleting the
+        destination, its deadline cleared either way, the
+        destination allowed to be the source itself) — and
+        the reply carries ``sort``, the number of elements
+        stored, or ``sort_failed`` with reason ``wrongtype``
+        / ``not_a_number``. Decided at apply time and
+        deduped by session id exactly like ``copy``, so a
+        retry returns the first attempt's count instead of
+        storing twice, and it advances the write watermark
+        like any other write."""
+        if store is not None:
+            msg = {"type": "client", "op": "sort", "key": key,
+                   "store": store}
+            if by is not None:
+                msg["by"] = by
+            if limit is not None:
+                msg["limit_offset"], msg["limit_count"] = limit
+            if get is not None:
+                msg["get"] = list(get)
+            if desc:
+                msg["desc"] = True
+            if alpha:
+                msg["alpha"] = True
+            return self._write(msg)
+        if self.last_read_index > self.last_read_index:
             min_index = self.last_read_index
             term = self.last_read_term
         else:
@@ -4693,7 +4722,13 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     string key and value, ``getdel`` a string key, ``rename`` /
     ``renamenx`` / ``copy`` a string key and a string ``newkey``
     different from it (``copy`` also an optional boolean
-    ``replace``), ``restore`` a string key and an intact dump
+    ``replace``), ``sort`` a string key and a string ``store``
+    destination (required — the pipeline carries writes only, so
+    a sort with no store is a read and is rejected here), plus
+    an optional ``by`` pattern, an optional LIMIT
+    ``limit_offset`` / ``limit_count`` pair, an optional ``get``
+    list of at most 1000 patterns, and optional boolean
+    ``desc`` / ``alpha`` flags, ``restore`` a string key and an intact dump
     ``serialized`` payload, plus an optional ``ttl`` count of
     log entries (0..1000000, default 0) and an optional boolean
     ``replace``, ``getex`` a
@@ -4773,7 +4808,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     if name not in ("set", "del", "cas", "incr", "incrbyfloat",
                     "setnx", "getset",
                     "append", "getdel", "rename", "renamenx", "copy",
-                    "restore",
+                    "sort", "restore",
                     "getex", "setrange", "setbit",
                     "bitop",
                     "pfadd", "geoadd", "xadd", "xtrim", "xdel",
@@ -4794,7 +4829,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                       "error": "pipeline op must be set, del, cas, "
                                "incr, incrbyfloat, setnx, getset, append, "
                                "getdel, rename, renamenx, copy, "
-                               "restore, "
+                               "sort (with store), restore, "
                                "getex, "
                                "setrange, setbit, bitop, "
                                "pfadd, geoadd, xadd, xtrim, xdel, "
@@ -4972,6 +5007,77 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                        "must be a boolean"}
             if op["replace"]:
                 msg["replace"] = True
+    if name == "sort":
+        # ``store`` and the ordering options ride along with a
+        # pipelined sort, validated here so a malformed one
+        # never goes on the wire: a string store destination —
+        # required, since the pipeline carries writes only and
+        # a sort without one is a read — by/get patterns
+        # non-empty strings (get capped), a limit offset/count
+        # pair with a non-negative offset, desc/alpha bare
+        # booleans — the same shapes the server enforces. The
+        # destination may be the source itself, unlike a
+        # rename/copy newkey.
+        store_key = op.get("store")
+        if not isinstance(store_key, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline sort needs a "
+                                   "string store destination"}
+        msg["store"] = store_key
+        by = op.get("by")
+        if by is not None and (not isinstance(by, str)
+                               or not by):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline sort by must be a "
+                                   "non-empty string"}
+        if by is not None:
+            msg["by"] = by
+        get = op.get("get")
+        if get is not None and (
+                not isinstance(get, list)
+                or len(get) > SORT_MAX_GET_PATTERNS
+                or any(not isinstance(pat, str) or not pat
+                       for pat in get)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline sort get must be a "
+                                   "list of at most "
+                                   f"{SORT_MAX_GET_PATTERNS} "
+                                   "non-empty strings"}
+        if get is not None:
+            msg["get"] = list(get)
+        limit_offset = op.get("limit_offset")
+        limit_count = op.get("limit_count")
+        if (limit_offset is None) != (limit_count is None):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline sort limit needs "
+                                   "an offset and a count"}
+        if limit_offset is not None and (
+                not isinstance(limit_offset, int)
+                or isinstance(limit_offset, bool)
+                or limit_offset < 0
+                or not isinstance(limit_count, int)
+                or isinstance(limit_count, bool)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline sort limit offset "
+                                   "must be a non-negative "
+                                   "integer and count an "
+                                   "integer"}
+        if limit_offset is not None:
+            msg["limit_offset"] = limit_offset
+            msg["limit_count"] = limit_count
+        for flag in ("desc", "alpha"):
+            if flag in op and not isinstance(op[flag], bool):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": f"pipeline sort {flag} "
+                                       "must be a boolean"}
+            if op.get(flag):
+                msg[flag] = True
     if name == "restore":
         # ``serialized`` / ``ttl`` / ``replace`` ride along with a
         # pipelined restore, validated here so a malformed one
@@ -6700,20 +6806,28 @@ def sort(node_addr: tuple[str, int], key: str,
          limit: tuple[int, int] | None = None,
          get: list[str] | None = None,
          desc: bool = False, alpha: bool = False,
+         store: str | None = None,
          timeout: float = 12.0) -> dict:
     """Order the members of the sorted set at ``key``,
     following leader redirects like ``request`` — Redis
-    SORT, read-only form.
+    SORT.
 
-    One request serves the ordering through the leader's
-    ReadIndex path, so it reflects the committed state as of
-    one read index, exactly as linearizable as a ``get``.
-    The reply is the plain sort response (``status`` ``ok``
-    with ``members`` — the flat ordered list, expanded
-    through ``get`` patterns when given — plus the
-    ``read_index`` / ``read_term`` it was measured at).
-    ``by`` / ``limit`` / ``get`` / ``desc`` / ``alpha`` mean
-    what ``Session.sort`` documents."""
+    Without ``store``, one request serves the ordering
+    through the leader's ReadIndex path, so it reflects the
+    committed state as of one read index, exactly as
+    linearizable as a ``get``; the reply is the plain sort
+    response (``status`` ``ok`` with ``members`` — the flat
+    ordered list, expanded through ``get`` patterns when
+    given — plus the ``read_index`` / ``read_term`` it was
+    measured at). With ``store`` naming a destination key,
+    one request appends the sort entry instead, so the
+    ordering is decided at the entry's position in the log
+    and the result lands at the destination as a list; the
+    reply carries ``sort`` — the number of elements stored
+    — or ``sort_failed`` with reason ``wrongtype`` /
+    ``not_a_number``. ``by`` / ``limit`` / ``get`` /
+    ``desc`` / ``alpha`` mean what ``Session.sort``
+    documents."""
     msg: dict = {"type": "client", "op": "sort", "key": key}
     if by is not None:
         msg["by"] = by
@@ -6725,6 +6839,8 @@ def sort(node_addr: tuple[str, int], key: str,
         msg["desc"] = True
     if alpha:
         msg["alpha"] = True
+    if store is not None:
+        msg["store"] = store
     return request(node_addr, msg, timeout=timeout)
 
 
@@ -10029,9 +10145,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sort = sub.add_parser(
         "sort",
         help="print the members of the sorted set at key, "
-             "ordered, as a JSON list (Redis SORT, read-only: "
-             "no STORE); numeric by member value unless "
-             "--alpha or --by")
+             "ordered, as a JSON list (Redis SORT); numeric "
+             "by member value unless --alpha or --by; with "
+             "--store, store the result as a list at that "
+             "key and print how many elements were stored")
     p_sort.add_argument("key")
     p_sort.add_argument("--by", default=None, metavar="PATTERN",
                         help="weight pattern: * stands for the "
@@ -10052,6 +10169,18 @@ def main(argv: list[str] | None = None) -> int:
     p_sort.add_argument("--alpha", action="store_true",
                         help="order lexicographically (Redis "
                              "ALPHA)")
+    p_sort.add_argument("--store", default=None,
+                        metavar="DESTINATION",
+                        help="store the ordered result as a "
+                             "list at DESTINATION instead of "
+                             "printing it (Redis STORE); an "
+                             "empty result deletes DESTINATION")
+    p_sort.add_argument("--client-id", default=None,
+                        help="session id for at-most-once "
+                             "dedup of a --store write")
+    p_sort.add_argument("--request-id", default=None,
+                        help="id of this write within the "
+                             "client session")
     p_restore = sub.add_parser(
         "restore",
         help="create key from a dump payload (prints OK); ttl "
@@ -11916,6 +12045,8 @@ def main(argv: list[str] | None = None) -> int:
             msg["desc"] = True
         if args.alpha:
             msg["alpha"] = True
+        if args.store is not None:
+            msg["store"] = args.store
     if op == "restore":
         msg["ttl"] = args.ttl
         msg["serialized"] = args.serialized
@@ -12338,7 +12469,7 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("set", "del", "cas", "mset", "expire", "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
-              "copy", "restore", "getex", "setrange",
+              "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
@@ -12354,7 +12485,8 @@ def main(argv: list[str] | None = None) -> int:
               "xautoclaim",
               "xgroup_setid",
               "xgroup_destroy", "xgroup_delconsumer") \
-            and args.request_id:
+            and args.request_id \
+            and (op != "sort" or args.store is not None):
         # A request id without an explicit client id still dedups
         # within the default "cli" session; the same id retried from
         # another session is a different write.
@@ -12436,7 +12568,10 @@ def main(argv: list[str] | None = None) -> int:
             payload = resp.get("serialized")
             print(payload if payload is not None else "(nil)")
         elif op == "sort":
-            print(json.dumps(resp.get("members")))
+            if args.store is not None:
+                print(resp.get("sort"))
+            else:
+                print(json.dumps(resp.get("members")))
         elif op == "getex":
             value = resp.get("value")
             print(value if value is not None else "(nil)")

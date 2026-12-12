@@ -1,16 +1,18 @@
-"""Tests for raftkv SORT (v0.119.0).
+"""Tests for raftkv SORT (v0.119.0, STORE in v0.128.0).
 
 ``sort key [BY pattern] [LIMIT offset count] [GET pattern ...]
-[ASC|DESC] [ALPHA]`` orders the members of the sorted set at a
-key, Redis SORT in its read-only form: no STORE (this store has
-no list type to store into, and no list or set type to sort —
-a geo set sorts by its members, as TYPE calls it a zset).
-Numeric by member value by default, lexicographic under ALPHA,
-weighted by a BY pattern's external keys (``key->field`` reads a
-hash field, ``nosort`` keeps score order), windowed by LIMIT,
-expanded through GET patterns (``#`` is the member itself).
-It rides the ReadIndex/lease path like a get, so it is not a
-pipeline op.
+[ASC|DESC] [ALPHA] [STORE destination]`` orders the members of
+the sorted set at a key, Redis SORT (no list or set type to
+sort yet — a geo set sorts by its members, as TYPE calls it a
+zset). Numeric by member value by default, lexicographic under
+ALPHA, weighted by a BY pattern's external keys (``key->field``
+reads a hash field, ``nosort`` keeps score order), windowed by
+LIMIT, expanded through GET patterns (``#`` is the member
+itself). Without STORE it rides the ReadIndex/lease path like
+a get and is not a pipeline op; with STORE it is a log write
+that lands the ordered result at the destination as a list —
+a GET miss stored as an empty string, an empty result deleting
+the destination — and answers how many elements were stored.
 """
 
 import json
@@ -147,6 +149,120 @@ class TestSortStore(unittest.TestCase):
                 store.sort("people", **{"alpha": True, **kwargs})
 
 
+    def test_store_into_list(self):
+        store = seed_people(KVStore())
+        # BY ordering lands as a list; the count is the reply.
+        result = store.apply({"op": "sort", "key": "people",
+                              "by": "age:*", "store": "out"})
+        self.assertEqual(result.get("status"), "ok", result)
+        self.assertEqual(result.get("sort"), 3, result)
+        self.assertEqual(store.key_type("out"), "list")
+        self.assertEqual(store.lrange("out", 0, -1),
+                         ["cy", "bob", "amy"])
+        # The source is untouched, and the destination joins
+        # the sorted key index.
+        self.assertEqual(store.sort("people", alpha=True),
+                         ["amy", "bob", "cy"])
+        self.assertIn("out", store.keys()[0])
+        # GET expansion stores flat, a miss as an empty string,
+        # and the count is the expanded count.
+        result = store.apply(
+            {"op": "sort", "key": "people", "alpha": True,
+             "get": ["#", "age:*"], "store": "out"})
+        self.assertEqual(result.get("sort"), 6, result)
+        self.assertEqual(store.lrange("out", 0, -1),
+                         ["amy", "30", "bob", "25", "cy", ""])
+        # LIMIT windows what is stored; DESC reverses it.
+        result = store.apply(
+            {"op": "sort", "key": "people", "alpha": True,
+             "desc": True, "limit_offset": 1, "limit_count": 1,
+             "store": "out"})
+        self.assertEqual(result.get("sort"), 1, result)
+        self.assertEqual(store.lrange("out", 0, -1), ["bob"])
+        # Overwriting any kind clears the destination's
+        # deadline, like a fresh set.
+        store.apply({"op": "set", "key": "out", "value": "old"})
+        store.apply({"op": "expire", "key": "out",
+                     "ttl_entries": 5}, index=2)
+        store.apply({"op": "sort", "key": "people",
+                     "alpha": True, "store": "out"})
+        self.assertEqual(store.ttl("out", 3), (-1, None))
+        store.expire_up_to(100)
+        self.assertEqual(store.lrange("out", 0, -1),
+                         ["amy", "bob", "cy"])
+        # An empty result deletes the destination outright,
+        # deadline and all; with no destination to delete it
+        # changes nothing and says so.
+        result = store.apply({"op": "sort", "key": "nope",
+                              "store": "out"})
+        self.assertEqual(result.get("sort"), 0, result)
+        self.assertTrue(result.get("deleted"), result)
+        self.assertIsNone(store.get("out"))
+        self.assertNotIn("out", store.keys()[0])
+        result = store.apply({"op": "sort", "key": "nope",
+                              "store": "out"})
+        self.assertEqual(result.get("sort"), 0, result)
+        self.assertFalse(result.get("deleted"), result)
+        # A LIMIT window past the end is empty the same way.
+        store.apply({"op": "set", "key": "out", "value": "old"})
+        result = store.apply(
+            {"op": "sort", "key": "people", "alpha": True,
+             "limit_offset": 9, "limit_count": 5,
+             "store": "out"})
+        self.assertEqual(result.get("sort"), 0, result)
+        self.assertIsNone(store.get("out"))
+        # The destination may be the source itself: the
+        # ordering is computed before anything is written.
+        result = store.apply({"op": "sort", "key": "people",
+                              "by": "age:*", "store": "people"})
+        self.assertEqual(result.get("sort"), 3, result)
+        self.assertEqual(store.key_type("people"), "list")
+        self.assertEqual(store.lrange("people", 0, -1),
+                         ["cy", "bob", "amy"])
+        # Wrong type and non-numeric members fail at apply
+        # time, writing nothing.
+        store = seed_people(KVStore())
+        store.apply({"op": "set", "key": "plain", "value": "x"})
+        store.apply({"op": "set", "key": "out", "value": "old"})
+        result = store.apply({"op": "sort", "key": "plain",
+                              "alpha": True, "store": "out"})
+        self.assertEqual(result.get("status"), "sort_failed",
+                         result)
+        self.assertEqual(result.get("reason"), "wrongtype",
+                         result)
+        self.assertEqual(store.get("out"), "old")
+        result = store.apply({"op": "sort", "key": "people",
+                              "store": "out"})
+        self.assertEqual(result.get("status"), "sort_failed",
+                         result)
+        self.assertEqual(result.get("reason"), "not_a_number",
+                         result)
+        self.assertEqual(store.get("out"), "old")
+        # A list is not sortable yet, and a BY/GET pattern
+        # naming a list misses instead of reading its blob.
+        store.apply({"op": "rpush", "key": "lst",
+                     "elements": ["b", "a"]})
+        result = store.apply({"op": "sort", "key": "lst",
+                              "alpha": True, "store": "out"})
+        self.assertEqual(result.get("reason"), "wrongtype",
+                         result)
+        self.assertEqual(
+            store.sort("people", alpha=True, get=["lst"]),
+            [None, None, None])
+        # Bad options in a hand-built entry raise, and so
+        # does a sort entry with no store at all.
+        for command in ({"op": "sort", "key": "people",
+                         "alpha": True},
+                        {"op": "sort", "key": "people",
+                         "store": 1},
+                        {"op": "sort", "key": "people",
+                         "store": "out", "by": ""},
+                        {"op": "sort", "key": "people",
+                         "store": "out", "limit_offset": 0}):
+            with self.assertRaises(ValueError, msg=command):
+                store.apply(command)
+
+
 class TestSortCluster(unittest.TestCase):
     def test_sort_bad_args_wrongtype_and_follower(self):
         cluster = Cluster(3)
@@ -225,6 +341,136 @@ class TestSortCluster(unittest.TestCase):
             self.assertEqual(resp.get("members"), ["2", "10"],
                              resp)
             self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_store_write_dedup_watch_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("out", events.append)
+            write(addr, "zadd", key="people",
+                  pairs=[["amy", 3], ["bob", 1], ["cy", 2]])
+            write(addr, "set", key="age:amy", value="30")
+            write(addr, "set", key="age:bob", value="25")
+            # STORE is a log write answering the stored count;
+            # the result reads back as a list.
+            resp = sort_req(addr, by="age:*", store="out",
+                            client_id="s1", request_id="r1")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("sort"), 3, resp)
+            self.assertIsNotNone(resp.get("index"), resp)
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.lrange("out", 0, -1)
+                    .get("elements"), ["cy", "bob", "amy"])
+                self.assertEqual(
+                    session.sort("people", alpha=True,
+                                 store="out").get("sort"), 3)
+                self.assertEqual(
+                    session.lrange("out", 0, -1)
+                    .get("elements"), ["amy", "bob", "cy"])
+            # A dedup retry returns the first count and does
+            # not store again over a changed source.
+            write(addr, "zadd", key="people",
+                  pairs=[["dan", 4]])
+            retry = sort_req(addr, by="age:*", store="out",
+                             client_id="s1", request_id="r1")
+            self.assertEqual(retry.get("sort"), 3, retry)
+            self.assertEqual(retry.get("index"),
+                             resp.get("index"))
+            entries = [e for e in leader.log
+                       if e["command"].get("request_id") == "r1"]
+            self.assertEqual(len(entries), 1)
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.lrange("out", 0, -1)
+                    .get("elements"), ["amy", "bob", "cy"])
+            # Wrong type / non-numeric fail as committed
+            # entries, writing nothing; bad options are client
+            # errors logging nothing.
+            write(addr, "set", key="plain", value="x")
+            resp = sort_req(addr, "plain", alpha=True,
+                            store="out")
+            self.assertEqual(resp.get("status"), "sort_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype",
+                             resp)
+            resp = sort_req(addr, store="out")
+            self.assertEqual(resp.get("status"), "sort_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"),
+                             "not_a_number", resp)
+            before = len(leader.log)
+            for extra in ({"store": 1}, {"store": "out",
+                                         "by": ""},
+                          {"store": "out", "desc": "yes"},
+                          {"store": "out",
+                           "limit_offset": 0}):
+                resp = sort_req(addr, **{"alpha": True,
+                                         **extra})
+                self.assertEqual(resp.get("status"), "error",
+                                 (extra, resp))
+            self.assertEqual(len(leader.log), before)
+            # An empty result deletes the destination; a
+            # second empty store changes and fires nothing.
+            resp = sort_req(addr, "nope", store="out")
+            self.assertEqual(resp.get("sort"), 0, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = sort_req(addr, "nope", store="out")
+            self.assertEqual(resp.get("sort"), 0, resp)
+            self.assertFalse(resp.get("deleted"), resp)
+            # Watch: set, set, then one del — the failed and
+            # no-change stores fired nothing.
+            self.assertEqual(
+                [e["op"] for e in events
+                 if e.get("index") is not None],
+                ["set", "set", "del"], events)
+            # Module, pipeline (store required), and CLI.
+            self.assertEqual(
+                client_sort(addr, "people", alpha=True,
+                            store="out").get("sort"), 4)
+            with Session(addr) as session:
+                replies = session.pipeline([
+                    {"op": "sort", "key": "people",
+                     "alpha": True, "store": "pipeout"},
+                    {"op": "sort", "key": "people",
+                     "alpha": True},
+                    {"op": "sort", "key": "people",
+                     "store": 1},
+                ])
+                self.assertEqual(replies[0].get("sort"), 4,
+                                 replies)
+                self.assertEqual(replies[1].get("status"),
+                                 "error", replies)
+                self.assertEqual(replies[2].get("status"),
+                                 "error", replies)
+                self.assertEqual(
+                    session.lrange("pipeout", 0, -1)
+                    .get("elements"),
+                    ["amy", "bob", "cy", "dan"])
+            host, port = addr
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "sort", "people",
+                 "--alpha", "--store", "cliout",
+                 "--client-id", "cli1", "--request-id", "c1"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0,
+                             (out.stdout, out.stderr))
+            self.assertEqual(out.stdout.strip(), "4")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}", "lrange",
+                 "cliout", "0", "-1"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0,
+                             (out.stdout, out.stderr))
+            self.assertEqual(json.loads(out.stdout),
+                             ["amy", "bob", "cy", "dan"])
         finally:
             cluster.stop_all()
 

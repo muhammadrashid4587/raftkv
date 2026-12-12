@@ -1686,7 +1686,7 @@ class RaftNode:
             else:
                 # The apply result matters for set, CAS, expire,
                 # expireat, pexpireat, incr, incrbyfloat, setnx,
-                # getset, append, getdel, rename, renamenx, copy,
+                # getset, append, getdel, rename, renamenx, copy, sort,
                 # setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
@@ -1841,6 +1841,34 @@ class RaftNode:
                         entry["command"]["newkey"],
                         self.sm.get(entry["command"]["newkey"]),
                         "set", index=self.last_applied)
+                elif (op == "sort"
+                        and result is not None
+                        and result.get("status") == "ok"
+                        and (result.get("deleted")
+                             or result.get("sort", 0) > 0)):
+                    # A sort ... store that stored elements
+                    # fires like the change it made, on the
+                    # destination: a ``del`` when an empty
+                    # result took the destination with it, a
+                    # ``set`` with the new (list blob) value
+                    # while elements remain. An empty result
+                    # with no destination key to delete changed
+                    # nothing, so it fires nothing, like a
+                    # zrangestore — and a failed one (wrongtype,
+                    # a non-numeric member) wrote nothing
+                    # either. The source is untouched unless it
+                    # is the destination, in which case this one
+                    # event is the whole change.
+                    if result.get("deleted"):
+                        self.watch.notify(
+                            entry["command"]["store"], None,
+                            "del", index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["store"],
+                            self.sm.get(
+                                entry["command"]["store"]),
+                            "set", index=self.last_applied)
                 elif (op == "restore"
                         and result is not None
                         and result.get("status") == "ok"
@@ -2459,7 +2487,7 @@ class RaftNode:
                            "pexpireat",
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "rename", "renamenx",
-                           "copy", "restore", "setrange", "getex",
+                           "copy", "sort", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
@@ -2488,7 +2516,7 @@ class RaftNode:
                     # always records: its waiter is identified by
                     # index alone. Set, CAS, expire, expireat, pexpireat,
                     # incr, incrbyfloat, setnx, getset, append,
-                    # getdel, rename, renamenx, copy, setrange, getex,
+                    # getdel, rename, renamenx, copy, sort, setrange, getex,
                     # setbit, bitop, pfadd, hset, and
                     # geoadd, xadd, xtrim, xdel, xgroup_create,
                     # xreadgroup,
@@ -2534,7 +2562,7 @@ class RaftNode:
         the write happened (a set that lost on NX / XX answers 0);
         for CAS, expire, expireat,
         pexpireat, incr, incrbyfloat, setnx,
-        getset, append, getdel, rename, renamenx, copy, setrange,
+        getset, append, getdel, rename, renamenx, copy, sort, setrange,
         getex,
         setbit, bitop,
         pfadd, hset, hdel, geoadd, xadd, xtrim, and xdel
@@ -2548,7 +2576,8 @@ class RaftNode:
         an append; the old value and 1 or 0 for a getdel; 1, or
         no_such_key / same_key, for a rename; 1 or 0, or
         no_such_key / same_key, for a renamenx; 1 or 0, or
-        same_key, for a copy; the new
+        same_key, for a copy; the count of elements stored, or
+        wrongtype / not_a_number, for a sort ... store; the new
         value and length, or wrongtype for a setrange; the value
         and 1 or 0, plus the deadline, for a getex; the old bit
         and the new value, or wrongtype for a setbit; the result
@@ -3915,19 +3944,26 @@ class RaftNode:
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "sort":
             # An ordering query: the members of the sorted set
-            # at this key, ordered — Redis SORT, read-only
-            # form (no STORE yet, though a list type now
-            # exists to store into). It rides the same ReadIndex/lease path as
-            # a ``get``, so the order reflects the committed
-            # state as of the read index it names, exactly as
-            # linearizable, and a session read carries the same
-            # watermark a get would. The options are validated
-            # here, on the leader, before anything is served —
+            # at this key, ordered — Redis SORT. Without
+            # ``store`` it is a read: it rides the same
+            # ReadIndex/lease path as a ``get``, so the order
+            # reflects the committed state as of the read index
+            # it names, exactly as linearizable, and a session
+            # read carries the same watermark a get would.
+            # With ``store`` naming a destination key it is a
+            # write instead — SORT ... STORE lands the ordered
+            # result there as a list — so it falls through to
+            # the write path below and is decided at apply
+            # time, at its entry's position in the log, like a
+            # zrangestore; the destination may be the source
+            # itself. The options are validated here, on the
+            # leader, before anything is served or logged —
             # by/get patterns non-empty strings (get capped,
             # since each pattern multiplies the reply), limit
             # an offset/count pair with a non-negative offset,
-            # desc/alpha bare booleans — so a malformed sort
-            # is a client error, not an ordering of nonsense.
+            # desc/alpha bare booleans, store a string key —
+            # so a malformed sort is a client error, not an
+            # ordering of nonsense.
             by = msg.get("by")
             if by is not None and (not isinstance(by, str)
                                    or not by):
@@ -3971,18 +4007,33 @@ class RaftNode:
                             "status": "error",
                             "error": f"sort {flag} must be a "
                                      "boolean"}
-            min_index, session_term, error = \
-                self._parse_read_params(msg)
-            if error is not None:
-                return error
-            return self._serve_read(
-                sort_key=key, sort_by=by,
-                sort_limit_offset=limit_offset,
-                sort_limit_count=limit_count, sort_get=get,
-                sort_desc=bool(msg.get("desc")),
-                sort_alpha=bool(msg.get("alpha")),
-                min_index=min_index, session_term=session_term,
-                stale_ok=bool(msg.get("stale_ok")))
+            store_key = msg.get("store")
+            if store_key is not None and (
+                    not isinstance(store_key, str)
+                    or not isinstance(key, str)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "sort store requires a string "
+                                 "key and store destination"}
+            if store_key is None:
+                min_index, session_term, error = \
+                    self._parse_read_params(msg)
+                if error is not None:
+                    return error
+                return self._serve_read(
+                    sort_key=key, sort_by=by,
+                    sort_limit_offset=limit_offset,
+                    sort_limit_count=limit_count, sort_get=get,
+                    sort_desc=bool(msg.get("desc")),
+                    sort_alpha=bool(msg.get("alpha")),
+                    min_index=min_index,
+                    session_term=session_term,
+                    stale_ok=bool(msg.get("stale_ok")))
+            # With a store destination this is a write: fall
+            # through the remaining read branches (none of
+            # them matches "sort") to the write path, where
+            # the command is built from the options validated
+            # above.
         if op == "getrange":
             # A substring query: the characters from ``start`` to
             # ``end`` inclusive, negative indexes counting back
@@ -5406,6 +5457,27 @@ class RaftNode:
                                      "boolean"}
                 if msg["replace"]:
                     command["replace"] = True
+        if op == "sort":
+            # SORT ... STORE, the write form: the options were
+            # validated in the sort branch above, before the
+            # read/write split, so they ride into the command
+            # as they stood — only the ones the client actually
+            # gave, so the log entry names exactly the ordering
+            # asked for. Whether the source holds a sorted set
+            # (and what the ordering stores) is decided at
+            # apply time, like a zrangestore, not here.
+            command["store"] = store_key
+            if by is not None:
+                command["by"] = by
+            if limit_offset is not None:
+                command["limit_offset"] = limit_offset
+                command["limit_count"] = limit_count
+            if get is not None:
+                command["get"] = list(get)
+            if msg.get("desc"):
+                command["desc"] = True
+            if msg.get("alpha"):
+                command["alpha"] = True
         if op == "restore":
             # Create a key from a DUMP payload, Redis RESTORE:
             # ``serialized`` must be a payload this store minted

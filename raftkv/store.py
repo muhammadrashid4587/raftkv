@@ -1532,7 +1532,11 @@ class KVStore:
         bitop — it clears the destination's deadline, and when the
         result is empty it deletes the destination outright,
         deadline and all. A zrangestore / zdiffstore is a fresh
-        set of its destination the same way. A
+        set of its destination the same way. A ``sort``
+        carrying ``store`` is a fresh set of its destination
+        too — the ordered result lands there as a list, any
+        deadline it had cleared, and an empty result deletes
+        the destination outright, deadline and all. A
         ``setex`` carries an absolute wall-clock deadline
         (``wall_deadline``, fixed by the leader before the entry
         was logged) instead of a log distance: it is recorded
@@ -1545,7 +1549,7 @@ class KVStore:
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
         "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
-        "rename", "renamenx", "copy", "restore",
+        "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
         "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
@@ -2181,6 +2185,133 @@ class KVStore:
                 self._wall_expiry[newkey] = wall
             return {"type": "client_response", "status": "ok",
                     "copy": 1}
+        elif op == "sort":
+            # Order the sorted set at ``key`` and store the
+            # result as a list at ``store``, Redis SORT ...
+            # STORE: the same ordering the read form answers
+            # (see ``sort`` below — BY / LIMIT / GET / DESC /
+            # ALPHA mean exactly what they mean there), decided
+            # here, at this exact point in the log, so a retry
+            # with the same session id returns the first
+            # attempt's count from the dedup table instead of
+            # storing twice over whatever a later write put at
+            # the source. The ordering is computed whole before
+            # anything is written, so the destination may be
+            # the source itself — Redis allows that — and BY /
+            # GET patterns naming the destination read it as it
+            # stood, not as already overwritten. The reply
+            # carries ``sort``: the number of elements stored,
+            # the GET-expanded count when patterns are given,
+            # like Redis. A GET lookup that misses stores an
+            # empty string, not a null — a list holds strings,
+            # and that is what Redis stores there. The
+            # destination is a fresh set of the result, like a
+            # zrangestore: whatever kind it held is replaced,
+            # any deadline it had is cleared, log-entry or
+            # wall-clock, and an empty result (a missing
+            # source, or a LIMIT window past the end) deletes
+            # the destination outright instead of storing an
+            # empty list — the reply carries ``deleted`` so
+            # the apply path fires a ``del`` watch event for
+            # it instead of a ``set`` one — while an empty
+            # result with no destination key to delete changes
+            # nothing and fires nothing. A source holding any
+            # other kind fails with ``sort_failed`` /
+            # ``wrongtype``, and a non-numeric member under a
+            # numeric sort with ``sort_failed`` /
+            # ``not_a_number``, both writing nothing at all;
+            # both still committed their entry, like a failed
+            # zrangestore, so the dedup table caches them. The
+            # options were validated on the leader before the
+            # entry was logged, so by apply time they are
+            # well-formed — a hand-built log entry with bad
+            # options still raises rather than silently
+            # storing nonsense, and one with no ``store`` at
+            # all raises too: the read form never logs.
+            key = command["key"]
+            store_key = command.get("store")
+            if not isinstance(store_key, str):
+                raise ValueError(
+                    "sort store must be a string")
+            by = command.get("by")
+            if by is not None and (not isinstance(by, str)
+                                   or not by):
+                raise ValueError(
+                    "sort by must be a non-empty string")
+            get = command.get("get")
+            if get is not None and (
+                    not isinstance(get, (list, tuple))
+                    or len(get) > SORT_MAX_GET_PATTERNS
+                    or any(not isinstance(p, str) or not p
+                           for p in get)):
+                raise ValueError(
+                    "sort get must be a list of at most "
+                    f"{SORT_MAX_GET_PATTERNS} non-empty strings")
+            for flag in ("desc", "alpha"):
+                if flag in command and not isinstance(
+                        command[flag], bool):
+                    raise ValueError(
+                        f"sort {flag} must be a boolean")
+            limit_offset = command.get("limit_offset")
+            limit_count = command.get("limit_count")
+            if (limit_offset is None) != (limit_count is None):
+                raise ValueError(
+                    "sort limit needs an offset and a count")
+            if limit_offset is not None and (
+                    not isinstance(limit_offset, int)
+                    or isinstance(limit_offset, bool)
+                    or limit_offset < 0
+                    or not isinstance(limit_count, int)
+                    or isinstance(limit_count, bool)):
+                raise ValueError(
+                    "sort limit offset must be a "
+                    "non-negative integer and count an integer")
+            current = self._data.get(key)
+            if (current is not None and not is_zset(current)
+                    and not is_geo(current)):
+                return {"type": "client_response",
+                        "status": "sort_failed",
+                        "reason": "wrongtype",
+                        "error": "sort failed: value of "
+                                 f"{key!r} is not a "
+                                 "sorted set"}
+            try:
+                elements = self.sort(
+                    key, by=by, limit_offset=limit_offset,
+                    limit_count=limit_count,
+                    get=list(get) if get is not None else None,
+                    desc=bool(command.get("desc")),
+                    alpha=bool(command.get("alpha")))
+            except ValueError as e:
+                return {"type": "client_response",
+                        "status": "sort_failed",
+                        "reason": "not_a_number",
+                        "error": str(e)}
+            stored = [element if element is not None else ""
+                      for element in elements]
+            if not stored:
+                # An empty result deletes the destination,
+                # like a zrangestore — no empty list stored.
+                deleted = store_key in self._data
+                if deleted:
+                    del self._data[store_key]
+                    idx = bisect.bisect_left(self._keys,
+                                             store_key)
+                    if (idx < len(self._keys)
+                            and self._keys[idx] == store_key):
+                        del self._keys[idx]
+                self._expiry.pop(store_key, None)
+                self._wall_expiry.pop(store_key, None)
+                return {"type": "client_response",
+                        "status": "ok", "sort": 0,
+                        "deleted": deleted}
+            if store_key not in self._data:
+                bisect.insort(self._keys, store_key)
+            self._data[store_key] = _list_value(stored)
+            self._expiry.pop(store_key, None)
+            self._wall_expiry.pop(store_key, None)
+            return {"type": "client_response", "status": "ok",
+                    "sort": len(stored)}
         elif op == "restore":
             # Create a key from a DUMP payload, Redis RESTORE:
             # the serialized value lands verbatim under ``key``
@@ -8593,12 +8724,12 @@ class KVStore:
              desc: bool = False, alpha: bool = False,
              ) -> list[str | None]:
         """The members of the sorted set at ``key``, ordered —
-        Redis SORT, read-only form (there is no STORE yet,
-        though a list type now exists to store the result
-        into, and lists are not sortable yet either, so the
-        sortable
-        collections are the sorted set and the geo set, which
-        TYPE already answers as "zset"). A missing key sorts
+        Redis SORT, read form (the STORE form is the ``sort``
+        log command in ``apply``, which orders through this
+        method and lands the result as a list; lists are not
+        sortable yet either, so the sortable collections are
+        the sorted set and the geo set, which TYPE already
+        answers as "zset"). A missing key sorts
         to an empty list; any other value kind is WRONGTYPE,
         as a hash is in Redis. By default members order
         numerically ascending by their own value — a member
@@ -8677,7 +8808,8 @@ class KVStore:
                 return None
             if (found is None or is_hash(found)
                     or is_zset(found) or is_geo(found)
-                    or is_stream(found) or is_hll(found)):
+                    or is_stream(found) or is_hll(found)
+                    or is_list(found)):
                 return None
             return found
 

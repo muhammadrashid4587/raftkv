@@ -6757,9 +6757,54 @@ entries left in `log.jsonl` are dropped by their index on reload.
   blob, so it is O(list) even when MAXLEN stops the
   comparisons early — fine at this scale, not a quicklist —
   and there is still no SORT STORE into a list yet.
+  Since v0.128.0 SORT can store: `sort key [--by pattern]
+  [--limit offset count] [--get pattern ...] [--desc]
+  [--alpha] --store destination`
+  (`Session.sort(key, ..., store=destination)`,
+  `client.sort(addr, key, ..., store=destination)`, `sort
+  --store` on the CLI printing the stored count with the
+  `--client-id`/`--request-id` dedup flags, and a pipeline
+  write op — a pipelined sort without a store is still
+  rejected, since the pipeline carries writes only) is Redis
+  SORT ... STORE: the same ordering the read form answers,
+  landed at the destination as a list, answering how many
+  elements were stored in the `sort` field (the
+  GET-expanded count when patterns are given, a GET miss
+  stored as an empty string, as Redis stores it). With a
+  store destination the command stops being a read: it is a
+  log write decided at apply time like a zrangestore, so a
+  dedup retry returns the first attempt's count instead of
+  storing again over a changed source, and the ordering is
+  computed whole before anything is written, so the
+  destination may be the source itself and BY/GET patterns
+  naming the destination read it as it stood. The
+  destination is a fresh set of the result — whatever kind
+  it held is replaced and any deadline it had is cleared —
+  and an empty result (a missing source, a LIMIT window
+  past the end) deletes the destination outright instead
+  of storing an empty list, firing a `del` watch event; a
+  stored result fires `set` on the destination, and an
+  empty result with nothing to delete fires nothing. A
+  source of any other kind fails `sort_failed`/`wrongtype`
+  and a non-numeric member under a numeric sort
+  `sort_failed`/`not_a_number`, both committed entries
+  writing nothing; bad options are client errors rejected
+  before anything logs. `tests/test_sort.py` proves it:
+  BY/GET/LIMIT/DESC stored results and counts, GET misses
+  as empty strings, overwrite clearing the deadline,
+  empty-result deletion both ways, destination-is-source,
+  WRONGTYPE and non-numeric failures writing nothing, bad
+  args, the watch set/set/del sequence with failed and
+  no-change stores firing nothing, a dedup retry, and
+  session/module/pipeline/CLI end to end. The honest
+  limits: lists and sets are still not sortable (only the
+  sorted set and the geo set are, as before — so the list
+  SORT STORE produces cannot itself be sorted yet), and
+  the stored list is the same JSON blob as every list
+  here, re-encoded whole on every later push or pop.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: SORT STORE into a list (the
-  type now exists for it), or OBJECT IDLETIME/FREQ on top of
-  last-access tracking designed for it (which TOUCH would
-  then feed).
+  by the next run — candidate: SORT over a list source (the
+  type SORT STORE now produces), or OBJECT IDLETIME/FREQ on
+  top of last-access tracking designed for it (which TOUCH
+  would then feed).
