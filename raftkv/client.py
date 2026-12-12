@@ -245,7 +245,7 @@ class Session:
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
                     "sinterstore_failed", "sunionstore_failed",
-                    "sdiffstore_failed",
+                    "sdiffstore_failed", "spop_failed",
                     "rename_failed", "renamenx_failed", "copy_failed",
                     "sort_failed",
                     "restore_failed",
@@ -551,7 +551,7 @@ class Session:
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
                             "sinterstore_failed", "sunionstore_failed",
-                            "sdiffstore_failed",
+                            "sdiffstore_failed", "spop_failed",
                             "rename_failed", "renamenx_failed",
                             "copy_failed", "sort_failed",
                             "restore_failed")
@@ -2956,6 +2956,66 @@ class Session:
         See _set_algebra_store."""
         return self._set_algebra_store("sdiffstore", dest, keys)
 
+    def spop(self, key: str,
+             count: int | None = None) -> dict:
+        """Remove and return random member(s) of the set at
+        ``key``, Redis SPOP: without ``count`` the reply carries
+        ``spop`` — one member, or None when the key does not
+        exist; with a count (0 or more) it carries the list of
+        up to that many distinct members, an empty list for a
+        missing key or a count of 0, and a count past the set's
+        size pops the whole set. Popping the last member
+        deletes the key, deadline and all; a pop that leaves
+        members behind keeps the deadline, like an srem. The
+        leader fixes the draw's seed in the log entry, so every
+        replica pops the same members and a retry with the same
+        session id returns the first attempt's members instead
+        of popping more. A non-set value fails with
+        ``spop_failed`` / ``wrongtype``. The write watermark
+        advances from the reply's index, like any other write —
+        a missing-key pop too, since it still committed its
+        entry."""
+        msg: dict = {"type": "client", "op": "spop", "key": key}
+        if count is not None:
+            msg["count"] = count
+        return self._write(msg)
+
+    def srandmember(self, key: str,
+                    count: int | None = None) -> dict:
+        """Draw random member(s) of the set at ``key`` without
+        removing them, Redis SRANDMEMBER: one member in the
+        ``member`` field with no ``count`` (None when the key
+        does not exist), or a list in ``members`` with one — a
+        positive count draws distinct members, at most the size
+        of the set, a negative count draws with replacement,
+        and 0 draws []. A non-set value is a client error, not
+        a member. Same ReadIndex path and session watermark as
+        ``smembers``: a draw after your own sadd draws from the
+        members that sadd added. The draw happens at serve
+        time, so two identical calls may answer different
+        members, exactly as in Redis."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "srandmember",
+                     "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if count is not None:
+            msg["count"] = count
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def rpop(self, key: str, count: int | None = None) -> dict:
         """Remove and return the tail element(s) of the list at
         ``key``, Redis RPOP: without ``count`` the reply carries
@@ -4986,7 +5046,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     non-empty list of at most 1000 [field, value] string pairs,
     ``hdel`` a string key and a non-empty list of at most 1000
     string fields, ``sadd`` / ``srem`` a string key and a
-    non-empty list of at most 1000 string members, ``setex`` a
+    non-empty list of at most 1000 string members, ``spop`` a
+    string key plus an optional non-negative integer ``count``,
+    ``setex`` a
     string key and
     value plus an integer ``seconds`` from 1 to 1000000 — the
     wall-clock TTL, whose absolute deadline the leader fixes at
@@ -5026,7 +5088,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel", "sadd", "srem", "sinterstore",
+                    "hset", "hdel", "sadd", "srem", "spop",
+                    "sinterstore",
                     "sunionstore", "sdiffstore",
                     "lpush", "rpush", "lpop", "rpop",
                     "lrem", "lset", "ltrim", "linsert",
@@ -5050,7 +5113,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, sadd, srem, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, srem, spop, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5435,7 +5498,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": f"pipeline {name} members must be "
                                    "a list of 1 to 1000 strings"}
         msg["members"] = list(members)
-    if name in ("lpop", "rpop"):
+    if name in ("lpop", "rpop", "spop"):
         # The optional ``count`` rides along with a pipelined
         # pop, validated here so a malformed one never goes on
         # the wire: a non-negative integer — the same shape the
@@ -8665,6 +8728,46 @@ def sdiffstore(node_addr: tuple[str, int], dest: str,
         node_addr, "sdiffstore", dest, keys, timeout)
 
 
+def spop(node_addr: tuple[str, int], key: str,
+         count: int | None = None, timeout: float = 12.0) -> dict:
+    """Remove and return random member(s) of the set at
+    ``key``, following leader redirects like ``request`` —
+    Redis SPOP. One request appends the spop entry, whose seed
+    the leader fixes at log time, so every replica pops the
+    same members: the reply carries ``spop`` — one member, or
+    None for a missing key; with ``count`` given, a list of up
+    to that many distinct members instead, an empty list for a
+    missing key or a count of 0 — or ``spop_failed`` /
+    ``wrongtype`` when the value is not a set. Popping the last
+    member deletes the key; a pop that leaves members behind
+    keeps the TTL deadline, like an srem."""
+    msg: dict = {"type": "client", "op": "spop", "key": key}
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
+
+
+def srandmember(node_addr: tuple[str, int], key: str,
+                count: int | None = None,
+                timeout: float = 12.0) -> dict:
+    """Draw random member(s) of the set at ``key`` without
+    removing them, following leader redirects like ``request``
+    — Redis SRANDMEMBER. Served through the leader's ReadIndex
+    path; with no count the reply carries ``member`` (one
+    member, None when the key does not exist), with a count it
+    carries ``members`` instead — a positive count draws
+    distinct members, at most the size of the set, a negative
+    count draws with replacement, 0 draws [] — plus
+    ``read_index`` / ``read_term``. A non-set value is a client
+    error, not a member. The draw happens at serve time, so
+    two identical calls may answer different members."""
+    msg: dict = {"type": "client", "op": "srandmember",
+                 "key": key}
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
+
+
 def rpop(node_addr: tuple[str, int], key: str,
          count: int | None = None, timeout: float = 12.0) -> dict:
     """Remove and return the tail element(s) of the list at
@@ -11409,6 +11512,36 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
         _p.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_spop = sub.add_parser(
+        "spop",
+        help="remove and print a random member of the set at "
+             "key ((nil) when the key does not exist); with a "
+             "count, remove and print up to that many distinct "
+             "members as a JSON list; popping the last member "
+             "deletes the key")
+    p_spop.add_argument("key")
+    p_spop.add_argument("count", nargs="?", type=int, default=None,
+                        help="how many members to pop "
+                             "(0 or more)")
+    p_spop.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_spop.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_srandmember = sub.add_parser(
+        "srandmember",
+        help="print a random member of the set at key without "
+             "removing it, or with a count a list of random "
+             "members (a positive count draws distinct members, "
+             "a negative count draws with replacement)")
+    p_srandmember.add_argument("key")
+    p_srandmember.add_argument("count", nargs="?", type=int,
+                               default=None,
+                               help="how many members to draw "
+                                    "(default: one member, printed "
+                                    "bare)")
     p_rpop = sub.add_parser(
         "rpop",
         help="remove and print the tail element of the list at "
@@ -12378,7 +12511,8 @@ def main(argv: list[str] | None = None) -> int:
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "sadd", "smembers", "srem", "scard",
-              "sismember", "sinterstore", "sunionstore",
+              "sismember", "spop", "srandmember",
+              "sinterstore", "sunionstore",
               "sdiffstore",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex", "lpos",
@@ -12754,7 +12888,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["members"] = args.members
     if op == "sismember":
         msg["member"] = args.member
-    if op in ("lpop", "rpop") and args.count is not None:
+    if op in ("lpop", "rpop", "spop",
+              "srandmember") and args.count is not None:
         msg["count"] = args.count
     if op == "lindex":
         msg["index"] = args.index
@@ -12947,7 +13082,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
-              "srem", "sinterstore", "sunionstore", "sdiffstore",
+              "srem", "spop", "sinterstore", "sunionstore", "sdiffstore",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -13178,6 +13313,18 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("scard"))
         elif op == "sismember":
             print(resp.get("sismember"))
+        elif op == "spop":
+            popped = resp.get("spop")
+            if isinstance(popped, list):
+                print(json.dumps(popped))
+            else:
+                print(popped if popped is not None else "(nil)")
+        elif op == "srandmember":
+            if "members" in resp:
+                print(json.dumps(resp.get("members")))
+            else:
+                member = resp.get("member")
+                print(member if member is not None else "(nil)")
         elif op == "lindex":
             element = resp.get("lindex")
             print(element if element is not None else "(nil)")

@@ -1,7 +1,8 @@
 """Tests for raftkv sets: SADD / SMEMBERS (v0.130.0),
 SREM / SCARD / SISMEMBER (v0.131.0),
 SINTER / SUNION / SDIFF (v0.132.0),
-SINTERSTORE / SUNIONSTORE / SDIFFSTORE (v0.133.0).
+SINTERSTORE / SUNIONSTORE / SDIFFSTORE (v0.133.0),
+SPOP / SRANDMEMBER (v0.134.0).
 
 ``sadd key member [member ...]`` adds members to the set at
 the key and answers how many were not already present, Redis
@@ -28,6 +29,13 @@ destination and answer how many members were stored, Redis
 SINTERSTORE/SUNIONSTORE/SDIFFSTORE: log writes decided at
 apply time (dedup, watch set/del, destination deadline
 cleared, empty result deletes the destination).
+``spop key [count]`` removes and answers random member(s),
+Redis SPOP: a log write whose draw seed the leader fixes in
+the entry, so every replica pops the same members from the
+set as of the entry's log position (dedup, watch set/del,
+deadline kept while members remain, last member deletes the
+key). ``srandmember key [count]`` draws random member(s)
+without removing them, Redis SRANDMEMBER, on the read path.
 """
 
 import subprocess
@@ -48,6 +56,8 @@ from raftkv.client import sunion as client_sunion
 from raftkv.client import sismember as client_sismember
 from raftkv.client import smembers as client_smembers
 from raftkv.client import srem as client_srem
+from raftkv.client import spop as client_spop
+from raftkv.client import srandmember as client_srandmember
 from raftkv.store import KVStore
 
 
@@ -902,6 +912,318 @@ class TestSetAlgebraStoreCluster(unittest.TestCase):
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 self.assertEqual(out.stdout.strip(), "3")
+        finally:
+            cluster.stop_all()
+
+
+class TestSetPopStore(unittest.TestCase):
+    def test_spop_deterministic_draw(self):
+        # The same seed over the same members pops the same
+        # members on every replica: the draw is a pure function
+        # of (state before, command), seed included.
+        outcomes = []
+        for _ in range(2):
+            store = KVStore()
+            store.apply({"op": "sadd", "key": "k",
+                         "members": ["a", "b", "c", "d", ""]})
+            resp = store.apply({"op": "spop", "key": "k",
+                                "seed": 42})
+            self.assertEqual(resp.get("status"), "ok", resp)
+            popped = resp.get("spop")
+            self.assertIn(popped, ["a", "b", "c", "d", ""])
+            self.assertNotIn(popped, store.smembers("k"))
+            resp = store.apply({"op": "spop", "key": "k",
+                                "count": 2, "seed": 7})
+            pair = resp.get("spop")
+            self.assertEqual(len(pair), 2, resp)
+            self.assertEqual(len(set(pair)), 2, resp)
+            for member in pair:
+                self.assertNotIn(member, store.smembers("k"))
+            outcomes.append((popped, pair, store.smembers("k")))
+        self.assertEqual(outcomes[0], outcomes[1])
+        # Count 0 pops nothing; a count past the size pops the
+        # whole set and deletes the key; a missing key answers
+        # None / [].
+        store = KVStore()
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["x", "y"]})
+        resp = store.apply({"op": "spop", "key": "k",
+                            "count": 0, "seed": 1})
+        self.assertEqual(resp.get("spop"), [], resp)
+        self.assertEqual(store.smembers("k"), ["x", "y"])
+        resp = store.apply({"op": "spop", "key": "k",
+                            "count": 10, "seed": 1})
+        self.assertEqual(sorted(resp.get("spop")), ["x", "y"],
+                         resp)
+        self.assertTrue(resp.get("deleted"), resp)
+        self.assertEqual(store.key_type("k"), "none")
+        resp = store.apply({"op": "spop", "key": "k", "seed": 1})
+        self.assertIsNone(resp.get("spop"), resp)
+        resp = store.apply({"op": "spop", "key": "k",
+                            "count": 3, "seed": 1})
+        self.assertEqual(resp.get("spop"), [], resp)
+
+    def test_spop_wrongtype_bad_args_and_deadline(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"},
+                    index=1)
+        resp = store.apply({"op": "spop", "key": "s",
+                            "seed": 1}, index=2)
+        self.assertEqual(resp.get("status"), "spop_failed", resp)
+        self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("s"), "v")
+        for bad in ({"count": -1, "seed": 1},
+                    {"count": 1.5, "seed": 1},
+                    {"count": True, "seed": 1},
+                    {"seed": "x"}, {"seed": True}, {}):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "spop", "key": "s", **bad},
+                            index=2)
+        # A pop that leaves members keeps the deadline; popping
+        # the last member takes it with the key.
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a", "b"]}, index=3)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=4)
+        resp = store.apply({"op": "spop", "key": "k",
+                            "seed": 3}, index=5)
+        self.assertEqual(resp.get("status"), "ok", resp)
+        self.assertEqual(len(store.smembers("k")), 1)
+        store.expire_up_to(9)
+        self.assertEqual(store.key_type("k"), "none")
+
+    def test_srandmember_draws_without_removing(self):
+        store = KVStore()
+        self.assertIsNone(store.srandmember("nope"))
+        self.assertEqual(store.srandmember("nope", 3), [])
+        self.assertEqual(store.srandmember("nope", -3), [])
+        store.apply({"op": "sadd", "key": "k",
+                     "members": ["a", "b", "c"]})
+        seen = {store.srandmember("k") for _ in range(100)}
+        self.assertTrue(seen <= {"a", "b", "c"}, seen)
+        self.assertGreater(len(seen), 1, seen)
+        drawn = store.srandmember("k", 2)
+        self.assertEqual(len(set(drawn)), 2, drawn)
+        self.assertEqual(sorted(store.srandmember("k", 10)),
+                         ["a", "b", "c"])
+        self.assertEqual(store.srandmember("k", 0), [])
+        drawn = store.srandmember("k", -10)
+        self.assertEqual(len(drawn), 10, drawn)
+        self.assertTrue(set(drawn) <= {"a", "b", "c"}, drawn)
+        # Nothing was removed.
+        self.assertEqual(store.smembers("k"), ["a", "b", "c"])
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        with self.assertRaises(TypeError):
+            store.srandmember("s")
+        with self.assertRaises(TypeError):
+            store.srandmember("s", 2)
+        for bad in (1.5, "two", True):
+            with self.assertRaises(ValueError):
+                store.srandmember("k", bad)
+            with self.assertRaises(ValueError):
+                store.srandmember("nope", bad)
+
+
+class TestSetPopCluster(unittest.TestCase):
+    def test_spop_watch_dedup_wrongtype_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("k", events.append)
+            write(addr, "sadd", key="k",
+                  members=["a", "b", "c", "d"])
+            resp = write(addr, "spop", key="k", count=2)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            popped = resp.get("spop")
+            self.assertEqual(len(set(popped)), 2, resp)
+            resp = write(addr, "smembers", key="k")
+            self.assertEqual(
+                sorted(popped + resp.get("members")),
+                ["a", "b", "c", "d"], resp)
+            # Missing key and count 0 pop nothing.
+            resp = write(addr, "spop", key="nope")
+            self.assertIsNone(resp.get("spop"), resp)
+            resp = write(addr, "spop", key="k", count=0)
+            self.assertEqual(resp.get("spop"), [], resp)
+            # Wrongtype fails its entry; bad counts log nothing.
+            write(addr, "set", key="s", value="v")
+            resp = write(addr, "spop", key="s")
+            self.assertEqual(resp.get("status"), "spop_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "wrongtype",
+                             resp)
+            for bad in (-1, "x", 1.5, True):
+                resp = write(addr, "spop", key="k", count=bad)
+                self.assertEqual(resp.get("status"), "error",
+                                 resp)
+            # Popping the rest deletes the key.
+            resp = write(addr, "spop", key="k", count=10)
+            self.assertEqual(len(resp.get("spop")), 2, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = write(addr, "type", key="k")
+            self.assertEqual(resp.get("key_type"), "none", resp)
+            # Dedup: a retry returns the first attempt's member
+            # and pops nothing more.
+            write(addr, "sadd", key="k", members=["x", "y", "z"])
+            first = write(addr, "spop", key="k",
+                          client_id="popper", request_id="1")
+            retry = write(addr, "spop", key="k",
+                          client_id="popper", request_id="1")
+            self.assertEqual(first.get("spop"),
+                             retry.get("spop"), retry)
+            resp = write(addr, "scard", key="k")
+            self.assertEqual(resp.get("scard"), 2, resp)
+            # Events: sadd, partial pop, pop-the-rest del, sadd,
+            # deduped pop; the missing/count-0/wrongtype/
+            # bad-arg/retry writes fired nothing.
+            deadline = time.monotonic() + 5.0
+            while len(events) < 5 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual([e["op"] for e in events],
+                             ["set", "set", "del", "set", "set"],
+                             events)
+        finally:
+            cluster.stop_all()
+
+    def test_srandmember_bad_args_wrongtype_and_stale(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            write(addr, "sadd", key="k",
+                  members=["a", "b", "c"])
+            resp = write(addr, "srandmember", key="k")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIn(resp.get("member"), ["a", "b", "c"],
+                          resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            resp = write(addr, "srandmember", key="k", count=10)
+            self.assertEqual(sorted(resp.get("members")),
+                             ["a", "b", "c"], resp)
+            resp = write(addr, "srandmember", key="k", count=-5)
+            self.assertEqual(len(resp.get("members")), 5, resp)
+            resp = write(addr, "srandmember", key="k", count=0)
+            self.assertEqual(resp.get("members"), [], resp)
+            resp = write(addr, "srandmember", key="nope")
+            self.assertIsNone(resp.get("member"), resp)
+            resp = write(addr, "srandmember", key="nope",
+                         count=3)
+            self.assertEqual(resp.get("members"), [], resp)
+            # Draws remove nothing.
+            resp = write(addr, "scard", key="k")
+            self.assertEqual(resp.get("scard"), 3, resp)
+            write(addr, "set", key="s", value="v")
+            for fields in ({"key": "s"}, {"key": "s", "count": 2},
+                           {"key": "k", "count": "x"},
+                           {"key": "k", "count": 1.5},
+                           {"key": "k", "count": True}):
+                resp = write(addr, "srandmember", **fields)
+                self.assertEqual(resp.get("status"), "error",
+                                 resp)
+            # Stale srandmember from a follower lease.
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = write(cluster.addrs[follower.id],
+                             "srandmember", key="k", count=10,
+                             stale_ok=True)
+                if (sorted(resp.get("members") or [])
+                        == ["a", "b", "c"]
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(sorted(resp.get("members") or []),
+                             ["a", "b", "c"], resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_session_module_cli_and_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                session.sadd("k", ["a", "b", "c", "d"])
+                # Read-your-writes draw through the session.
+                resp = session.srandmember("k", count=10)
+                self.assertEqual(sorted(resp.get("members")),
+                                 ["a", "b", "c", "d"], resp)
+                resp = session.spop("k", count=2)
+                popped = resp.get("spop")
+                self.assertEqual(len(set(popped)), 2, resp)
+                resp = session.smembers("k")
+                self.assertEqual(
+                    sorted(popped + resp.get("members")),
+                    ["a", "b", "c", "d"], resp)
+                replies = session.pipeline(
+                    [{"op": "spop", "key": "k"},
+                     {"op": "spop", "key": "k", "count": 0},
+                     {"op": "spop", "key": "k", "count": -1},
+                     {"op": "srandmember", "key": "k"}])
+                self.assertIn(replies[0].get("spop"),
+                              ["a", "b", "c", "d"], replies)
+                self.assertEqual(replies[1].get("spop"), [],
+                                 replies)
+                # A bad count never goes on the wire, and a
+                # read is not a pipeline op.
+                self.assertEqual(replies[2].get("status"),
+                                 "error", replies)
+                self.assertEqual(replies[3].get("status"),
+                                 "error", replies)
+                resp = session.scard("k")
+                self.assertEqual(resp.get("scard"), 1, resp)
+            resp = client_srandmember(addr, "k", count=10)
+            self.assertEqual(len(resp.get("members")), 1, resp)
+            resp = client_spop(addr, "k", count=10)
+            self.assertEqual(len(resp.get("spop")), 1, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = client_spop(addr, "k")
+            self.assertIsNone(resp.get("spop"), resp)
+            resp = client_srandmember(addr, "k")
+            self.assertIsNone(resp.get("member"), resp)
+            host, port = addr
+            write(addr, "sadd", key="c", members=["only"])
+            for argv, expected in (
+                    (["srandmember", "c"], "only"),
+                    (["srandmember", "c", "5"], '["only"]'),
+                    (["srandmember", "gone"], "(nil)"),
+                    (["srandmember", "gone", "3"], "[]"),
+                    (["spop", "c"], "only"),
+                    (["spop", "c"], "(nil)"),
+                    (["spop", "c", "3"], "[]")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+            # Dedup flags wire through the CLI: the same
+            # client/request id pops once and prints the same
+            # member twice.
+            write(addr, "sadd", key="c", members=["m", "n"])
+            outputs = []
+            for _ in range(2):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", "spop", "c",
+                     "--client-id", "cli-popper",
+                     "--request-id", "1"],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                outputs.append(out.stdout.strip())
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertIn(outputs[0], ("m", "n"))
+            resp = write(addr, "scard", key="c")
+            self.assertEqual(resp.get("scard"), 1, resp)
         finally:
             cluster.stop_all()
 

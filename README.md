@@ -6972,3 +6972,50 @@ entries left in `log.jsonl` are dropped by their index on reload.
   decided at apply time, like a zrandmember), or OBJECT
   IDLETIME/FREQ on top of last-access tracking designed for
   it (which TOUCH would then feed).
+  Since v0.134.0 the set surface gains random draws:
+  `spop key [count]` (`Session.spop(key, count)`,
+  `client.spop(addr, key, count)`, `spop` on the CLI with the
+  dedup flags, and a pipeline write op) removes and answers
+  random member(s) in the `spop` field — one member with no
+  count (None for a missing key), a list of up to `count`
+  distinct members with one (a count of 0 pops nothing, a
+  count past the size pops the whole set) — Redis SPOP, and
+  `srandmember key [count]` (`Session.srandmember(key,
+  count)`, `client.srandmember(addr, key, count)`,
+  `srandmember` on the CLI) draws the same shapes without
+  removing anything — a positive count distinct, a negative
+  count with replacement, 0 empty — Redis SRANDMEMBER.
+  SRANDMEMBER is a pure read on the same ReadIndex/lease path
+  as SMEMBERS, drawn at serve time, so two identical calls may
+  answer different members and it is not a pipeline op. SPOP
+  removes, so its randomness has to reach the log: the leader
+  fixes a random seed in the entry itself, and every replica's
+  apply draws `random.Random(seed).sample` over the sorted
+  members at that exact log position — a pure function of the
+  state and the command, so all replicas pop the same members,
+  a dedup retry returns the first attempt's members instead of
+  popping more, and two concurrent pops can never name the
+  same member the way leader-picked members from a stale
+  applied state could. Popping the last member deletes the key
+  outright, deadline and all, like an srem; a pop that leaves
+  members keeps the deadline and fires a `set` watch event (a
+  `del` when the key goes, nothing for a missing key or a
+  count of 0), and a non-set key fails `spop_failed`/
+  `wrongtype` writing nothing; a negative count is a client
+  error and appends nothing. `tests/test_set.py` proves it:
+  the same seed popping the same members on two stores, count
+  forms with 0/oversize/missing, WRONGTYPE and bad count/seed,
+  deadline kept and dropped with the key, SRANDMEMBER distinct/
+  replacement/oversize draws removing nothing, the watch
+  sequence with missing/count-0/failed/bad-arg/dedup-retry pops
+  firing nothing, stale follower-lease SRANDMEMBER, and
+  session/module/pipeline/CLI end to end. The honest limits:
+  the seed rides in the log entry in the clear, so the draw is
+  predictable to anyone who can read the log — fine for a
+  portfolio store, not a lottery — and every pop re-encodes
+  the whole JSON blob, O(set).
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: OBJECT IDLETIME/FREQ on top of
+  last-access tracking designed for it (which TOUCH would then
+  feed), or SMOVE between sets.

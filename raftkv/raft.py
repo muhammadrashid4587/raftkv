@@ -1703,7 +1703,7 @@ class RaftNode:
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
                 # zunionstore, zinterstore, zrangestore, zdiffstore,
-                # sinterstore, sunionstore, sdiffstore,
+                # sinterstore, sunionstore, sdiffstore, spop,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -1994,6 +1994,30 @@ class RaftNode:
                     # remain. Removing nothing fires nothing,
                     # like an hdel that removed nothing; a
                     # failed srem wrote nothing either.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
+                elif (op == "spop" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("spop") not in (None, [])):
+                    # A spop that popped members fires like the
+                    # change it made: a ``del`` when the last
+                    # member took the key with it, a ``set``
+                    # with the new blob while members remain.
+                    # Popping nothing — a missing key or a count
+                    # of 0, whose reply field is None or [] —
+                    # changed nothing, so it fires nothing, like
+                    # an srem that removed nothing; an empty
+                    # string member is a real pop and fires,
+                    # since "" is neither None nor []. A failed
+                    # spop wrote nothing either.
                     if result.get("deleted"):
                         self.watch.notify(entry["command"]["key"],
                                           None, "del",
@@ -2537,7 +2561,7 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "sadd", "srem", "sinterstore",
+                           "sadd", "srem", "spop", "sinterstore",
                            "sunionstore", "sdiffstore",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
@@ -2653,7 +2677,8 @@ class RaftNode:
         wrongtype / overflow for a zunionstore / zinterstore; the
         count of members in the stored set, or wrongtype for a
         zrangestore / zdiffstore / sinterstore / sunionstore /
-        sdiffstore; the entry
+        sdiffstore; the member(s) popped, or wrongtype for a
+        spop; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3915,7 +3940,8 @@ class RaftNode:
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
                       "sadd", "smembers", "srem", "scard",
-                      "sismember", "sinterstore", "sunionstore",
+                      "sismember", "spop", "srandmember",
+                      "sinterstore", "sunionstore",
                       "sdiffstore",
                       "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
@@ -3959,7 +3985,8 @@ class RaftNode:
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "sadd/smembers/srem/scard/"
-                             "sismember/sinterstore/sunionstore/"
+                             "sismember/spop/srandmember/"
+                             "sinterstore/sunionstore/"
                              "sdiffstore/"
                              "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
@@ -4355,6 +4382,45 @@ class RaftNode:
                 return error
             return self._serve_read(sismember_key=key,
                                     sismember_member=member,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "srandmember":
+            # Random member(s) of a set: one member with no
+            # count — None when the key does not exist, Redis
+            # SRANDMEMBER — or a list with one: a positive count
+            # draws distinct members, at most the size of the
+            # set, a negative count draws with replacement, and
+            # 0 draws []. It rides the same ReadIndex/lease path
+            # as smembers, so the draw reflects the committed
+            # state as of the read index it names, exactly as
+            # linearizable, and a session read carries the same
+            # watermark a get would. The draw itself happens at
+            # serve time, so two identical calls may answer
+            # different members, exactly as in Redis — nothing
+            # is removed, so the randomness is in the read, not
+            # in the log, and no entry is appended (unlike
+            # spop, whose seed rides its entry). A non-set key
+            # is a client error, not a member: the payload
+            # carries its own "status": "error" (see
+            # _serve_read), like smembers' wrongtype. The count
+            # must be an integer when one is given (a bool is
+            # not one), so a malformed draw is a client error,
+            # not a member of nonsense; the store validates the
+            # same way.
+            count = msg.get("count")
+            if (count is not None
+                    and (not isinstance(count, int)
+                         or isinstance(count, bool))):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "srandmember count must be an "
+                                 "integer"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(srandmember_key=key,
+                                    srandmember_count=count,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -5819,6 +5885,34 @@ class RaftNode:
                                  "of 1 to "
                                  f"{SREM_MAX_MEMBERS} strings"}
             command["members"] = list(members)
+        if op == "spop":
+            # Remove and return random member(s) of a set: the
+            # optional count must be a non-negative integer (a
+            # bool is not one) — Redis rejects a negative
+            # count, and a count of 0 pops nothing and answers
+            # an empty list. The seed the draw will use is
+            # fixed here, before the entry is logged, and rides
+            # in the command itself, so every replica's apply
+            # draws the same members from the set as of the
+            # entry's log position — fixing it at log time
+            # (rather than drawing at apply time, when
+            # followers would each roll their own) is what
+            # keeps the pop identical across nodes, the same
+            # fix-at-log-time as a setex deadline. A retry
+            # whose first attempt already applied never logs
+            # again, so its fresh seed is harmless there.
+            # Whether the key holds a set, and what pops, is
+            # decided at apply time.
+            count = msg.get("count")
+            if count is not None:
+                if (not isinstance(count, int)
+                        or isinstance(count, bool) or count < 0):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "spop count must be a "
+                                     "non-negative integer"}
+                command["count"] = count
+            command["seed"] = random.getrandbits(64)
         if op in ("sinterstore", "sunionstore", "sdiffstore"):
             # Store set algebra at the destination (this
             # message's key): the sources must be a non-empty
@@ -8767,6 +8861,8 @@ class RaftNode:
                     scard_key: str | None = None,
                     sismember_key: str | None = None,
                     sismember_member: str | None = None,
+                    srandmember_key: str | None = None,
+                    srandmember_count: int | None = None,
                     set_algebra_op: str | None = None,
                     set_algebra_keys: list[str] | None = None,
                     lindex_key: str | None = None,
@@ -9620,6 +9716,27 @@ class RaftNode:
                     return {"sismember": self.sm.sismember(
                         sismember_key, sismember_member)}
                 except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if srandmember_key is not None:
+                # Random member(s) of a set: one member with no
+                # count — None when the key does not exist — or
+                # a list with one, distinct for a positive
+                # count, with replacement for a negative one,
+                # Redis SRANDMEMBER — with the same wrongtype
+                # rule as smembers: a non-set value is a client
+                # error, not a member, carried the same way. A
+                # bad count is the same kind of error, from the
+                # store's own validation. The draw happens here,
+                # at serve time, off the applied state — so the
+                # answer is one draw from one read index, and a
+                # retry of the read may draw differently.
+                try:
+                    drawn = self.sm.srandmember(
+                        srandmember_key, srandmember_count)
+                    if srandmember_count is None:
+                        return {"member": drawn}
+                    return {"members": drawn}
+                except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if set_algebra_op is not None:
                 # The intersection / union / difference of

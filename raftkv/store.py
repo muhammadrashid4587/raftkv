@@ -1601,7 +1601,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
-        "sinterstore", "sunionstore", "sdiffstore", "lpush",
+        "sinterstore", "sunionstore", "sdiffstore", "spop", "lpush",
         "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
@@ -2961,6 +2961,80 @@ class KVStore:
                 self._data[key] = _set_value(remaining)
             return {"type": "client_response", "status": "ok",
                     "srem": removed}
+        elif op == "spop":
+            # Remove and return random member(s) of a set, Redis
+            # SPOP: without ``count`` the reply carries ``spop`` —
+            # one member, or None when the key does not exist;
+            # with a count (0 or more) it carries the list of up
+            # to that many distinct members, an empty list for a
+            # missing key or a count of 0, and a count past the
+            # set's size pops the whole set. The randomness is
+            # fixed before the entry is logged: the leader draws
+            # a ``seed`` and stores it in the command, and the
+            # draw here is random.Random(seed).sample over the
+            # sorted members at this exact point in the log — a
+            # pure function of (state before, command), so every
+            # replica pops the same members and a dedup retry
+            # returns the first attempt's members instead of
+            # popping more. Drawing from the members present at
+            # apply time (rather than members the leader picked
+            # from its applied state before logging) is what
+            # keeps two concurrent pops from naming the same
+            # member, and a pop racing a sadd/srem still pops
+            # from the set as of its own log position. A missing
+            # key is a no-op, not an error; a key holding
+            # anything but a set fails WRONGTYPE writing
+            # nothing. Popping the last member deletes the key
+            # outright, deadline and all, like an srem, and the
+            # reply carries ``deleted`` so the apply path fires
+            # a ``del`` watch event; a pop that leaves members
+            # behind keeps the deadline. Count and seed were
+            # validated on the leader; a hand-built entry with a
+            # bad count or no seed still raises.
+            key = command["key"]
+            count = command.get("count")
+            if count is not None and (
+                    not isinstance(count, int)
+                    or isinstance(count, bool) or count < 0):
+                raise ValueError(
+                    "spop count must be a non-negative integer")
+            seed = command.get("seed")
+            if not isinstance(seed, int) or isinstance(seed, bool):
+                raise ValueError("spop seed must be an integer")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "spop": None if count is None else []}
+            if not is_set(current):
+                return {"type": "client_response",
+                        "status": "spop_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "spop failed: value of "
+                                 f"{key!r} is not a set"}
+            members = _set_members(current)
+            want = 1 if count is None else count
+            popped = random.Random(seed).sample(
+                members, min(want, len(members)))
+            if popped:
+                remaining = set(members) - set(popped)
+                if not remaining:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if idx < len(self._keys) and self._keys[idx] == key:
+                        del self._keys[idx]
+                    self._expiry.pop(key, None)
+                    self._wall_expiry.pop(key, None)
+                    return {"type": "client_response",
+                            "status": "ok",
+                            "spop": (popped[0] if count is None
+                                     else popped),
+                            "deleted": True}
+                self._data[key] = _set_value(remaining)
+            return {"type": "client_response", "status": "ok",
+                    "spop": (popped[0] if count is None and popped
+                             else popped if count is not None
+                             else None)}
         elif op in ("sinterstore", "sunionstore", "sdiffstore"):
             # Store the intersection / union / difference of
             # several sets at the destination key, Redis
@@ -6734,6 +6808,50 @@ class KVStore:
         """Members of the first set at ``keys`` held by no later
         source, sorted — Redis SDIFF. See _set_algebra."""
         return self._set_algebra("sdiff", keys)
+
+    def srandmember(self, key: str,
+                    count: int | None = None):
+        """Random member(s) of the set at ``key``, Redis
+        SRANDMEMBER. With no ``count`` one member is drawn at
+        random — None when the key does not exist, like Redis
+        answering nil. With a ``count`` a list is drawn: a
+        positive count draws distinct members, at most the size
+        of the set, so a count larger than the set returns
+        every member once; a negative count draws ``-count``
+        members with replacement, so a member may appear more
+        than once; 0 draws []. A non-integer count (a bool is
+        not one) is a ValueError, checked before the key is
+        looked up, so a bad count is an error even on a missing
+        key. Raises TypeError when the value is not a set, like
+        ``smembers``. Pure read: no log entry, no state change
+        — the draw happens at serve time off the applied state,
+        so two identical calls may answer different members,
+        exactly as in Redis, and a stale read served from a
+        follower lease draws from the same committed state a
+        get would have read. Unlike SPOP nothing is removed,
+        so the randomness never has to reach the log."""
+        if count is not None and (not isinstance(count, int)
+                                  or isinstance(count, bool)):
+            raise ValueError(
+                "srandmember count must be an integer")
+        value = self._data.get(key)
+        if value is None:
+            return None if count is None else []
+        if not is_set(value):
+            raise TypeError(
+                f"srandmember failed: value of {key!r} is not "
+                "a set")
+        members = _set_members(value)
+        if count is None:
+            if not members:
+                return None
+            return random.choice(members)
+        if count == 0 or not members:
+            return []
+        if count > 0:
+            return random.sample(members,
+                                 min(count, len(members)))
+        return random.choices(members, k=-count)
 
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty
