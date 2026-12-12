@@ -1,13 +1,12 @@
 """Tests for raftkv TOUCH (v0.120.0).
 
 ``touch key [key ...]`` counts how many of the named keys
-exist — a key named twice counts twice, Redis TOUCH. In
-Redis TOUCH also updates each key's LRU clock, but that
-clock is local eviction metadata (Redis marks the command
-readonly and never replicates it), and this store keeps no
-access metadata or eviction policy, so there is no clock
-to update: the count is the whole observable effect, and
-TOUCH rides the same ReadIndex/lease path as a ``get``
+exist — a key named twice counts twice, Redis TOUCH. Like
+Redis, a touch also updates each present key's access
+clock on the serving node (since v0.136.0, OBJECT
+IDLETIME/FREQ metadata); that clock is local and never
+replicated (Redis marks the command readonly), so TOUCH
+still rides the same ReadIndex/lease path as a ``get``
 instead of appending a log entry. A session read carries
 the same watermark, a stale read is served from a follower
 lease, and it is not a pipeline op: the pipeline carries

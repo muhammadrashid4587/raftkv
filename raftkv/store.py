@@ -16,6 +16,7 @@ import json
 import math
 import random
 import re
+import time
 
 # Signed 64-bit bounds, the range Redis's INCR/INCRBY works in: a
 # value outside it is not an integer Redis can count, and a result
@@ -1518,6 +1519,34 @@ class KVStore:
         # replaying the log rebuilds it entry by entry, and
         # ``load`` restores it from the snapshot.
         self._wall_expiry: dict[str, float] = {}
+        # Last-access metadata for OBJECT IDLETIME / FREQ:
+        # ``_access[key]`` is ``[last_access, freq, last_decay]``
+        # — monotonic-clock seconds of the last noted access,
+        # the LFU logarithmic counter (Redis's, starting at
+        # LFU_INIT_VAL 5), and the monotonic time the counter
+        # was last decayed. Unlike ``_data`` and the deadlines
+        # this is LOCAL metadata, never replicated and never in
+        # a snapshot, exactly like Redis's LRU/LFU clock: two
+        # nodes applying the same log stamp their writes at
+        # their own apply times, a read notes access only on
+        # the node that served it, and a snapshot install
+        # restamps every key (see ``load``), the way a Redis
+        # restart resets its clock. It must never feed an
+        # ``apply`` result — results stay pure functions of
+        # (state, command) for dedup — so it is updated around
+        # ``apply``, not inside it. Both halves are tracked at
+        # once, where Redis's 24 metadata bits hold one or the
+        # other depending on the eviction policy: this store
+        # has no maxmemory policy to gate either query on, so
+        # IDLETIME and FREQ both answer, at the cost of one
+        # small entry per key. There is still no eviction;
+        # this is reporting metadata only.
+        self._access: dict[str, list] = {}
+        # The LFU counter grows probabilistically (see
+        # ``note_access``); a per-store generator keeps that
+        # randomness out of apply results and lets tests seed
+        # or bypass it.
+        self._access_rng = random.Random()
 
     # Sentinel for "key absent": distinct from any value a client can
     # store, so a CAS against a missing key is distinguishable from a
@@ -1525,6 +1554,80 @@ class KVStore:
     _MISSING = object()
 
     def apply(self, command: dict, index: int | None = None) -> dict | None:
+        """Apply one committed log command (see
+        ``_apply_command``), then note the access locally for
+        OBJECT IDLETIME / FREQ: every key the command names
+        that exists afterwards was accessed by the write —
+        created, updated, or merely looked up by a losing
+        conditional, the way Redis's lookupKeyWrite updates
+        the LRU clock before the command decides — and a
+        named key that no longer exists (deleted, popped
+        empty, renamed away) drops its metadata with it. A
+        rename carries the source's entry to the new name,
+        like Redis moving the object itself. The noting is
+        deliberately outside ``_apply_command``: access
+        metadata is local and clock-based, so it must never
+        change the result, which stays a pure function of
+        (state, command) on every node."""
+        rename_entry = None
+        if command.get("op") in ("rename", "renamenx"):
+            rename_entry = self._access.get(command.get("key"))
+        result = self._apply_command(command, index)
+        self._note_command_access(command, rename_entry)
+        return result
+
+    def _note_command_access(self, command: dict,
+                             rename_entry) -> None:
+        """Note one applied command's accesses (see
+        ``apply``). Candidate keys come from the fields
+        commands name keys in: ``key`` / ``newkey`` /
+        ``destination`` (smove) / ``src`` (copy) / ``store``
+        (sort ... STORE), the ``keys`` list (bitop and the
+        store forms), an mset's ``pairs`` (only an mset's —
+        an hset's pairs are fields, a zadd's members), and an
+        xreadgroup_multi's ``streams`` pairs. Anything that
+        is not a string, and any key absent afterwards, is
+        skipped or dropped, so a malformed or failed command
+        notes nothing it should not."""
+        candidates: list[str] = []
+        for field in ("key", "newkey", "destination", "src",
+                      "store"):
+            value = command.get(field)
+            if isinstance(value, str):
+                candidates.append(value)
+        keys = command.get("keys")
+        if isinstance(keys, list):
+            candidates.extend(k for k in keys
+                              if isinstance(k, str))
+        if command.get("op") == "mset":
+            pairs = command.get("pairs")
+            if isinstance(pairs, list):
+                candidates.extend(
+                    pair[0] for pair in pairs
+                    if isinstance(pair, (list, tuple)) and pair
+                    and isinstance(pair[0], str))
+        streams = command.get("streams")
+        if isinstance(streams, list):
+            candidates.extend(
+                pair[0] for pair in streams
+                if isinstance(pair, (list, tuple)) and pair
+                and isinstance(pair[0], str))
+        if (rename_entry is not None
+                and command.get("key") not in self._data
+                and isinstance(command.get("newkey"), str)
+                and command["newkey"] in self._data):
+            # The object moved; its clock and counter move
+            # with it instead of starting over.
+            self._access[command["newkey"]] = rename_entry
+        now = time.monotonic()
+        for key in candidates:
+            if key in self._data:
+                self.note_access(key, now=now)
+            else:
+                self._access.pop(key, None)
+
+    def _apply_command(self, command: dict,
+                       index: int | None = None) -> dict | None:
         """Apply one committed log command. Commands are dicts like
         {"op": "set", "key": "k", "value": "v"}, {"op": "mset",
         "pairs": [["k1", "v1"], ["k2", "v2"]]}, or {"op": "del",
@@ -6496,6 +6599,7 @@ class KVStore:
         expired = sorted(k for k, d in self._expiry.items() if d <= index)
         for key in expired:
             del self._expiry[key]
+            self._access.pop(key, None)
             if key in self._data:
                 del self._data[key]
                 idx = bisect.bisect_left(self._keys, key)
@@ -6530,6 +6634,7 @@ class KVStore:
                          if d <= now)
         for key in expired:
             del self._wall_expiry[key]
+            self._access.pop(key, None)
             if key in self._data:
                 del self._data[key]
                 idx = bisect.bisect_left(self._keys, key)
@@ -9155,7 +9260,8 @@ class KVStore:
             raise ValueError("exists takes a list of 1-1000 keys")
         return sum(1 for k in keys if k in self._data)
 
-    def touch(self, keys: list[str]) -> int:
+    def touch(self, keys: list[str],
+              now: float | None = None) -> int:
         """How many of ``keys`` exist and were touched — Redis
         TOUCH. A key named twice counts twice when it exists,
         exactly as Redis counts it (it walks the arguments and
@@ -9165,28 +9271,162 @@ class KVStore:
         1-1000 strings — the same cap an exists batch carries,
         for the same reason.
 
-        The honest limit is what TOUCH does in Redis beyond
-        counting: it updates each key's LRU clock, so an
-        eviction policy treats the key as recently used. This
-        store keeps no access metadata at all — no LRU/LFU
-        clock, no eviction, no OBJECT IDLETIME/FREQ — so there
-        is no clock here to update, and the count is the whole
-        observable effect. That is also why TOUCH is a read,
+        Beyond counting, a touch notes the access on each
+        present key — Redis TOUCH updating the LRU clock, so
+        OBJECT IDLETIME restarts from the touch and the LFU
+        counter may rise (see ``note_access``). A key named
+        twice is noted twice, like Redis walking the
+        arguments. That is also why TOUCH is still a read,
         not a log write: Redis itself marks it readonly (the
         LRU update is local metadata, never replicated), and
-        appending a Raft entry to record a touch no consumer
-        reads would manufacture replicated state for nothing,
-        at consensus-write cost. Pure read: no log entry, no
-        state change, no deadline moved, no watch event. If
-        eviction or idle-time reporting ever lands, last-access
-        tracking has to be designed first (a local clock, like
-        Redis, or a log-index stamp, like this store's TTLs)
-        and TOUCH revisited to feed it."""
+        appending a Raft entry to record a touch would put a
+        local clock into consensus at write cost. No log
+        entry, no value or deadline change, no watch event —
+        only the serving node's access metadata moves, so a
+        touch served from a follower lease refreshes that
+        follower's clock, not the leader's, exactly the
+        locality Redis has. ``now`` (monotonic seconds) is
+        injectable for tests."""
         if (not isinstance(keys, list) or not keys
                 or len(keys) > 1000
                 or any(not isinstance(k, str) for k in keys)):
             raise ValueError("touch takes a list of 1-1000 keys")
-        return sum(1 for k in keys if k in self._data)
+        stamp = time.monotonic() if now is None else now
+        count = 0
+        for key in keys:
+            if key in self._data:
+                count += 1
+                self.note_access(key, now=stamp)
+        return count
+
+    # Redis's LFU constants: a new key's counter starts at
+    # LFU_INIT_VAL so it is not evicted the instant it
+    # arrives, grows with probability
+    # 1 / ((counter - LFU_INIT_VAL) * lfu-log-factor + 1) per
+    # access (default factor 10), and decays by one per
+    # lfu-decay-time (default 1 minute) of idleness.
+    _LFU_INIT_VAL = 5
+    _LFU_LOG_FACTOR = 10
+    _LFU_DECAY_SECONDS = 60.0
+
+    def note_access(self, key: str,
+                    now: float | None = None,
+                    rand: float | None = None) -> bool:
+        """Record one access to ``key`` in the local access
+        metadata — the LRU/LFU clock update Redis performs
+        on a lookup. Answers False, recording nothing, when
+        the key does not exist: a miss has no object to
+        stamp. A first noted access creates the entry with
+        the LFU counter at its initial 5 (creation is not
+        itself a counted hit, so a just-written key answers
+        OBJECT FREQ 5, like Redis); a later access restamps
+        the last-access time, decays the counter for whole
+        idle minutes first, then raises it with Redis's
+        logarithmic probability, capped at 255. ``now`` is
+        monotonic seconds and ``rand`` the [0, 1) draw, both
+        injectable so tests are deterministic; production
+        callers pass neither. Local metadata only: no log
+        entry, no value or deadline change, no watch event,
+        and nothing another node can see."""
+        if not isinstance(key, str) or key not in self._data:
+            return False
+        stamp = time.monotonic() if now is None else now
+        entry = self._access.get(key)
+        if entry is None:
+            self._access[key] = [stamp, self._LFU_INIT_VAL,
+                                 stamp]
+            return True
+        self._decay_access(entry, stamp)
+        counter = entry[1]
+        if counter < 255:
+            base = max(0, counter - self._LFU_INIT_VAL)
+            probability = 1.0 / (base * self._LFU_LOG_FACTOR
+                                 + 1)
+            draw = (self._access_rng.random() if rand is None
+                    else rand)
+            if draw < probability:
+                entry[1] = counter + 1
+        entry[0] = stamp
+        return True
+
+    def _decay_access(self, entry: list, now: float) -> None:
+        """Decay one entry's LFU counter by one per whole
+        idle minute since it was last decayed, floored at
+        0 — Redis's lfu-decay-time, applied lazily when the
+        key is next accessed or its frequency read, instead
+        of by a background sampler. The decay stamp advances
+        by whole periods only, so the fractional remainder
+        is not lost."""
+        periods = int((now - entry[2])
+                      // self._LFU_DECAY_SECONDS)
+        if periods > 0:
+            entry[1] = max(0, entry[1] - periods)
+            entry[2] += periods * self._LFU_DECAY_SECONDS
+
+    def _access_entry(self, key: str,
+                      now: float) -> list | None:
+        """The access entry for a present key, creating it
+        stamped ``now`` when none exists — a key that arrived
+        without a noted access (a snapshot install restamps
+        in ``load``, so this is the hand-built-state path)
+        starts tracking at its first OBJECT query instead of
+        answering for an access nobody recorded. None when
+        the key does not exist, dropping any stale entry."""
+        if not isinstance(key, str) or key not in self._data:
+            if isinstance(key, str):
+                self._access.pop(key, None)
+            return None
+        entry = self._access.get(key)
+        if entry is None:
+            entry = [now, self._LFU_INIT_VAL, now]
+            self._access[key] = entry
+        return entry
+
+    def object_idletime(self, key: str,
+                        now: float | None = None) -> int | None:
+        """Whole seconds since ``key`` was last accessed on
+        this node — Redis OBJECT IDLETIME. None when the
+        key does not exist, Redis's nil. The query itself
+        does not count as an access (Redis marks OBJECT
+        notouch), so asking twice a second apart answers
+        one more, not 0. The clock is this node's monotonic
+        clock and the accesses are the ones this node noted
+        — writes it applied, GET/MGET and TOUCH reads it
+        served — so two nodes can honestly disagree, the
+        way Redis replicas do; other typed reads (HGET,
+        LRANGE, ...) do not note access yet, so a key read
+        only through them idles from its last write here.
+        Redis refuses IDLETIME under an LFU eviction policy
+        (its metadata bits hold the counter instead); this
+        store tracks both halves and has no policy, so it
+        always answers. ``now`` is injectable for tests."""
+        stamp = time.monotonic() if now is None else now
+        entry = self._access_entry(key, stamp)
+        if entry is None:
+            return None
+        return max(0, int(stamp - entry[0]))
+
+    def object_freq(self, key: str,
+                    now: float | None = None) -> int | None:
+        """The LFU logarithmic access-frequency counter for
+        ``key`` on this node — Redis OBJECT FREQ: 5 for a
+        just-created key, rising ever more slowly with
+        access (see ``note_access``), decaying one per idle
+        minute, capped at 255. None when the key does not
+        exist, Redis's nil. Like IDLETIME the query is not
+        itself an access, though reading the counter applies
+        any decay due, as Redis's sampler would have. Redis
+        refuses FREQ unless an LFU eviction policy is
+        selected; this store tracks the counter always and
+        has no policy to select, so it always answers — the
+        counter is a reporting heuristic here, since nothing
+        evicts. ``now`` is injectable for tests."""
+        stamp = time.monotonic() if now is None else now
+        entry = self._access_entry(key, stamp)
+        if entry is None:
+            return None
+        self._decay_access(entry, stamp)
+        return entry[1]
 
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
@@ -9452,7 +9692,13 @@ class KVStore:
         way (``None`` for snapshots written before wall-clock TTL
         existed). Both maps are filtered to keys the snapshot
         holds: a deadline for a key that is not in the state is
-        stale, not a key to resurrect."""
+        stale, not a key to resurrect. Access metadata is not
+        in the snapshot — it is local, never replicated — so
+        every installed key restamps at install time with a
+        fresh LFU counter, the way a Redis restart resets its
+        LRU clock: OBJECT IDLETIME on a just-installed snapshot
+        answers from the install, not from the key's real last
+        access on the node that wrote the snapshot."""
         self._data = dict(state)
         self._keys = sorted(state)
         self._expiry = {k: int(v) for k, v in (expiry or {}).items()
@@ -9460,6 +9706,9 @@ class KVStore:
         self._wall_expiry = {k: float(v)
                              for k, v in (wall_expiry or {}).items()
                              if k in self._data}
+        stamp = time.monotonic()
+        self._access = {k: [stamp, self._LFU_INIT_VAL, stamp]
+                        for k in self._data}
 
     def items(self) -> dict[str, str]:
         return dict(self._data)

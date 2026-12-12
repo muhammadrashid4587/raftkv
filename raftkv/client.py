@@ -728,13 +728,13 @@ class Session:
         """Touch ``keys``: the reply carries ``touch`` — how
         many of them exist, a key named twice counting twice
         when it exists, Redis TOUCH, and every value kind
-        counting the same. In Redis TOUCH also updates each
-        key's LRU clock; this store keeps no access metadata
-        or eviction policy, so there is no clock to update
-        and the count is the whole effect — which is why it
-        rides the same ReadIndex path as ``get`` (Redis marks
-        TOUCH readonly too: its LRU update is local, never
-        replicated) instead of appending a log entry. It
+        counting the same. Like Redis, a touch also updates
+        each present key's access clock on the serving node
+        (OBJECT IDLETIME restarts from the touch) — local
+        metadata, never replicated, which is why it rides
+        the same ReadIndex path as ``get`` (Redis marks
+        TOUCH readonly too) instead of appending a log
+        entry. It
         carries the same session watermark and advances the
         read watermark from the reply's ``read_index``
         exactly the same way: a touch after your own write
@@ -801,6 +801,57 @@ class Session:
                 self.last_read_index = read_index
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
+
+    def _object(self, sub: str, key: str) -> dict:
+        """One OBJECT query on the ReadIndex path, carrying
+        and advancing the session watermark like ``type``."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "object",
+                     "sub": sub, "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def object_idletime(self, key: str) -> dict:
+        """Ask how long ``key`` has been idle: the reply
+        carries ``idletime`` — whole seconds since the
+        serving node last noted an access (a write it
+        applied, a GET/MGET or TOUCH it served), or None
+        when the key does not exist — Redis OBJECT IDLETIME.
+        It rides the same ReadIndex path as ``get``, so it
+        carries the same session watermark and advances the
+        read watermark from the reply's ``read_index``
+        exactly the same way: an idletime query after your
+        own write measures from that write. The metadata is
+        the serving node's local clock, never replicated,
+        and the query itself notes no access."""
+        return self._object("IDLETIME", key)
+
+    def object_freq(self, key: str) -> dict:
+        """Ask ``key``'s access frequency: the reply carries
+        ``freq`` — the LFU logarithmic counter, 5 for a
+        just-created key, rising slowly with access and
+        decaying one per idle minute, or None when the key
+        does not exist — Redis OBJECT FREQ. It rides the
+        same ReadIndex path as ``get`` with the same session
+        watermark, like ``object_idletime``; Redis answers
+        FREQ only under an LFU eviction policy, but this
+        store tracks the counter always and has no policy,
+        so it always answers."""
+        return self._object("FREQ", key)
 
     def dump(self, key: str) -> dict:
         """Serialize the value at ``key``: the reply carries
@@ -7017,10 +7068,11 @@ def touch(node_addr: tuple[str, int], keys: list[str],
     ReadIndex path, so the count reflects the committed state
     as of one read index, exactly as linearizable as a
     ``get``; a key named twice counts twice when it exists.
-    Redis TOUCH also updates each key's LRU clock, but this
-    store keeps no access metadata or eviction policy, so
-    there is no clock to update and no log entry is appended
-    — the count is the whole effect. The reply is the plain
+    Like Redis, a touch also updates each present key's
+    access clock on the serving node (OBJECT IDLETIME
+    restarts from the touch); that metadata is local and
+    never replicated, so no log entry is appended. The
+    reply is the plain
     touch response (``status`` ``ok`` with ``touch`` plus
     the ``read_index`` / ``read_term`` the count was measured
     at). A key list that is not 1-1000 strings never goes on
@@ -7053,6 +7105,46 @@ def type(node_addr: tuple[str, int], key: str,
     ``read_term`` the type was measured at)."""
     return request(node_addr, {"type": "client", "op": "type",
                                "key": key}, timeout=timeout)
+
+
+def object_idletime(node_addr: tuple[str, int], key: str,
+                    timeout: float = 12.0) -> dict:
+    """Ask how long ``key`` has been idle, following leader
+    redirects like ``request`` — Redis OBJECT IDLETIME.
+
+    One request serves the answer through the leader's
+    ReadIndex path, so the key's existence reflects the
+    committed state as of one read index, exactly as
+    linearizable as a ``get``; the idle time itself is the
+    serving node's local access clock (whole seconds since
+    it last noted a write, GET/MGET, or TOUCH for the key),
+    never replicated. The reply is the plain object
+    response (``status`` ``ok`` with ``idletime`` — None
+    when the key does not exist — plus the ``read_index`` /
+    ``read_term`` it was measured at). The query notes no
+    access itself."""
+    return request(node_addr, {"type": "client", "op": "object",
+                               "sub": "IDLETIME", "key": key},
+                   timeout=timeout)
+
+
+def object_freq(node_addr: tuple[str, int], key: str,
+                timeout: float = 12.0) -> dict:
+    """Ask ``key``'s access frequency, following leader
+    redirects like ``request`` — Redis OBJECT FREQ.
+
+    One request serves the answer through the leader's
+    ReadIndex path, like ``object_idletime``. The reply is
+    the plain object response (``status`` ``ok`` with
+    ``freq`` — the LFU logarithmic counter, 5 for a
+    just-created key, or None when the key does not exist —
+    plus the ``read_index`` / ``read_term``). Redis answers
+    FREQ only under an LFU eviction policy; this store
+    tracks the counter always and has no policy, so it
+    always answers."""
+    return request(node_addr, {"type": "client", "op": "object",
+                               "sub": "FREQ", "key": key},
+                   timeout=timeout)
 
 
 def getdel(node_addr: tuple[str, int], key: str,
@@ -10632,8 +10724,8 @@ def main(argv: list[str] | None = None) -> int:
         "touch",
         help="touch the named keys and print how many exist "
              "(a key named twice counts twice; Redis TOUCH — "
-             "this store keeps no LRU clock to update, so the "
-             "count is the whole effect)")
+             "each present key's access clock on the serving "
+             "node restarts from the touch)")
     p_touch.add_argument("keys", nargs="+",
                          help="keys to touch, in order")
     p_type = sub.add_parser(
@@ -10642,6 +10734,16 @@ def main(argv: list[str] | None = None) -> int:
              "hash, list, zset, or stream (a geo set prints zset and "
              "a HyperLogLog prints string, as Redis TYPE does)")
     p_type.add_argument("key")
+    p_object = sub.add_parser(
+        "object",
+        help="print a key's access metadata: idletime (whole "
+             "seconds since the serving node last noted an "
+             "access) or freq (the LFU counter, 5 for a new "
+             "key); (nil) when the key does not exist — Redis "
+             "OBJECT IDLETIME/FREQ")
+    p_object.add_argument("sub", choices=("idletime", "freq"),
+                          help="which metadata to print")
+    p_object.add_argument("key")
     p_getdel = sub.add_parser(
         "getdel",
         help="atomically print the value at key and delete it "
@@ -12591,7 +12693,7 @@ def main(argv: list[str] | None = None) -> int:
     msg: dict = {"type": "client", "op": op}
     if op in ("set", "get", "del", "cas", "ttl", "expire", "incr",
               "incrbyfloat",
-              "setnx", "getset", "append", "strlen", "type",
+              "setnx", "getset", "append", "strlen", "type", "object",
               "getdel", "rename", "renamenx", "copy", "dump", "sort",
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
@@ -12627,6 +12729,8 @@ def main(argv: list[str] | None = None) -> int:
               "setex", "expireat",
               "pexpireat"):
         msg["key"] = args.key
+        if op == "object":
+            msg["sub"] = args.sub.upper()
     elif op == "mset":
         if len(args.pairs) % 2:
             parser.error("mset takes alternating keys and values: "
@@ -13258,6 +13362,10 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("touch"))
         elif op == "type":
             print(resp.get("key_type"))
+        elif op == "object":
+            value = resp.get("idletime" if args.sub == "idletime"
+                             else "freq")
+            print(value if value is not None else "(nil)")
         elif op == "getdel":
             old = resp.get("value")
             print(old if old is not None else "(nil)")

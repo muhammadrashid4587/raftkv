@@ -7053,8 +7053,54 @@ entries left in `log.jsonl` are dropped by their index on reload.
   put back, and session/module/pipeline/CLI end to end. The
   honest limit: both blobs are re-encoded whole, O(source +
   destination), like every set write here.
+  Since v0.136.0 keys carry last-access metadata:
+  `object idletime key` (`Session.object_idletime(key)`,
+  `client.object_idletime(addr, key)`, `object idletime` on
+  the CLI) answers whole seconds since the serving node
+  last noted an access, in the `idletime` field, and
+  `object freq key` answers the LFU logarithmic counter in
+  the `freq` field — Redis OBJECT IDLETIME/FREQ, both None
+  (Redis's nil, `(nil)` on the CLI) for a missing key, a
+  bad subcommand a client error. The tracking is local
+  metadata, never replicated and never in a snapshot, like
+  Redis's LRU/LFU clock: a node notes access for the keys
+  of every write it applies (created, updated, or looked
+  up by a losing conditional), for GET/MGET and TOUCH
+  reads it serves — TOUCH feeds the clock now, as the
+  v0.120.0 section anticipated — and a rename carries the
+  metadata to the new name, while a delete or expiry drops
+  it with the key and a snapshot install restamps every
+  key, the way a Redis restart resets its clock. The
+  counter follows Redis's LFU: 5 at creation, rising with
+  probability 1/((counter-5)*10+1) per access, decaying
+  one per idle minute, capped at 255. The query itself
+  notes no access, and it rides the ReadIndex/lease path
+  like a `get`, so existence is measured at the read index
+  the reply names while the clock is the serving node's —
+  a stale follower read answers from that follower's
+  clock, and nodes can honestly disagree, as Redis
+  replicas do; it is not a pipeline op, since the pipeline
+  carries writes only. `tests/test_object.py` proves it:
+  missing/creation and query-is-not-an-access, every value
+  kind, logarithmic growth and the 255 cap, per-minute
+  decay, TOUCH and writes feeding the clock,
+  delete/rename/expiry/snapshot-install handling, GET and
+  TOUCH raising the counter and restarting idleness on a
+  cluster, bad subcommands, stale follower-lease answers
+  from the follower's own clock, and session/module/CLI
+  end to end. The honest limits: both halves are tracked
+  at once and both queries always answer, where Redis
+  gates IDLETIME and FREQ on opposite eviction policies —
+  this store has no maxmemory policy and still evicts
+  nothing, so the counter is reporting metadata, not an
+  eviction input; typed reads other than GET/MGET (HGET,
+  LRANGE, ...) do not note access yet, so a key read only
+  through them idles from its last write; and an overwrite
+  keeps the counter where Redis's fresh object would
+  restart it at 5.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: OBJECT IDLETIME/FREQ on top of
-  last-access tracking designed for it (which TOUCH would then
-  feed).
+  by the next run — candidate: noting access on the typed
+  reads (HGET/LRANGE/ZRANGE/...) so OBJECT IDLETIME covers
+  every read path, or OBJECT ENCODING/REFCOUNT beside
+  IDLETIME/FREQ.

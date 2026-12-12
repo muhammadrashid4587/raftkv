@@ -3361,13 +3361,13 @@ class RaftNode:
         exist — Redis TOUCH, a key named twice counting twice
         — answered from the same ReadIndex/lease path as an
         ``exists``, not the write path. In Redis TOUCH also
-        updates each key's LRU clock, but that clock is local
-        eviction metadata (Redis marks the command readonly
-        and never replicates it), and this store keeps no
-        access metadata or eviction policy for a clock to
-        feed — so there is no replicated state a log entry
-        would update, and the count is served as the read it
-        observably is: one leadership confirmation and one
+        updates each key's LRU clock; here it notes the
+        access in the serving node's local access metadata
+        (OBJECT IDLETIME/FREQ), which is likewise local and
+        never replicated (Redis marks the command readonly),
+        so there is no replicated state a log entry would
+        update, and the count is served as the read it is:
+        one leadership confirmation and one
         apply wait for the whole batch, the count reflecting
         the committed state as of the read index it names,
         exactly as linearizable, a session read carrying the
@@ -3968,7 +3968,7 @@ class RaftNode:
         if op not in ("set", "get", "del", "cas", "ttl", "expire",
                       "expireat", "pexpireat",
                       "incr", "incrbyfloat", "setnx", "getset",
-                      "append", "strlen", "type",
+                      "append", "strlen", "type", "object",
                       "getdel", "rename", "renamenx", "copy", "dump", "sort",
                       "restore", "getrange", "setrange", "getex",
                       "setbit", "getbit", "bitop", "bitcount",
@@ -4015,7 +4015,7 @@ class RaftNode:
                     "error": "op must be set/get/del/cas/ttl/expire/"
                              "expireat/pexpireat/"
                              "incr/incrbyfloat/setnx/getset/append/"
-                             "strlen/type/getdel/rename/renamenx/copy/dump/sort/restore/"
+                             "strlen/type/object/getdel/rename/renamenx/copy/dump/sort/restore/"
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
@@ -4080,6 +4080,37 @@ class RaftNode:
             if error is not None:
                 return error
             return self._serve_read(type_key=key, min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "object":
+            # An access-metadata query: OBJECT IDLETIME (whole
+            # seconds since this node last noted an access to
+            # the key) or OBJECT FREQ (its LFU counter), None
+            # for a missing key, Redis's nil. It rides the
+            # same ReadIndex/lease path as a ``get`` so the
+            # key's existence is measured at the read index
+            # the reply names — but the metadata itself is
+            # this node's local clock, never replicated, so a
+            # stale follower-lease read answers from that
+            # follower's clock and a leader read from the
+            # leader's, and the two can honestly differ, the
+            # way Redis replicas differ. The query does not
+            # count as an access. A subcommand that is not
+            # IDLETIME or FREQ is a client error, validated
+            # here before anything is served.
+            sub = msg.get("sub")
+            if not isinstance(sub, str) or sub.upper() not in (
+                    "IDLETIME", "FREQ"):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "object subcommand must be "
+                                 "IDLETIME or FREQ"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(object_key=key,
+                                    object_sub=sub.upper(),
+                                    min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
         if op == "dump":
@@ -8887,6 +8918,8 @@ class RaftNode:
                     exists_keys: list[str] | None = None,
                     touch_keys: list[str] | None = None,
                     type_key: str | None = None,
+                    object_key: str | None = None,
+                    object_sub: str | None = None,
                     dump_key: str | None = None,
                     sort_key: str | None = None,
                     sort_by: str | None = None,
@@ -9061,14 +9094,20 @@ class RaftNode:
         many of those keys exist, a key named twice counting
         twice, Redis TOUCH — read off the applied state
         machine the same way, so it is exactly as
-        linearizable as a ``get``; there is no LRU clock in
-        this store for a touch to update (see ``KVStore.touch``),
-        so the count is the whole effect and no log entry is
-        appended. ``type_key`` serves a type
+        linearizable as a ``get``; the touch also notes the
+        access in this node's local access metadata (see
+        ``KVStore.touch``), which is never replicated, so no
+        log entry is appended. ``type_key`` serves a type
         query instead — "none" for a missing key, else the
         value's type name, Redis TYPE, carried in the reply's
         ``key_type`` field (``type`` names the frame kind) —
         read off the applied state machine the same way.
+        ``object_key`` with ``object_sub`` serves an
+        access-metadata query instead — OBJECT IDLETIME in
+        the ``idletime`` field or OBJECT FREQ in the
+        ``freq`` field, None for a missing key — measured
+        against this node's local clock at the read index
+        the reply names; the query itself notes no access.
         ``dump_key`` serves a serialization query instead —
         the portable DUMP payload for the value at that key,
         None for a missing key, in the reply's ``serialized``
@@ -9607,9 +9646,11 @@ class RaftNode:
                 # exist, a key named twice counting twice —
                 # Redis TOUCH. Every value kind counts the
                 # same, and an empty string value is present.
-                # No LRU clock exists in this store to update
-                # (see KVStore.touch), so nothing is written
-                # and no watch event fires. A malformed key
+                # The touch notes each present key in this
+                # node's local access metadata (see
+                # KVStore.touch); nothing is replicated, no
+                # log entry is appended, and no watch event
+                # fires. A malformed key
                 # list is a client error, from the store's own
                 # validation, carried the same way exists' is.
                 try:
@@ -9627,6 +9668,20 @@ class RaftNode:
                     return {"key_type": self.sm.key_type(type_key)}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
+            if object_key is not None:
+                # An access-metadata query: OBJECT IDLETIME
+                # (whole seconds since this node last noted
+                # an access) or OBJECT FREQ (the LFU
+                # counter), None for a missing key, Redis's
+                # nil. The metadata is this node's local
+                # clock, so the answer is the serving node's
+                # view at the read index the reply names; the
+                # query notes no access itself.
+                if object_sub == "FREQ":
+                    return {"freq": self.sm.object_freq(
+                        object_key)}
+                return {"idletime": self.sm.object_idletime(
+                    object_key)}
             if dump_key is not None:
                 # A serialization query: the DUMP payload for
                 # the value at this key, None for a missing key
@@ -10394,7 +10449,15 @@ class RaftNode:
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if keys is not None:
+                # A served GET/MGET notes the access in this
+                # node's local access metadata (OBJECT
+                # IDLETIME/FREQ), like Redis's lookupKeyRead;
+                # a miss notes nothing. Other typed reads do
+                # not note access yet.
+                for k in keys:
+                    self.sm.note_access(k)
                 return {"values": [self.sm.get(k) for k in keys]}
+            self.sm.note_access(key)
             return {"value": self.sm.get(key)}
 
         with self.lock:
