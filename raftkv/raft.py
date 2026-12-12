@@ -183,7 +183,7 @@ SADD_MAX_MEMBERS = 1000
 # cap above, for the same reason.
 SREM_MAX_MEMBERS = 1000
 # Largest number of source keys one ``sinter`` / ``sunion`` /
-# ``sdiff`` may carry. The keys ride in one request and the
+# ``sdiff`` (or their STORE forms) may carry. The keys ride in one request and the
 # reply in one frame, so an unbounded list would let one call
 # grow without limit — the same scale as the sadd cap, for
 # the same reason.
@@ -1703,6 +1703,7 @@ class RaftNode:
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
                 # zremrangebyscore, zremrangebyrank, zremrangebylex,
                 # zunionstore, zinterstore, zrangestore, zdiffstore,
+                # sinterstore, sunionstore, sdiffstore,
                 # xadd, xtrim,
                 # xdel, xgroup_create, xreadgroup, xreadgroup_multi,
                 # xack, xclaim,
@@ -2257,17 +2258,20 @@ class RaftNode:
                             "set",
                             index=self.last_applied)
                 elif (op in ("zunionstore", "zinterstore",
-                             "zrangestore", "zdiffstore")
+                             "zrangestore", "zdiffstore",
+                             "sinterstore", "sunionstore",
+                             "sdiffstore")
                         and result is not None
                         and result.get("status") == "ok"
                         and (result.get("deleted")
                              or result.get(op, 0) > 0)):
                     # A zunionstore / zinterstore / zrangestore /
-                    # zdiffstore that stored
+                    # zdiffstore / sinterstore / sunionstore /
+                    # sdiffstore that stored
                     # members fires like the change it made: a
                     # ``del`` when an empty result took the
                     # destination with it, a ``set`` with the new
-                    # (sorted-set blob) value while members
+                    # blob value while members
                     # remain. An empty result with no destination
                     # key to delete changed nothing, so it fires
                     # nothing, like a zrem — and a failed one
@@ -2533,7 +2537,8 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "sadd", "srem",
+                           "sadd", "srem", "sinterstore",
+                           "sunionstore", "sdiffstore",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
@@ -2647,7 +2652,8 @@ class RaftNode:
         members in the stored set, or
         wrongtype / overflow for a zunionstore / zinterstore; the
         count of members in the stored set, or wrongtype for a
-        zrangestore / zdiffstore; the entry
+        zrangestore / zdiffstore / sinterstore / sunionstore /
+        sdiffstore; the entry
         ID, or wrongtype / id_not_greater for an xadd; the count
         of removed entries, or wrongtype for an xtrim; the count
         of removed entries, or wrongtype for an xdel; 1, or
@@ -3909,7 +3915,8 @@ class RaftNode:
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
                       "sadd", "smembers", "srem", "scard",
-                      "sismember",
+                      "sismember", "sinterstore", "sunionstore",
+                      "sdiffstore",
                       "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
@@ -3952,7 +3959,8 @@ class RaftNode:
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "sadd/smembers/srem/scard/"
-                             "sismember/"
+                             "sismember/sinterstore/sunionstore/"
+                             "sdiffstore/"
                              "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
@@ -5811,6 +5819,22 @@ class RaftNode:
                                  "of 1 to "
                                  f"{SREM_MAX_MEMBERS} strings"}
             command["members"] = list(members)
+        if op in ("sinterstore", "sunionstore", "sdiffstore"):
+            # Store set algebra at the destination (this
+            # message's key): the sources must be a non-empty
+            # list of at most SET_ALGEBRA_MAX_KEYS string keys
+            # — the read forms' cap, for the same reason.
+            # Whether each source holds a set (and what the
+            # result holds) is decided at apply time.
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > SET_ALGEBRA_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"{op} keys must be a list of 1 to "
+                                 f"{SET_ALGEBRA_MAX_KEYS} strings"}
+            command["keys"] = list(keys)
         if op == "rpush":
             # Append elements to a list: the lpush shape and cap
             # mirrored — a non-empty list of at most

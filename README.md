@@ -6934,3 +6934,41 @@ entries left in `log.jsonl` are dropped by their index on reload.
   (SINTERSTORE/SUNIONSTORE/SDIFFSTORE), SPOP/SRANDMEMBER, or
   OBJECT IDLETIME/FREQ on top of last-access tracking designed
   for it (which TOUCH would then feed).
+  Since v0.133.0 the set algebra gains its STORE forms:
+  `sinterstore dest key [key ...]`,
+  `sunionstore dest key [key ...]`, and
+  `sdiffstore dest key [key ...]`
+  (`Session.sinterstore/sunionstore/sdiffstore(dest, keys)`,
+  `client.sinterstore/sunionstore/sdiffstore(addr, dest, keys)`,
+  the same names on the CLI with the dedup flags, and pipeline
+  write ops) store the intersection / union / difference at
+  the destination and answer how many members were stored in
+  the op-named field — Redis SINTERSTORE/SUNIONSTORE/
+  SDIFFSTORE. A missing source counts as an empty set, as in
+  the read forms, the destination may be one of its own
+  sources, and whatever kind the destination held is replaced
+  with any deadline it had cleared, like a zdiffstore; an
+  empty result deletes the destination outright instead of
+  storing an empty set. Each is a log write decided at apply
+  time: a dedup retry returns the first attempt's count, a
+  store that stored members fires a `set` watch event with
+  the new blob (a `del` when an empty result took the
+  destination, nothing when there was no destination to
+  delete), and a non-set source fails `<op>_failed`/
+  `wrongtype` writing nothing; 1 to 1000 source keys, the
+  read forms' cap. `tests/test_set.py` proves it: all three
+  forms over two sources with missing and single sources,
+  destination-as-source and destination-kind replacement,
+  empty-result deletion and no-destination no-op, WRONGTYPE
+  in every position, bad key lists, destination deadline
+  cleared, the watch sequence with empty/failed/bad-arg/
+  dedup-retry stores firing nothing, and session/module/
+  pipeline/CLI end to end. The honest limits: no
+  SPOP/SRANDMEMBER yet, and every source blob is parsed
+  whole, O(total members).
+  The roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: SPOP/SRANDMEMBER (randomness
+  decided at apply time, like a zrandmember), or OBJECT
+  IDLETIME/FREQ on top of last-access tracking designed for
+  it (which TOUCH would then feed).

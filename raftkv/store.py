@@ -402,7 +402,7 @@ ZMSCORE_MAX_MEMBERS = 1000
 ZUNIONSTORE_MAX_KEYS = 1000
 
 # Largest number of source keys one ``sinter`` / ``sunion`` /
-# ``sdiff`` may carry. The keys ride in one request and the
+# ``sdiff`` (or their STORE forms) may carry. The keys ride in one request and the
 # reply in one frame, so an unbounded list would let one call
 # grow without limit — the same scale as the zunionstore cap,
 # for the same reason.
@@ -1584,7 +1584,8 @@ class KVStore:
         bitop — it clears the destination's deadline, and when the
         result is empty it deletes the destination outright,
         deadline and all. A zrangestore / zdiffstore is a fresh
-        set of its destination the same way. A ``sort``
+        set of its destination the same way, as is a
+        sinterstore / sunionstore / sdiffstore. A ``sort``
         carrying ``store`` is a fresh set of its destination
         too — the ordered result lands there as a list, any
         deadline it had cleared, and an empty result deletes
@@ -1599,7 +1600,8 @@ class KVStore:
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
-        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem", "lpush",
+        "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
+        "sinterstore", "sunionstore", "sdiffstore", "lpush",
         "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
@@ -2959,6 +2961,79 @@ class KVStore:
                 self._data[key] = _set_value(remaining)
             return {"type": "client_response", "status": "ok",
                     "srem": removed}
+        elif op in ("sinterstore", "sunionstore", "sdiffstore"):
+            # Store the intersection / union / difference of
+            # several sets at the destination key, Redis
+            # SINTERSTORE / SUNIONSTORE / SDIFFSTORE: the write
+            # forms of sinter / sunion / sdiff, decided here at
+            # this exact point in the log so a dedup retry
+            # returns the first attempt's count instead of
+            # recomputing over whatever a later write put at a
+            # source. All sources are read before anything is
+            # written, so the destination may be one of its own
+            # sources — Redis allows that. A missing source
+            # counts as an empty set, as in the read forms; a
+            # source holding anything but a set fails WRONGTYPE
+            # writing nothing, destination untouched even when
+            # it is also a source. The destination is a fresh
+            # set of the result, like a zdiffstore: whatever
+            # kind it held is replaced, any deadline it had is
+            # cleared, log-entry or wall-clock, and an empty
+            # result deletes the destination outright instead
+            # of storing an empty set — the reply carries
+            # ``deleted`` so the apply path fires a ``del``
+            # watch event — while an empty result with no
+            # destination to delete changes nothing and fires
+            # nothing. The reply carries the op name: the
+            # number of members in the stored set. Keys were
+            # validated on the leader (1 to SET_ALGEBRA_MAX_KEYS
+            # strings); a hand-built entry with bad keys raises.
+            key = command["key"]
+            keys = command.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > SET_ALGEBRA_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                raise ValueError(
+                    f"{op} keys must be a list of 1 to "
+                    f"{SET_ALGEBRA_MAX_KEYS} strings")
+            sources: list[set[str]] = []
+            for source in keys:
+                current = self._data.get(source)
+                if current is None:
+                    sources.append(set())
+                    continue
+                if not is_set(current):
+                    return {"type": "client_response",
+                            "status": f"{op}_failed",
+                            "reason": "wrongtype",
+                            "current": current,
+                            "error": f"{op} failed: value of "
+                                     f"{source!r} is not a set"}
+                sources.append(set(_set_members(current)))
+            if op == "sinterstore":
+                result = set.intersection(*sources)
+            elif op == "sunionstore":
+                result = set.union(*sources)
+            else:
+                result = sources[0].difference(*sources[1:])
+            if not result:
+                deleted = key in self._data
+                if deleted:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if idx < len(self._keys) and self._keys[idx] == key:
+                        del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                return {"type": "client_response", "status": "ok",
+                        op: 0, "deleted": deleted}
+            if key not in self._data:
+                bisect.insort(self._keys, key)
+            self._data[key] = _set_value(result)
+            self._expiry.pop(key, None)
+            self._wall_expiry.pop(key, None)
+            return {"type": "client_response", "status": "ok",
+                    op: len(result)}
         elif op == "rpush":
             # Append elements to a list, Redis RPUSH: each
             # element goes on the tail in argument order, so

@@ -1,6 +1,7 @@
 """Tests for raftkv sets: SADD / SMEMBERS (v0.130.0),
 SREM / SCARD / SISMEMBER (v0.131.0),
-SINTER / SUNION / SDIFF (v0.132.0).
+SINTER / SUNION / SDIFF (v0.132.0),
+SINTERSTORE / SUNIONSTORE / SDIFFSTORE (v0.133.0).
 
 ``sadd key member [member ...]`` adds members to the set at
 the key and answers how many were not already present, Redis
@@ -21,7 +22,12 @@ both on the same read path. ``sinter key [key ...]`` /
 ``sunion key [key ...]`` / ``sdiff key [key ...]`` answer the
 members in every / any / only the first source, sorted, a
 missing source counting as empty, Redis SINTER/SUNION/SDIFF,
-on the same read path; no STORE forms yet.
+on the same read path. ``sinterstore dest key [key ...]`` /
+``sunionstore`` / ``sdiffstore`` store that algebra at the
+destination and answer how many members were stored, Redis
+SINTERSTORE/SUNIONSTORE/SDIFFSTORE: log writes decided at
+apply time (dedup, watch set/del, destination deadline
+cleared, empty result deletes the destination).
 """
 
 import subprocess
@@ -34,6 +40,9 @@ from raftkv.client import Session
 from raftkv.client import sadd as client_sadd
 from raftkv.client import scard as client_scard
 from raftkv.client import sdiff as client_sdiff
+from raftkv.client import sdiffstore as client_sdiffstore
+from raftkv.client import sinterstore as client_sinterstore
+from raftkv.client import sunionstore as client_sunionstore
 from raftkv.client import sinter as client_sinter
 from raftkv.client import sunion as client_sunion
 from raftkv.client import sismember as client_sismember
@@ -647,6 +656,252 @@ class TestSetAlgebraCluster(unittest.TestCase):
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 self.assertEqual(out.stdout.strip(), expected)
+        finally:
+            cluster.stop_all()
+
+
+class TestSetAlgebraStoreWrite(unittest.TestCase):
+    def test_store_forms(self):
+        store = KVStore()
+        store.apply({"op": "sadd", "key": "a",
+                     "members": ["x", "y", ""]})
+        store.apply({"op": "sadd", "key": "b",
+                     "members": ["y", "z"]})
+        for op, keys, expected in (
+                ("sinterstore", ["a", "b"], ["y"]),
+                ("sunionstore", ["a", "b"], ["", "x", "y", "z"]),
+                ("sdiffstore", ["a", "b"], ["", "x"]),
+                ("sdiffstore", ["b", "a"], ["z"]),
+                ("sunionstore", ["a", "nope"], ["", "x", "y"]),
+                ("sdiffstore", ["a", "nope"], ["", "x", "y"]),
+                ("sinterstore", ["a"], ["", "x", "y"])):
+            resp = store.apply({"op": op, "key": "dest",
+                                "keys": keys})
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get(op), len(expected), resp)
+            self.assertNotIn("deleted", resp)
+            self.assertEqual(store.smembers("dest"), expected)
+            self.assertEqual(store.key_type("dest"), "set")
+        # Sources unchanged; destination may be its own source.
+        self.assertEqual(store.smembers("a"), ["", "x", "y"])
+        resp = store.apply({"op": "sinterstore", "key": "a",
+                            "keys": ["a", "b"]})
+        self.assertEqual(resp.get("sinterstore"), 1, resp)
+        self.assertEqual(store.smembers("a"), ["y"])
+        # Whatever kind the destination held is replaced.
+        store.apply({"op": "set", "key": "dest", "value": "v"})
+        resp = store.apply({"op": "sunionstore", "key": "dest",
+                            "keys": ["b"]})
+        self.assertEqual(resp.get("sunionstore"), 2, resp)
+        self.assertEqual(store.smembers("dest"), ["y", "z"])
+
+    def test_empty_result_wrongtype_bad_args_and_deadline(self):
+        store = KVStore()
+        store.apply({"op": "sadd", "key": "a",
+                     "members": ["x"]}, index=1)
+        store.apply({"op": "set", "key": "s", "value": "v"},
+                    index=2)
+        # Empty result deletes an existing destination...
+        resp = store.apply({"op": "sinterstore", "key": "s",
+                            "keys": ["a", "nope"]}, index=3)
+        self.assertEqual(resp.get("sinterstore"), 0, resp)
+        self.assertTrue(resp.get("deleted"), resp)
+        self.assertEqual(store.key_type("s"), "none")
+        # ...and changes nothing when there is none to delete.
+        resp = store.apply({"op": "sdiffstore", "key": "gone",
+                            "keys": ["nope", "a"]}, index=4)
+        self.assertEqual(resp.get("sdiffstore"), 0, resp)
+        self.assertFalse(resp.get("deleted"), resp)
+        self.assertEqual(store.key_type("gone"), "none")
+        # Wrongtype source wherever it sits writes nothing,
+        # destination untouched even when it is also a source.
+        store.apply({"op": "set", "key": "s", "value": "v"},
+                    index=5)
+        for op in ("sinterstore", "sunionstore", "sdiffstore"):
+            for keys in (["s"], ["a", "s"], ["s", "a"]):
+                resp = store.apply({"op": op, "key": "dest",
+                                    "keys": keys}, index=6)
+                self.assertEqual(resp.get("status"),
+                                 f"{op}_failed", resp)
+                self.assertEqual(resp.get("reason"),
+                                 "wrongtype", resp)
+            resp = store.apply({"op": op, "key": "s",
+                                "keys": ["a", "s"]}, index=6)
+            self.assertEqual(resp.get("status"),
+                             f"{op}_failed", resp)
+            self.assertEqual(store.get("s"), "v")
+            for bad in ([], ["a"] * 1001, ["a", 1], "a", None):
+                with self.assertRaises(ValueError):
+                    store.apply({"op": op, "key": "dest",
+                                 "keys": bad}, index=6)
+        self.assertEqual(store.key_type("dest"), "none")
+        # A stored result clears the destination's deadline.
+        store.apply({"op": "sadd", "key": "dest",
+                     "members": ["old"]}, index=7)
+        store.apply({"op": "expire", "key": "dest",
+                     "ttl_entries": 5}, index=8)
+        resp = store.apply({"op": "sunionstore", "key": "dest",
+                            "keys": ["a"]}, index=9)
+        self.assertEqual(resp.get("sunionstore"), 1, resp)
+        store.expire_up_to(13)
+        self.assertEqual(store.smembers("dest"), ["x"])
+
+
+class TestSetAlgebraStoreCluster(unittest.TestCase):
+    def test_store_watch_dedup_and_bad_args(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("dest", events.append)
+            write(addr, "sadd", key="a", members=["x", "y"])
+            write(addr, "sadd", key="b", members=["y", "z"])
+            for op, keys, expected in (
+                    ("sinterstore", ["a", "b"], ["y"]),
+                    ("sunionstore", ["a", "b"], ["x", "y", "z"]),
+                    ("sdiffstore", ["a", "b"], ["x"])):
+                resp = write(addr, op, key="dest", keys=keys)
+                self.assertEqual(resp.get("status"), "ok", resp)
+                self.assertEqual(resp.get(op), len(expected),
+                                 resp)
+                resp = write(addr, "smembers", key="dest")
+                self.assertEqual(resp.get("members"), expected,
+                                 resp)
+            # Empty result deletes the destination.
+            resp = write(addr, "sinterstore", key="dest",
+                         keys=["a", "nope"])
+            self.assertEqual(resp.get("sinterstore"), 0, resp)
+            self.assertTrue(resp.get("deleted"), resp)
+            resp = write(addr, "type", key="dest")
+            self.assertEqual(resp.get("key_type"), "none", resp)
+            # Empty with nothing to delete fires nothing (below).
+            resp = write(addr, "sdiffstore", key="dest",
+                         keys=["nope", "a"])
+            self.assertEqual(resp.get("sdiffstore"), 0, resp)
+            self.assertFalse(resp.get("deleted"), resp)
+            # Wrongtype and bad args: failed entry / client
+            # error, destination untouched.
+            write(addr, "set", key="s", value="v")
+            for op in ("sinterstore", "sunionstore",
+                       "sdiffstore"):
+                resp = write(addr, op, key="dest",
+                             keys=["a", "s"])
+                self.assertEqual(resp.get("status"),
+                                 f"{op}_failed", resp)
+                self.assertEqual(resp.get("reason"),
+                                 "wrongtype", resp)
+                for bad in ([], ["a"] * 1001, [1], "a", None):
+                    resp = write(addr, op, key="dest", keys=bad)
+                    self.assertEqual(resp.get("status"), "error",
+                                     resp)
+            resp = write(addr, "type", key="dest")
+            self.assertEqual(resp.get("key_type"), "none", resp)
+            # Dedup: retry returns the first count even after a
+            # source changes underneath it.
+            first = write(addr, "sunionstore", key="dest",
+                          keys=["a", "b"], client_id="storer",
+                          request_id="1")
+            write(addr, "sadd", key="a", members=["w"])
+            retry = write(addr, "sunionstore", key="dest",
+                          keys=["a", "b"], client_id="storer",
+                          request_id="1")
+            self.assertEqual(first.get("sunionstore"), 3, first)
+            self.assertEqual(retry.get("sunionstore"), 3, retry)
+            resp = write(addr, "smembers", key="dest")
+            self.assertEqual(resp.get("members"),
+                             ["x", "y", "z"], resp)
+            # Events: 3 stores + 1 del + 1 deduped store; the
+            # empty-no-dest, failed, bad-arg, and retry writes
+            # fired nothing.
+            deadline = time.monotonic() + 5.0
+            while len(events) < 5 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual([e["op"] for e in events],
+                             ["set", "set", "set", "del", "set"],
+                             events)
+        finally:
+            cluster.stop_all()
+
+    def test_session_module_cli_and_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                session.sadd("a", ["x", "y"])
+                session.sadd("b", ["y", "z"])
+                self.assertEqual(
+                    session.sinterstore("dest", ["a", "b"])
+                    .get("sinterstore"), 1)
+                # Read-your-writes through the session.
+                self.assertEqual(
+                    session.smembers("dest").get("members"),
+                    ["y"])
+                self.assertEqual(
+                    session.sunionstore("dest", ["a", "b"])
+                    .get("sunionstore"), 3)
+                self.assertEqual(
+                    session.sdiffstore("dest", ["b", "a"])
+                    .get("sdiffstore"), 1)
+                self.assertEqual(
+                    session.smembers("dest").get("members"),
+                    ["z"])
+                replies = session.pipeline(
+                    [{"op": "sinterstore", "key": "p",
+                      "keys": ["a", "b"]},
+                     {"op": "sunionstore", "key": "p",
+                      "keys": ["a", "nope"]},
+                     {"op": "sdiffstore", "key": "p",
+                      "keys": ["a", "b"]},
+                     {"op": "sinterstore", "key": "p",
+                      "keys": []}])
+                self.assertEqual(
+                    [r.get(op) for r, op in zip(
+                        replies,
+                        ("sinterstore", "sunionstore",
+                         "sdiffstore"))],
+                    [1, 2, 1], replies)
+                self.assertEqual(replies[3].get("status"),
+                                 "error", replies[3])
+            self.assertEqual(
+                client_sinterstore(addr, "m", ["a", "b"])
+                .get("sinterstore"), 1)
+            self.assertEqual(
+                client_sunionstore(addr, "m", ["a", "nope"])
+                .get("sunionstore"), 2)
+            self.assertEqual(
+                client_sdiffstore(addr, "m", ["b", "a"])
+                .get("sdiffstore"), 1)
+            self.assertEqual(
+                client_smembers(addr, "m").get("members"), ["z"])
+            host, port = addr
+            for argv, expected in (
+                    (["sinterstore", "c", "a", "b"], "1"),
+                    (["sunionstore", "c", "a", "b"], "3"),
+                    (["sdiffstore", "c", "a", "b"], "1"),
+                    (["smembers", "c"], '["x"]'),
+                    (["sinterstore", "c", "a", "nope"], "0"),
+                    (["type", "c"], "none")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+            # Dedup flags wire through the CLI.
+            for _ in range(2):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}", "sunionstore",
+                     "c", "a", "b", "--client-id", "cli-storer",
+                     "--request-id", "1"],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), "3")
         finally:
             cluster.stop_all()
 

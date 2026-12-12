@@ -244,6 +244,8 @@ class Session:
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
+                    "sinterstore_failed", "sunionstore_failed",
+                    "sdiffstore_failed",
                     "rename_failed", "renamenx_failed", "copy_failed",
                     "sort_failed",
                     "restore_failed",
@@ -548,6 +550,8 @@ class Session:
                             "zpopmax_failed", "zmpop_failed",
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
+                            "sinterstore_failed", "sunionstore_failed",
+                            "sdiffstore_failed",
                             "rename_failed", "renamenx_failed",
                             "copy_failed", "sort_failed",
                             "restore_failed")
@@ -2915,6 +2919,43 @@ class Session:
         _set_algebra_read."""
         return self._set_algebra_read("sdiff", keys)
 
+    def _set_algebra_store(self, op: str, dest: str,
+                           keys: list[str]) -> dict:
+        """Store the intersection / union / difference of the
+        sets at ``keys`` at ``dest`` — Redis SINTERSTORE /
+        SUNIONSTORE / SDIFFSTORE, by ``op``: the reply carries
+        the op name, the number of members in the stored set
+        (0 with ``deleted`` set when an empty result took the
+        destination with it). A missing source counts as an
+        empty set, the destination may be one of its own
+        sources, and whatever kind the destination held is
+        replaced with its TTL deadline cleared, like a fresh
+        set. Decided at apply time, so a retry with the same
+        session id returns the first attempt's count. A
+        non-set source fails with ``<op>_failed`` /
+        ``wrongtype`` writing nothing; that failure still
+        committed its entry, so it advances the write
+        watermark like a success."""
+        return self._write({"type": "client", "op": op,
+                            "key": dest, "keys": list(keys)})
+
+    def sinterstore(self, dest: str, keys: list[str]) -> dict:
+        """Store the members present in every set at ``keys``
+        at ``dest`` — Redis SINTERSTORE. See
+        _set_algebra_store."""
+        return self._set_algebra_store("sinterstore", dest, keys)
+
+    def sunionstore(self, dest: str, keys: list[str]) -> dict:
+        """Store the members present in any set at ``keys`` at
+        ``dest`` — Redis SUNIONSTORE. See _set_algebra_store."""
+        return self._set_algebra_store("sunionstore", dest, keys)
+
+    def sdiffstore(self, dest: str, keys: list[str]) -> dict:
+        """Store the members of the first set at ``keys`` held
+        by no later source at ``dest`` — Redis SDIFFSTORE.
+        See _set_algebra_store."""
+        return self._set_algebra_store("sdiffstore", dest, keys)
+
     def rpop(self, key: str, count: int | None = None) -> dict:
         """Remove and return the tail element(s) of the list at
         ``key``, Redis RPOP: without ``count`` the reply carries
@@ -4962,7 +5003,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     (integers by rank, numbers or bound strings by score, bound
     strings by lex), and an optional LIMIT ``offset`` / ``count``,
     ``zdiffstore`` a string destination key and a non-empty list
-    of at most 1000 string source keys, ``zmpop`` a non-empty
+    of at most 1000 string source keys, ``sinterstore`` /
+    ``sunionstore`` / ``sdiffstore`` the same shape over plain
+    sets, ``zmpop`` a non-empty
     list of at most 1000 string keys plus an optional ``where``
     of MIN / MAX and an optional positive integer ``count``
     (it names its candidate keys, not one key, so it carries
@@ -4983,7 +5026,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xclaim", "xautoclaim",
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
-                    "hset", "hdel", "sadd", "srem", "lpush", "rpush", "lpop", "rpop",
+                    "hset", "hdel", "sadd", "srem", "sinterstore",
+                    "sunionstore", "sdiffstore",
+                    "lpush", "rpush", "lpop", "rpop",
                     "lrem", "lset", "ltrim", "linsert",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
@@ -5005,7 +5050,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, sadd, srem, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, srem, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -6397,8 +6442,10 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "must be an integer"}
         if count is not None:
             msg["count"] = count
-    if name == "zdiffstore":
-        # ``keys`` ride along with a pipelined zdiffstore,
+    if name in ("zdiffstore", "sinterstore", "sunionstore",
+                "sdiffstore"):
+        # ``keys`` ride along with a pipelined zdiffstore (or a
+        # set STORE form),
         # validated here so a malformed one never goes on the
         # wire: a non-empty list of at most 1000 string source
         # keys — the same shape the server enforces (the server
@@ -6409,7 +6456,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                 or len(keys) > 1000
                 or any(not isinstance(k, str) for k in keys)):
             return None, {"type": "client_response", "status": "error",
-                          "error": "pipeline zdiffstore keys must "
+                          "error": f"pipeline {name} keys must "
                                    "be a list of 1 to 1000 strings"}
         msg["keys"] = list(keys)
     if name == "setex":
@@ -8569,6 +8616,53 @@ def sdiff(node_addr: tuple[str, int], keys: list[str],
     """Members of the first set at ``keys`` held by no later
     source, sorted — Redis SDIFF. See _set_algebra_request."""
     return _set_algebra_request(node_addr, "sdiff", keys, timeout)
+
+
+def _set_algebra_store_request(node_addr: tuple[str, int],
+                               op: str, dest: str,
+                               keys: list[str],
+                               timeout: float = 12.0) -> dict:
+    """Store the intersection / union / difference of the sets
+    at ``keys`` at ``dest``, following leader redirects like
+    ``request`` — Redis SINTERSTORE / SUNIONSTORE /
+    SDIFFSTORE, by ``op``. One request appends the entry, so
+    the count returned is decided at the entry's position in
+    the log: the reply carries the op name (members in the
+    stored set, plus ``deleted`` when an empty result took
+    the destination with it), or ``<op>_failed`` /
+    ``wrongtype`` when a source is not a set. A missing source
+    counts as an empty set, the destination may be a source,
+    at most 1000 source keys per call, and a successful store
+    clears the destination's TTL deadline."""
+    return request(node_addr, {"type": "client", "op": op,
+                               "key": dest, "keys": list(keys)},
+                   timeout=timeout)
+
+
+def sinterstore(node_addr: tuple[str, int], dest: str,
+                keys: list[str], timeout: float = 12.0) -> dict:
+    """Store the intersection of the sets at ``keys`` at
+    ``dest`` — Redis SINTERSTORE. See
+    _set_algebra_store_request."""
+    return _set_algebra_store_request(
+        node_addr, "sinterstore", dest, keys, timeout)
+
+
+def sunionstore(node_addr: tuple[str, int], dest: str,
+                keys: list[str], timeout: float = 12.0) -> dict:
+    """Store the union of the sets at ``keys`` at ``dest`` —
+    Redis SUNIONSTORE. See _set_algebra_store_request."""
+    return _set_algebra_store_request(
+        node_addr, "sunionstore", dest, keys, timeout)
+
+
+def sdiffstore(node_addr: tuple[str, int], dest: str,
+               keys: list[str], timeout: float = 12.0) -> dict:
+    """Store the difference of the sets at ``keys`` at
+    ``dest`` — Redis SDIFFSTORE. See
+    _set_algebra_store_request."""
+    return _set_algebra_store_request(
+        node_addr, "sdiffstore", dest, keys, timeout)
 
 
 def rpop(node_addr: tuple[str, int], key: str,
@@ -11289,6 +11383,32 @@ def main(argv: list[str] | None = None) -> int:
         _p.add_argument("keys", nargs="+",
                         help="source keys (at most 1000; a "
                              "missing key counts as empty)")
+    for _op, _help in (
+            ("sinterstore", "store the members present in every "
+                            "set at KEYS at the destination key "
+                            "and print how many were stored; an "
+                            "empty result deletes it"),
+            ("sunionstore", "store the members present in any "
+                            "set at KEYS at the destination key "
+                            "and print how many were stored; an "
+                            "empty result deletes it"),
+            ("sdiffstore", "store the members of the first set "
+                           "at KEYS held by no later set at the "
+                           "destination key and print how many "
+                           "were stored; an empty result "
+                           "deletes it")):
+        _p = sub.add_parser(_op, help=_help)
+        _p.add_argument("key", help="destination key")
+        _p.add_argument("keys", nargs="+",
+                        help="source keys (at most 1000; a "
+                             "missing key counts as empty)")
+        _p.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+        _p.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_rpop = sub.add_parser(
         "rpop",
         help="remove and print the tail element of the list at "
@@ -12258,7 +12378,8 @@ def main(argv: list[str] | None = None) -> int:
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "sadd", "smembers", "srem", "scard",
-              "sismember",
+              "sismember", "sinterstore", "sunionstore",
+              "sdiffstore",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex", "lpos",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
@@ -12802,7 +12923,8 @@ def main(argv: list[str] | None = None) -> int:
                 msg["max"] = args.max
         if args.limit is not None:
             msg["offset"], msg["count"] = args.limit
-    if op == "zdiffstore":
+    if op in ("zdiffstore", "sinterstore", "sunionstore",
+              "sdiffstore"):
         msg["keys"] = args.keys
     if op == "zrem":
         msg["members"] = args.members
@@ -12825,7 +12947,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
-              "srem",
+              "srem", "sinterstore", "sunionstore", "sdiffstore",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
@@ -13174,6 +13296,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("zrangestore"))
         elif op == "zdiffstore":
             print(resp.get("zdiffstore"))
+        elif op in ("sinterstore", "sunionstore", "sdiffstore"):
+            print(resp.get(op))
         elif op in ("sinter", "sunion", "sdiff",
                     "zdiff", "zunion", "zinter"):
             print(json.dumps(resp.get("members")))
