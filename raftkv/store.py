@@ -6212,6 +6212,77 @@ class KVStore:
             return None
         return items[index]
 
+    def lpos(self, key: str, element: str, rank: int = 1,
+             count: int | None = None,
+             maxlen: int = 0) -> int | list[int] | None:
+        """The index of ``element`` in the list at ``key`` —
+        Redis LPOS. Without ``count`` the answer is one
+        zero-based index, or None when the key does not exist
+        or no match is found; with ``count`` it is a list of
+        up to that many indexes (``count`` 0 means all of
+        them), an empty list when nothing matches. ``rank``
+        names the first match to return: 1 the first from the
+        head, 2 the second, and a negative rank searches from
+        the tail instead (-1 the last match), with any
+        ``count`` indexes then following in search order —
+        descending for a negative rank, as Redis answers.
+        ``maxlen`` caps how many elements are compared,
+        counting from the head, or from the tail for a
+        negative rank; 0 (the default) scans the whole list.
+        Raises TypeError when the value is not a list: an LPOS
+        reads a list, not bytes, so any other kind is
+        WRONGTYPE, like an lindex on a plain string. Raises
+        ValueError for a non-string element, a rank that is
+        not a non-zero integer, a count that is not a
+        non-negative integer, or a maxlen that is not a
+        non-negative integer (a bool is none of those). Pure
+        read: no log entry, no state change."""
+        if not isinstance(element, str):
+            raise ValueError("lpos element must be a string")
+        if (not isinstance(rank, int) or isinstance(rank, bool)
+                or rank == 0):
+            raise ValueError(
+                "lpos rank must be a non-zero integer")
+        if count is not None and (
+                not isinstance(count, int)
+                or isinstance(count, bool) or count < 0):
+            raise ValueError(
+                "lpos count must be a non-negative integer")
+        if (not isinstance(maxlen, int)
+                or isinstance(maxlen, bool) or maxlen < 0):
+            raise ValueError(
+                "lpos maxlen must be a non-negative integer")
+        value = self._data.get(key)
+        if value is None:
+            return [] if count is not None else None
+        if not is_list(value):
+            raise TypeError(
+                f"lpos failed: value of {key!r} is not a list")
+        items = _list_items(value)
+        if rank > 0:
+            indexes = range(len(items))
+            skip = rank - 1
+        else:
+            indexes = range(len(items) - 1, -1, -1)
+            skip = -rank - 1
+        found: list[int] = []
+        compared = 0
+        for index in indexes:
+            if maxlen and compared >= maxlen:
+                break
+            compared += 1
+            if items[index] != element:
+                continue
+            if skip:
+                skip -= 1
+                continue
+            found.append(index)
+            if count is None:
+                return index
+            if count and len(found) >= count:
+                break
+        return found if count is not None else None
+
     def hgetall(self, key: str) -> dict[str, str]:
         """Every field and value in the hash at ``key`` — an empty
         dict when the key does not exist, Redis HGETALL. Raises

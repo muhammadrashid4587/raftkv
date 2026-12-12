@@ -3798,7 +3798,7 @@ class RaftNode:
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
                       "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
-                      "lrange", "llen", "lindex",
+                      "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
@@ -3839,7 +3839,7 @@ class RaftNode:
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
                              "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
-                             "llen/lindex/"
+                             "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
@@ -4247,6 +4247,66 @@ class RaftNode:
                 return error
             return self._serve_read(lindex_key=key,
                                     lindex_index=index,
+                                    min_index=min_index,
+                                    session_term=session_term,
+                                    stale_ok=bool(msg.get("stale_ok")))
+        if op == "lpos":
+            # The position of an element in a list: the index
+            # of the rank-th match (a negative rank searches
+            # from the tail), or with count a list of up to
+            # that many indexes in search order — Redis LPOS,
+            # None for a missing key or no match in the single
+            # form, an empty list in the count form. It rides
+            # the same ReadIndex/lease path as a ``get``, so
+            # the indexes reflect the committed state as of
+            # the read index it names, exactly as linearizable,
+            # and a session read carries the same watermark a
+            # get would. A non-list key is a client error, not
+            # a position: the payload carries its own
+            # "status": "error" (see _serve_read), like
+            # lindex's wrongtype. The element must be a string
+            # (an empty one is a real element), rank a non-zero
+            # integer, count and maxlen non-negative integers
+            # when given (a bool is none of those) — bad
+            # options are a client error; the store validates
+            # them itself too. Count absent and count given
+            # answer different shapes, so presence is checked
+            # with ``in``, not by value.
+            element = msg.get("element")
+            if not isinstance(element, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lpos element must be a string"}
+            rank = msg.get("rank", 1)
+            if (not isinstance(rank, int)
+                    or isinstance(rank, bool) or rank == 0):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lpos rank must be a "
+                                 "non-zero integer"}
+            count = msg.get("count") if "count" in msg else None
+            if "count" in msg and (
+                    not isinstance(count, int)
+                    or isinstance(count, bool) or count < 0):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lpos count must be a "
+                                 "non-negative integer"}
+            maxlen = msg.get("maxlen", 0)
+            if (not isinstance(maxlen, int)
+                    or isinstance(maxlen, bool) or maxlen < 0):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lpos maxlen must be a "
+                                 "non-negative integer"}
+            min_index, session_term, error = self._parse_read_params(msg)
+            if error is not None:
+                return error
+            return self._serve_read(lpos_key=key,
+                                    lpos_element=element,
+                                    lpos_rank=rank,
+                                    lpos_count=count,
+                                    lpos_maxlen=maxlen,
                                     min_index=min_index,
                                     session_term=session_term,
                                     stale_ok=bool(msg.get("stale_ok")))
@@ -8449,6 +8509,11 @@ class RaftNode:
                     llen_key: str | None = None,
                     lindex_key: str | None = None,
                     lindex_index: int = 0,
+                    lpos_key: str | None = None,
+                    lpos_element: str | None = None,
+                    lpos_rank: int = 1,
+                    lpos_count: int | None = None,
+                    lpos_maxlen: int = 0,
                     hget_key: str | None = None,
                     hget_field: str | None = None,
                     hgetall_key: str | None = None,
@@ -8659,6 +8724,17 @@ class RaftNode:
         out-of-range index, read off the applied state machine
         the same way; a non-list value is a client error, not
         an element. The lindex reply carries ``lindex``.
+        ``lpos_key`` serves the position of ``lpos_element``
+        in a list instead — the index of the ``lpos_rank``-th
+        match (a negative rank searches from the tail), or
+        with ``lpos_count`` given a list of up to that many
+        indexes in search order (0 for all of them), Redis
+        LPOS, None / an empty list for a missing key or no
+        match, ``lpos_maxlen`` capping how many elements are
+        compared (0 scans the whole list), read off the
+        applied state machine the same way; a non-list value
+        is a client error, not a position. The lpos reply
+        carries ``lpos``.
         ``hget_key`` serves one field of a hash instead — the value
         of ``hget_field`` in the hash at that key, None for a
         missing key or a missing field, Redis HGET — read off the
@@ -9268,6 +9344,21 @@ class RaftNode:
                 try:
                     return {"lindex": self.sm.lindex(
                         lindex_key, lindex_index)}
+                except (TypeError, ValueError) as e:
+                    return {"status": "error", "error": str(e)}
+            if lpos_key is not None:
+                # The position of an element in a list — one
+                # index, or a list of them in the count form,
+                # Redis LPOS — with the same wrongtype rule as
+                # lindex: a non-list value is a client error,
+                # not a position, carried the same way,
+                # overriding the "ok" in the response literal.
+                # Bad options are the same kind of error, from
+                # the store's own validation.
+                try:
+                    return {"lpos": self.sm.lpos(
+                        lpos_key, lpos_element, lpos_rank,
+                        lpos_count, lpos_maxlen)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if hget_key is not None:

@@ -1,7 +1,7 @@
 """Tests for raftkv lists: LPUSH / LRANGE (v0.121.0),
 RPUSH / LPOP / LLEN (v0.122.0), RPOP / LINDEX (v0.123.0),
 LREM / LSET (v0.124.0), LTRIM (v0.125.0),
-LINSERT (v0.126.0).
+LINSERT (v0.126.0), LPOS (v0.127.0).
 
 ``lpush key element [element ...]`` prepends each element to
 the head in argument order (LPUSH k a b c leaves c, b, a) and
@@ -32,7 +32,11 @@ is a no-op answering 0, and keeping nothing deletes the key.
 ``linsert key BEFORE|AFTER pivot element`` inserts next to the
 first occurrence of the pivot and answers the length after
 inserting, 0 for a missing key, -1 when the pivot is absent.
-There is no LPOS yet, and no SORT STORE into a list yet.
+``lpos key element [--rank N] [--count N] [--maxlen N]``
+answers the index of the rank-th match (a negative rank
+searches from the tail), or with a count a list of indexes
+in search order, on the ReadIndex/lease path like LINDEX.
+There is no SORT STORE into a list yet.
 """
 
 import subprocess
@@ -47,6 +51,7 @@ from raftkv.client import lrem as client_lrem
 from raftkv.client import lset as client_lset
 from raftkv.client import ltrim as client_ltrim
 from raftkv.client import linsert as client_linsert
+from raftkv.client import lpos as client_lpos
 from raftkv.client import llen as client_llen
 from raftkv.client import lpop as client_lpop
 from raftkv.client import lpush as client_lpush
@@ -585,6 +590,83 @@ class TestListStore(unittest.TestCase):
                          ["a", "b", "c"])
         store.expire_up_to(7)
         self.assertEqual(store.llen("k"), 0)
+
+    def test_lpos(self):
+        store = KVStore()
+        # Missing key / no match: nil single, [] count form.
+        self.assertIsNone(store.lpos("nope", "c"))
+        self.assertEqual(store.lpos("nope", "c", count=0), [])
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b", "c", "1", "2", "3",
+                                  "c", "c"]})
+        # The Redis documentation example, exactly.
+        self.assertEqual(store.lpos("k", "c"), 2)
+        self.assertEqual(store.lpos("k", "c", rank=2), 6)
+        self.assertEqual(store.lpos("k", "c", rank=3), 7)
+        self.assertIsNone(store.lpos("k", "c", rank=4))
+        self.assertEqual(store.lpos("k", "c", rank=-1), 7)
+        self.assertEqual(store.lpos("k", "c", rank=-2), 6)
+        self.assertEqual(store.lpos("k", "c", rank=-3), 2)
+        self.assertIsNone(store.lpos("k", "c", rank=-4))
+        self.assertEqual(store.lpos("k", "c", count=2), [2, 6])
+        self.assertEqual(store.lpos("k", "c", count=1), [2])
+        self.assertEqual(store.lpos("k", "c", count=99),
+                         [2, 6, 7])
+        self.assertEqual(store.lpos("k", "c", count=0),
+                         [2, 6, 7])
+        self.assertEqual(
+            store.lpos("k", "c", rank=2, count=0), [6, 7])
+        # Negative rank + count: search order, descending.
+        self.assertEqual(
+            store.lpos("k", "c", rank=-1, count=2), [7, 6])
+        self.assertEqual(
+            store.lpos("k", "c", rank=-2, count=0), [6, 2])
+        self.assertIsNone(store.lpos("k", "zz"))
+        self.assertEqual(store.lpos("k", "zz", count=3), [])
+        # MAXLEN caps comparisons from the search end.
+        self.assertIsNone(store.lpos("k", "c", maxlen=2))
+        self.assertEqual(store.lpos("k", "c", maxlen=3), 2)
+        self.assertEqual(store.lpos("k", "c", maxlen=0), 2)
+        self.assertEqual(
+            store.lpos("k", "c", count=0, maxlen=7), [2, 6])
+        self.assertEqual(
+            store.lpos("k", "c", rank=-1, maxlen=1), 7)
+        self.assertEqual(
+            store.lpos("k", "c", rank=-1, count=0, maxlen=2),
+            [7, 6])
+        self.assertIsNone(
+            store.lpos("k", "b", rank=-1, maxlen=6))
+        # An empty-string element is a real element.
+        store.apply({"op": "rpush", "key": "k2",
+                     "elements": ["", "b", ""]})
+        self.assertEqual(store.lpos("k2", ""), 0)
+        self.assertEqual(store.lpos("k2", "", count=0), [0, 2])
+        # A pure read: the list is untouched.
+        self.assertEqual(store.llen("k"), 8)
+
+    def test_lpos_wrongtype_and_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a"]})
+        for key in ("s", "h"):
+            with self.assertRaises(TypeError):
+                store.lpos(key, "v")
+            with self.assertRaises(TypeError):
+                store.lpos(key, "v", count=0)
+        self.assertEqual(store.get("s"), "v")
+        for kwargs in ({"rank": 0}, {"rank": True},
+                       {"rank": "1"}, {"rank": 1.5},
+                       {"count": -1}, {"count": True},
+                       {"count": "2"}, {"maxlen": -1},
+                       {"maxlen": False}, {"maxlen": "3"}):
+            with self.assertRaises(ValueError):
+                store.lpos("k", "a", **kwargs)
+        for bad in (1, None, ["a"]):
+            with self.assertRaises(ValueError):
+                store.lpos("k", bad)
 
 
 class TestListCluster(unittest.TestCase):
@@ -1353,6 +1435,148 @@ class TestListCluster(unittest.TestCase):
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 self.assertEqual(out.stdout.strip(), expected)
+        finally:
+            cluster.stop_all()
+
+    def test_lpos_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            follower = next(cluster.nodes[n] for n in cluster.live
+                            if n != leader.id)
+            events = []
+            leader.watch.watch("k", events.append)
+            write(addr, "rpush", key="k",
+                  elements=["a", "b", "c", "1", "2", "3",
+                            "c", "c"])
+            resp = write(addr, "lpos", key="k", element="c")
+            self.assertEqual(resp.get("lpos"), 2, resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            for fields, expected in (
+                    ({"rank": 2}, 6),
+                    ({"rank": -1}, 7),
+                    ({"count": 2}, [2, 6]),
+                    ({"count": 0}, [2, 6, 7]),
+                    ({"rank": -1, "count": 2}, [7, 6]),
+                    ({"maxlen": 2}, None),
+                    ({"maxlen": 3}, 2)):
+                resp = write(addr, "lpos", key="k", element="c",
+                             **fields)
+                self.assertEqual(resp.get("lpos"), expected, resp)
+            # Missing key / no match: nil single, [] count.
+            resp = write(addr, "lpos", key="nope", element="c")
+            self.assertIsNone(resp.get("lpos"), resp)
+            resp = write(addr, "lpos", key="nope", element="c",
+                         count=0)
+            self.assertEqual(resp.get("lpos"), [], resp)
+            resp = write(addr, "lpos", key="k", element="zz",
+                         count=3)
+            self.assertEqual(resp.get("lpos"), [], resp)
+            # Wrongtype and bad options are client errors.
+            write(addr, "set", key="s", value="v")
+            resp = write(addr, "lpos", key="s", element="v")
+            self.assertEqual(resp.get("status"), "error", resp)
+            for fields in ({"element": 1}, {"element": "c",
+                                            "rank": 0},
+                           {"element": "c", "rank": True},
+                           {"element": "c", "count": -1},
+                           {"element": "c", "count": None},
+                           {"element": "c", "maxlen": -1},
+                           {"element": "c", "maxlen": "3"},
+                           {}):
+                resp = write(addr, "lpos", key="k", **fields)
+                self.assertEqual(resp.get("status"), "error",
+                                 resp)
+            # A read fires no watch event: only the rpush set.
+            time.sleep(0.3)
+            self.assertEqual([e["op"] for e in events], ["set"],
+                             events)
+            # Stale lpos from a follower lease.
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = write(cluster.addrs[follower.id], "lpos",
+                             key="k", element="c", rank=-1,
+                             stale_ok=True)
+                if (resp.get("lpos") == 7
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("lpos"), 7, resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
+        finally:
+            cluster.stop_all()
+
+    def test_lpos_session_module_cli(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.rpush("k", ["a", "c", "b", "c"])
+                    .get("rpush"), 4)
+                # Read-your-writes through the session.
+                self.assertEqual(
+                    session.lpos("k", "c").get("lpos"), 1)
+                self.assertEqual(
+                    session.lpos("k", "c", rank=-1).get("lpos"),
+                    3)
+                self.assertEqual(
+                    session.lpos("k", "c", count=0).get("lpos"),
+                    [1, 3])
+                self.assertIsNone(
+                    session.lpos("k", "zz").get("lpos"))
+                self.assertEqual(
+                    session.lpos("k", "zz", count=2)
+                    .get("lpos"), [])
+                self.assertEqual(
+                    session.lpos("k", "c", rank=0)
+                    .get("status"), "error")
+                # Not a pipeline op: the pipeline is writes.
+                replies = session.pipeline(
+                    [{"op": "lpos", "key": "k", "element": "c"}])
+                self.assertEqual(replies[0].get("status"),
+                                 "error", replies[0])
+            self.assertEqual(
+                client_lpos(addr, "k", "c", rank=2).get("lpos"),
+                3)
+            self.assertEqual(
+                client_lpos(addr, "k", "c", rank=-1, count=2)
+                .get("lpos"), [3, 1])
+            self.assertEqual(
+                client_lpos(addr, "k", "c", maxlen=1)
+                .get("lpos"), None)
+            host, port = addr
+            for argv, expected in (
+                    (["lpos", "k", "c"], "1"),
+                    (["lpos", "k", "c", "--rank", "-1"], "3"),
+                    (["lpos", "k", "c", "--count", "0"],
+                     "[1, 3]"),
+                    (["lpos", "k", "c", "--rank", "-1",
+                      "--count", "2"], "[3, 1]"),
+                    (["lpos", "k", "c", "--maxlen", "1"],
+                     "(nil)"),
+                    (["lpos", "k", "zz"], "(nil)"),
+                    (["lpos", "k", "zz", "--count", "2"], "[]"),
+                    (["lpos", "nope", "c"], "(nil)")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+            # A bad option is a CLI error, not a position.
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}",
+                 "lpos", "k", "c", "--rank", "0"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 1, out.stdout)
+            self.assertIn("rank", out.stderr)
         finally:
             cluster.stop_all()
 

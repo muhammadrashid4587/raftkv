@@ -6727,9 +6727,39 @@ entries left in `log.jsonl` are dropped by their index on reload.
   every insert re-encodes the whole JSON blob, so it is
   O(list) — fine at this scale, not a quicklist — and
   there is still no LPOS or SORT STORE into a list yet.
+  Since v0.127.0 `lpos key element [--rank N] [--count N]
+  [--maxlen N]` (`Session.lpos(key, element, rank=1,
+  count=None, maxlen=0)`, `client.lpos(addr, key, element,
+  rank=..., count=..., maxlen=...)`, `lpos` on the CLI
+  printing the index, `(nil)`, or a JSON list in the count
+  form) answers the position of an element in a list, Redis
+  LPOS: without a count, the zero-based index of the
+  rank-th match — 1 the first from the head, a negative rank
+  searching from the tail — or None for a missing key or no
+  match; with a count, a list of up to that many indexes in
+  search order (0 for all of them, descending for a
+  negative rank, as Redis answers), an empty list when
+  nothing matches; `--maxlen` caps how many elements are
+  compared, from the search end, 0 scanning the whole list.
+  It is a pure read on the same ReadIndex/lease path as
+  LINDEX — no log entry, no watch event, a stale query
+  served from a follower lease — and not a pipeline op,
+  since the pipeline carries writes only. A non-list key is
+  a client error, as are a zero rank, a negative count or
+  maxlen, and a non-string element. `tests/test_list.py`
+  proves it: the Redis documentation example exactly
+  (rank, negative rank, count, count 0, combined), maxlen
+  from both ends, missing-key and no-match nil vs empty
+  list, empty-string elements, WRONGTYPE, bad options, no
+  watch event, stale follower-lease LPOS, and
+  session/module/CLI end to end. The honest limit is the
+  encoding's, as before: the search parses the whole JSON
+  blob, so it is O(list) even when MAXLEN stops the
+  comparisons early — fine at this scale, not a quicklist —
+  and there is still no SORT STORE into a list yet.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: LPOS to finish the
-  list surface, SORT STORE into a list (the type now exists
-  for it), or OBJECT IDLETIME/FREQ on top of last-access
-  tracking designed for it (which TOUCH would then feed).
+  by the next run — candidate: SORT STORE into a list (the
+  type now exists for it), or OBJECT IDLETIME/FREQ on top of
+  last-access tracking designed for it (which TOUCH would
+  then feed).

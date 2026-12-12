@@ -2776,6 +2776,52 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def lpos(self, key: str, element: str, rank: int = 1,
+             count: int | None = None,
+             maxlen: int = 0) -> dict:
+        """Ask for the position of ``element`` in the list at
+        ``key``, Redis LPOS: the reply carries ``lpos`` — the
+        zero-based index of the ``rank``-th match (1 the first
+        from the head, a negative rank searching from the
+        tail), None when the key does not exist or nothing
+        matches; with ``count`` given it carries a list of up
+        to that many indexes in search order instead (0 for
+        all of them, descending for a negative rank), an
+        empty list when nothing matches. ``maxlen`` caps how
+        many elements are compared (0 scans the whole list).
+        A client error — not a position — when the key holds
+        anything but a list, or an option is bad (a zero rank,
+        a negative count or maxlen). It rides the same
+        ReadIndex path as ``get``, so it carries the same
+        session watermark and advances the read watermark
+        from the reply's ``read_index`` exactly the same way:
+        a position queried after your own push finds the
+        element that push placed, and a later read never goes
+        backwards past it. Not a pipeline op, since the
+        pipeline carries writes only, like lindex."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "lpos", "key": key,
+                     "element": element, "rank": rank,
+                     "maxlen": maxlen,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if count is not None:
+            msg["count"] = count
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def lrem(self, key: str, count: int, element: str) -> dict:
         """Remove occurrences of ``element`` from the list at
         ``key``, Redis LREM: ``count`` > 0 removes up to that
@@ -8160,6 +8206,34 @@ def lindex(node_addr: tuple[str, int], key: str, index: int,
 
 
 
+def lpos(node_addr: tuple[str, int], key: str, element: str,
+         rank: int = 1, count: int | None = None,
+         maxlen: int = 0, timeout: float = 12.0) -> dict:
+    """Ask for the position of ``element`` in the list at
+    ``key``, following leader redirects like ``request`` —
+    Redis LPOS: ``rank`` names the first match to return
+    (1 from the head, negative from the tail), ``count``
+    asks for a list of up to that many indexes in search
+    order (0 for all), ``maxlen`` caps the comparisons
+    (0 scans the whole list).
+
+    One request serves the position through the leader's
+    ReadIndex path, so it reflects the committed state as of
+    one read index, exactly as linearizable as a ``get``. The
+    reply is the plain lpos response (``status`` ``ok`` with
+    ``lpos`` — one index, None for a missing key or no match,
+    or a list of indexes in the count form, empty when
+    nothing matches — plus the ``read_index`` / ``read_term``
+    it was measured at). A non-list value or a bad option is
+    a client error, not a position."""
+    msg: dict = {"type": "client", "op": "lpos", "key": key,
+                 "element": element, "rank": rank,
+                 "maxlen": maxlen}
+    if count is not None:
+        msg["count"] = count
+    return request(node_addr, msg, timeout=timeout)
+
+
 def lrem(node_addr: tuple[str, int], key: str, count: int,
          element: str, timeout: float = 12.0) -> dict:
     """Remove occurrences of ``element`` from the list at
@@ -10765,6 +10839,27 @@ def main(argv: list[str] | None = None) -> int:
              "does not exist or the index is out of range)")
     p_lindex.add_argument("key")
     p_lindex.add_argument("index", type=int)
+    p_lpos = sub.add_parser(
+        "lpos",
+        help="print the index of element in the list at key "
+             "(--rank N names the first match to return, "
+             "negative searching from the tail; --count N "
+             "prints up to that many indexes as a JSON list, "
+             "0 for all; --maxlen N caps the comparisons, "
+             "0 scans the whole list; (nil) when the key does "
+             "not exist or nothing matches)")
+    p_lpos.add_argument("key")
+    p_lpos.add_argument("element")
+    p_lpos.add_argument("--rank", type=int, default=1,
+                        help="rank of the first match to return "
+                             "(non-zero; negative searches from "
+                             "the tail)")
+    p_lpos.add_argument("--count", type=int, default=None,
+                        help="how many matching indexes to "
+                             "return as a JSON list (0 for all)")
+    p_lpos.add_argument("--maxlen", type=int, default=0,
+                        help="compare at most this many elements "
+                             "(0 scans the whole list)")
 
     p_lrem = sub.add_parser(
         "lrem",
@@ -11688,7 +11783,7 @@ def main(argv: list[str] | None = None) -> int:
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
               "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
-              "lrange", "llen", "lindex",
+              "lrange", "llen", "lindex", "lpos",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
@@ -12057,6 +12152,12 @@ def main(argv: list[str] | None = None) -> int:
         msg["count"] = args.count
     if op == "lindex":
         msg["index"] = args.index
+    if op == "lpos":
+        msg["element"] = args.element
+        msg["rank"] = args.rank
+        if args.count is not None:
+            msg["count"] = args.count
+        msg["maxlen"] = args.maxlen
     if op == "lrem":
         msg["count"] = args.count
         msg["element"] = args.element
@@ -12458,6 +12559,13 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "lindex":
             element = resp.get("lindex")
             print(element if element is not None else "(nil)")
+        elif op == "lpos":
+            position = resp.get("lpos")
+            if isinstance(position, list):
+                print(json.dumps(position))
+            else:
+                print(position if position is not None
+                      else "(nil)")
         elif op == "lrem":
             print(resp.get("lrem"))
         elif op == "lset":
