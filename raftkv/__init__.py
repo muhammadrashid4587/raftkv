@@ -6,4 +6,4 @@ from .watch import WatchManager
 from .linearizability import History, Op
 
 __all__ = ["RaftNode", "KVStore", "WatchManager", "History", "Op"]
-__version__ = "0.139.0"
+__version__ = "0.140.0"

@@ -1,6 +1,7 @@
 """Tests for raftkv OBJECT IDLETIME/FREQ (v0.136.0),
 OBJECT ENCODING (v0.137.0), typed-read access noting
-(v0.138.0), and OBJECT REFCOUNT (v0.139.0).
+(v0.138.0), OBJECT REFCOUNT (v0.139.0), and SORT BY/GET
+target access noting (v0.140.0).
 
 ``object idletime key`` answers whole seconds since the
 serving node last noted an access to the key and ``object
@@ -25,7 +26,12 @@ listpack/skiplist encodings this store does not have.
 ``object refcount key`` answers 1 for a present key and
 None for a missing one: each key owns its value outright,
 there is no shared-object pool, and a COPY duplicates the
-entry so each copy answers 1 for itself. OBJECT rides the ReadIndex/lease path like a ``get`` and
+entry so each copy answers 1 for itself. A SORT also notes
+the BY/GET pattern target keys it actually looked up —
+BY for every member, GET only for members surviving
+LIMIT, each distinct target once per request or STORE
+entry, nothing for ``#``, ``BY nosort``, a miss, or an
+errored sort. OBJECT rides the ReadIndex/lease path like a ``get`` and
 is not a pipeline op: the pipeline carries writes only.
 """
 
@@ -299,6 +305,147 @@ class TestObjectStore(unittest.TestCase):
         self.assertIsNone(store.object_freq("t"))
 
 
+    def test_sort_store_notes_by_get_targets(self):
+        # v0.140.0: SORT ... STORE notes the BY/GET pattern
+        # target keys it actually looked up, each distinct
+        # target once per entry. A direct store.sort stays
+        # pure — it only collects the consulted keys.
+        store = KVStore()
+        store.apply({"op": "lpush", "key": "names",
+                     "elements": ["amy", "amy", "bob"]})
+        store.apply({"op": "set", "key": "age:amy",
+                     "value": "30"})
+        store.apply({"op": "set", "key": "age:bob",
+                     "value": "25"})
+        accessed = set()
+        self.assertEqual(
+            store.sort("names", by="age:*",
+                       get=["age:*", "age:*", "#"],
+                       accessed=accessed),
+            ["25", "25", "bob", "30", "30", "amy",
+             "30", "30", "amy"])
+        self.assertEqual(accessed, {"age:amy", "age:bob"})
+        self.assertEqual(store.object_freq("age:amy"), 5)
+        noted = []
+        real_note = store.note_access
+        store.note_access = lambda key, **kw: (
+            noted.append(key), real_note(key, **kw))[1]
+        result = store.apply(
+            {"op": "sort", "key": "names", "by": "age:*",
+             "get": ["age:*", "age:*", "#"], "store": "out"})
+        self.assertEqual(result.get("status"), "ok", result)
+        # Duplicate members and duplicate GET patterns
+        # still note each target once; the source and the
+        # fresh destination note once each as before.
+        self.assertEqual(sorted(noted),
+                         ["age:amy", "age:bob", "names",
+                          "out"])
+        self.assertEqual(store.object_freq("age:amy"), 6)
+        self.assertEqual(store.object_freq("age:bob"), 6)
+        self.assertEqual(store.object_freq("out"), 5)
+
+    def test_sort_target_noting_edges(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "people",
+                     "pairs": [["amy", 3], ["bob", 1],
+                               ["cy", 2]]})
+        for key, value in (("age:amy", "30"),
+                           ("age:bob", "25"),
+                           ("name:amy", "Amy"),
+                           ("name:bob", "Bob"),
+                           ("name:cy", "Cy")):
+            store.apply({"op": "set", "key": key,
+                         "value": value})
+        # BY consults every member, so its targets note
+        # even outside the LIMIT window; GET expands only
+        # the survivors, so name:bob / name:amy (ordered
+        # after cy) do not note.
+        result = store.apply(
+            {"op": "sort", "key": "people", "by": "age:*",
+             "limit_offset": 0, "limit_count": 1,
+             "get": ["name:*"], "store": "out"})
+        self.assertEqual(result.get("sort"), 1, result)
+        self.assertEqual(store.object_freq("age:amy"), 6)
+        self.assertEqual(store.object_freq("age:bob"), 6)
+        self.assertEqual(store.object_freq("name:cy"), 6)
+        self.assertEqual(store.object_freq("name:bob"), 5)
+        self.assertEqual(store.object_freq("name:amy"), 5)
+        # A missing target creates no metadata.
+        self.assertNotIn("age:cy", store._access)
+        # Hash-field targets note whether the field is
+        # there or not, and a wrong-kind plain target
+        # notes too: the key was consulted and exists,
+        # its value just weighs as a miss.
+        store.apply({"op": "hset", "key": "obj:amy",
+                     "pairs": [["age", "30"]]})
+        store.apply({"op": "hset", "key": "obj:bob",
+                     "pairs": [["name", "Bob"]]})
+        result = store.apply(
+            {"op": "sort", "key": "people",
+             "by": "obj:*->age", "get": ["obj:*"],
+             "store": "out"})
+        self.assertEqual(result.get("status"), "ok", result)
+        self.assertEqual(store.object_freq("obj:amy"), 6)
+        self.assertEqual(store.object_freq("obj:bob"), 6)
+        # BY nosort consults no BY target and GET # no key
+        # at all, even when a member names an existing key.
+        store.apply({"op": "set", "key": "amy",
+                     "value": "member-named"})
+        result = store.apply(
+            {"op": "sort", "key": "people", "by": "nosort",
+             "get": ["#"], "store": "out"})
+        self.assertEqual(result.get("status"), "ok", result)
+        self.assertEqual(store.object_freq("amy"), 5)
+        # A failed sort notes no target; a missing source
+        # consults none and deletes the destination.
+        store.apply({"op": "set", "key": "plain",
+                     "value": "x"})
+        store.apply({"op": "set", "key": "target",
+                     "value": "1"})
+        result = store.apply(
+            {"op": "sort", "key": "plain", "alpha": True,
+             "get": ["target"], "store": "out"})
+        self.assertEqual(result.get("status"),
+                         "sort_failed", result)
+        self.assertEqual(store.object_freq("target"), 5)
+        result = store.apply(
+            {"op": "sort", "key": "ghost",
+             "get": ["target"], "store": "out"})
+        self.assertEqual(result.get("sort"), 0, result)
+        self.assertEqual(store.object_freq("target"), 5)
+        self.assertIsNone(store.object_freq("out"))
+
+    def test_sort_destination_also_a_target(self):
+        store = KVStore()
+        store.apply({"op": "zadd", "key": "people",
+                     "pairs": [["amy", 3], ["bob", 1]]})
+        store.apply({"op": "set", "key": "out",
+                     "value": "5"})
+        noted = []
+        real_note = store.note_access
+        store.note_access = lambda key, **kw: (
+            noted.append(key), real_note(key, **kw))[1]
+        # The destination is the (constant) BY target and
+        # is overwritten by the result: one access for the
+        # entry, not one as target plus one as destination.
+        result = store.apply(
+            {"op": "sort", "key": "people", "by": "out",
+             "store": "out"})
+        self.assertEqual(result.get("status"), "ok", result)
+        self.assertEqual(noted.count("out"), 1)
+        self.assertEqual(store.object_freq("out"), 6)
+        # An empty result deletes the destination even
+        # though a BY lookup read it first: the metadata
+        # goes with the key.
+        result = store.apply(
+            {"op": "sort", "key": "people", "by": "out",
+             "limit_offset": 0, "limit_count": 0,
+             "store": "out"})
+        self.assertEqual(result.get("sort"), 0, result)
+        self.assertIsNone(store.object_freq("out"))
+        self.assertNotIn("out", store._access)
+
+
 class TestObjectCluster(unittest.TestCase):
     def test_reads_get_touch_and_bad_args(self):
         cluster = Cluster(3)
@@ -476,6 +623,137 @@ class TestObjectCluster(unittest.TestCase):
                 freq("fh", at=cluster.addrs[follower.id],
                      stale_ok=True), 6)
             self.assertEqual(freq("fh"), 5)
+        finally:
+            cluster.stop_all()
+
+    def test_sort_by_get_targets_note_access(self):
+        # v0.140.0: a served SORT read notes the BY/GET
+        # pattern targets it looked up on the serving node,
+        # and SORT ... STORE notes them on every node that
+        # applies the entry. Fresh keys throughout: the
+        # first noted access raises the counter 5 -> 6 with
+        # probability 1, so the answers are deterministic.
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+
+            def freq(key, at=None, **extra):
+                resp = object_query(at or addr, "FREQ", key,
+                                    **extra)
+                return resp.get("freq")
+
+            def sort_req(key, at=None, **extra):
+                msg = {"type": "client", "op": "sort",
+                       "key": key}
+                msg.update(extra)
+                return client_request(at or addr, msg)
+
+            write(addr, "zadd", key="people",
+                  pairs=[["amy", 3], ["bob", 1], ["cy", 2]])
+            write(addr, "set", key="age:amy", value="30")
+            write(addr, "set", key="age:bob", value="25")
+            self.assertEqual(freq("age:amy"), 5)
+            resp = sort_req("people", by="age:*",
+                            get=["age:*", "#"])
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("members"),
+                             [None, "cy", "25", "bob",
+                              "30", "amy"], resp)
+            self.assertEqual(freq("people"), 6)
+            self.assertEqual(freq("age:amy"), 6)
+            self.assertEqual(freq("age:bob"), 6)
+            resp = object_query(addr, "IDLETIME", "age:amy")
+            self.assertEqual(resp.get("idletime"), 0, resp)
+            # BY targets note for every member; GET targets
+            # only for members surviving LIMIT.
+            write(addr, "zadd", key="p2",
+                  pairs=[["x", 1], ["y", 2]])
+            write(addr, "set", key="w:x", value="1")
+            write(addr, "set", key="w:y", value="2")
+            write(addr, "set", key="name:x", value="X")
+            write(addr, "set", key="name:y", value="Y")
+            resp = sort_req("p2", by="w:*", limit_offset=0,
+                            limit_count=1, get=["name:*"])
+            self.assertEqual(resp.get("members"), ["X"],
+                             resp)
+            self.assertEqual(freq("w:y"), 6)
+            self.assertEqual(freq("name:x"), 6)
+            self.assertEqual(freq("name:y"), 5)
+            # An errored sort and a missing-source sort note
+            # no target.
+            write(addr, "set", key="plain", value="x")
+            write(addr, "set", key="target", value="1")
+            resp = sort_req("plain", alpha=True,
+                            get=["target"])
+            self.assertEqual(resp.get("status"), "error",
+                             resp)
+            resp = sort_req("ghost", get=["target"])
+            self.assertEqual(resp.get("members"), [], resp)
+            self.assertEqual(freq("target"), 5)
+            self.assertEqual(freq("plain"), 5)
+            # STORE is a log write: its targets note on the
+            # applying nodes, the leader included; the same
+            # holds through the pipeline write form.
+            write(addr, "zadd", key="p3",
+                  pairs=[["x", 1], ["y", 2]])
+            write(addr, "set", key="w3:x", value="1")
+            write(addr, "set", key="w3:y", value="2")
+            resp = sort_req("p3", by="w3:*", store="out3")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(freq("w3:x"), 6)
+            self.assertEqual(freq("w3:y"), 6)
+            write(addr, "set", key="w4:x", value="1")
+            with Session(addr) as session:
+                replies = session.pipeline(
+                    [{"op": "sort", "key": "p3",
+                      "by": "w4:*", "store": "out4"}])
+                self.assertEqual(
+                    replies[0].get("status"), "ok",
+                    replies[0])
+            self.assertEqual(freq("w4:x"), 6)
+            # A stale SORT read notes its targets on the
+            # follower that served it, not the leader.
+            follower = next(n for n in cluster.nodes.values()
+                            if n is not leader)
+            faddr = cluster.addrs[follower.id]
+            write(addr, "zadd", key="fp",
+                  pairs=[["x", 1], ["y", 2]])
+            write(addr, "set", key="fw:x", value="1")
+            write(addr, "set", key="fw:y", value="2")
+            deadline = time.monotonic() + 5.0
+            resp = {}
+            while time.monotonic() < deadline:
+                resp = object_query(faddr, "FREQ", "fw:y",
+                                    stale_ok=True)
+                if (resp.get("freq") is not None
+                        and resp.get("lease") == "follower"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(resp.get("freq"), 5, resp)
+            resp = sort_req("fp", at=faddr, by="fw:*",
+                            stale_ok=True)
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertEqual(resp.get("lease"), "follower",
+                             resp)
+            # Poll for a follower-lease answer: a momentarily
+            # lapsed lease redirects to the leader, whose
+            # counter is the creation value asserted below.
+            for key in ("fw:x", "fw:y"):
+                deadline = time.monotonic() + 5.0
+                resp = {}
+                while time.monotonic() < deadline:
+                    resp = object_query(faddr, "FREQ", key,
+                                        stale_ok=True)
+                    if resp.get("lease") == "follower":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(resp.get("lease"),
+                                 "follower", resp)
+                self.assertEqual(resp.get("freq"), 6, resp)
+            self.assertEqual(freq("fw:x"), 5)
+            self.assertEqual(freq("fw:y"), 5)
         finally:
             cluster.stop_all()
 

@@ -7203,7 +7203,54 @@ entries left in `log.jsonl` are dropped by their index on reload.
   end. The honest limit: the count can never rise, so it
   reports ownership, not sharing — a client looking for
   Redis's shared-integer signal will always read 1.
+  Since v0.140.0 SORT notes its BY/GET pattern targets
+  too, closing the v0.138.0 limit above: the target keys
+  a sort actually looked up note access in the serving
+  node's local metadata, so a weight or expansion key
+  read only through SORT no longer idles from its last
+  write and its OBJECT FREQ counter rises like a GET's.
+  The store collects the consulted keys while ordering
+  (`sort(..., accessed=...)` — collection only, the
+  answer stays a pure function of the state) and the
+  caller notes them once the sort has succeeded: the
+  Raft read path for the read form, the apply wrapper
+  for SORT ... STORE, so a stored sort notes its
+  targets on every node that applies the entry, like
+  any other write's keys, pipeline form included. BY
+  consults every member, so its targets note even
+  outside the LIMIT window; GET expands only the
+  survivors, so a GET target past the window does not
+  note. Each distinct target notes once per served
+  request or STORE entry, however many duplicate
+  members or duplicate patterns named it, and not
+  again when it is the source or the STORE destination
+  itself — one request, one access per key, where
+  Redis's per-lookup clock update would count a large
+  sort's repeated lookups of one key many times. A
+  consulted key notes whether it supplied a value,
+  missed a hash field, or held the wrong kind (a miss
+  weight either way); a missing target, a missing
+  source (no lookups happen), an errored sort, `GET #`,
+  and `BY nosort` note nothing, and an empty STORE
+  result still deletes the destination and drops its
+  metadata even when a BY lookup read it first. A stale
+  SORT read notes its targets on the follower that
+  served it, not the leader, the same locality every
+  served read has. `tests/test_object.py` proves it:
+  duplicate members/patterns noting each target once
+  (counted directly), BY-outside-LIMIT versus
+  GET-inside-LIMIT, hash-field and wrong-kind targets,
+  nosort/# consulting nothing, failed and
+  missing-source sorts noting no target, the
+  destination-as-target counted once and dropped when
+  deleted, and cluster read/STORE/pipeline/stale-
+  follower answers with fresh keys rising 5 to 6. The
+  honest limit is the once-per-request rule itself: a
+  key one huge sort consults ten thousand times and a
+  key one small sort consults once gain the same single
+  access, so FREQ measures sorts that touched the key,
+  not lookups.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: noting SORT's BY/GET pattern
-  target keys for OBJECT IDLETIME/FREQ.
+  by the next run — candidate: SORT_RO, Redis's read-only
+  SORT form that can never store.

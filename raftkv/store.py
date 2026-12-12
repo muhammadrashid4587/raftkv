@@ -1572,12 +1572,24 @@ class KVStore:
         rename_entry = None
         if command.get("op") in ("rename", "renamenx"):
             rename_entry = self._access.get(command.get("key"))
-        result = self._apply_command(command, index)
-        self._note_command_access(command, rename_entry)
+        # A sort ... STORE looks up its BY/GET pattern
+        # targets per member inside ``sort``; collect the
+        # keys it actually looked up so they note access
+        # too (v0.140.0), the way the read form's serving
+        # node notes them. Collection only: the set never
+        # feeds the result.
+        sort_accessed: set[str] = set()
+        result = self._apply_command(
+            command, index, sort_accessed=sort_accessed)
+        self._note_command_access(
+            command, rename_entry,
+            sort_accessed if result is not None
+            and result.get("status") == "ok" else None)
         return result
 
     def _note_command_access(self, command: dict,
-                             rename_entry) -> None:
+                             rename_entry,
+                             sort_accessed=None) -> None:
         """Note one applied command's accesses (see
         ``apply``). Candidate keys come from the fields
         commands name keys in: ``key`` / ``newkey`` /
@@ -1585,10 +1597,20 @@ class KVStore:
         (sort ... STORE), the ``keys`` list (bitop and the
         store forms), an mset's ``pairs`` (only an mset's —
         an hset's pairs are fields, a zadd's members), and an
-        xreadgroup_multi's ``streams`` pairs. Anything that
+        xreadgroup_multi's ``streams`` pairs. A sort ...
+        STORE also notes the BY/GET pattern target keys it
+        actually looked up (``sort_accessed``, collected by
+        ``sort``; None when the sort failed, so a failed
+        sort notes no target), each distinct target once
+        per entry however many members or patterns named
+        it, and not again when it is already the source or
+        destination candidate — one entry, one access per
+        key. Anything that
         is not a string, and any key absent afterwards, is
         skipped or dropped, so a malformed or failed command
-        notes nothing it should not."""
+        notes nothing it should not — a destination the
+        sort deleted (empty result) drops its metadata
+        even when a BY lookup read it before the delete."""
         candidates: list[str] = []
         for field in ("key", "newkey", "destination", "src",
                       "store"):
@@ -1612,6 +1634,10 @@ class KVStore:
                 pair[0] for pair in streams
                 if isinstance(pair, (list, tuple)) and pair
                 and isinstance(pair[0], str))
+        if sort_accessed:
+            candidates.extend(
+                key for key in sorted(sort_accessed)
+                if key not in candidates)
         if (rename_entry is not None
                 and command.get("key") not in self._data
                 and isinstance(command.get("newkey"), str)
@@ -1627,7 +1653,8 @@ class KVStore:
                 self._access.pop(key, None)
 
     def _apply_command(self, command: dict,
-                       index: int | None = None) -> dict | None:
+                       index: int | None = None,
+                       sort_accessed=None) -> dict | None:
         """Apply one committed log command. Commands are dicts like
         {"op": "set", "key": "k", "value": "v"}, {"op": "mset",
         "pairs": [["k1", "v1"], ["k2", "v2"]]}, or {"op": "del",
@@ -2441,7 +2468,8 @@ class KVStore:
                     limit_count=limit_count,
                     get=list(get) if get is not None else None,
                     desc=bool(command.get("desc")),
-                    alpha=bool(command.get("alpha")))
+                    alpha=bool(command.get("alpha")),
+                    accessed=sort_accessed)
             except ValueError as e:
                 return {"type": "client_response",
                         "status": "sort_failed",
@@ -9392,8 +9420,10 @@ class KVStore:
         one more, not 0. The clock is this node's monotonic
         clock and the accesses are the ones this node noted
         — writes it applied and reads it served (GET/MGET,
-        TOUCH, and since v0.138.0 every typed read: HGET,
-        LRANGE, ZRANGE, XREAD, ...) — so two nodes can
+        TOUCH, since v0.138.0 every typed read: HGET,
+        LRANGE, ZRANGE, XREAD, ..., and since v0.140.0 the
+        BY/GET pattern targets a SORT looked up) — so two
+        nodes can
         honestly disagree, the way Redis replicas do. The
         notouch queries (OBJECT itself, TYPE, EXISTS, TTL,
         SCAN) note nothing, and neither does a read that
@@ -9575,6 +9605,7 @@ class KVStore:
              limit_count: int | None = None,
              get: list[str] | None = None,
              desc: bool = False, alpha: bool = False,
+             accessed: set[str] | None = None,
              ) -> list[str | None]:
         """The elements of the list / members of the set or
         sorted set at ``key``, ordered — Redis SORT, read form (the
@@ -9609,7 +9640,19 @@ class KVStore:
         member into one value per pattern — the same pattern
         lookup as ``by``, ``#`` meaning the member itself,
         None where the lookup misses — as one flat list, like
-        Redis. Pure read: no log entry, no state change."""
+        Redis. Pure read: no log entry, no state change.
+        ``accessed``, when given, collects every key a BY or
+        GET pattern lookup actually consulted — BY for every
+        member (ordering needs them all, LIMIT or not), GET
+        only for members surviving the LIMIT window, ``#``
+        and ``by="nosort"`` consulting nothing — so the
+        caller can note those keys for OBJECT IDLETIME/FREQ
+        once the sort has succeeded (v0.140.0); collecting
+        is not noting, and the set never changes the answer.
+        A consulted key is collected whether it supplied a
+        value, missed a hash field, or held the wrong kind
+        (a miss weight either way); ``note_access`` itself
+        records nothing for a key that does not exist."""
         if by is not None and (not isinstance(by, str) or not by):
             raise ValueError(
                 "sort by must be a non-empty string")
@@ -9660,6 +9703,8 @@ class KVStore:
             # no field — is None, like Redis.
             substituted = pattern.replace("*", element)
             lookup_key, sep, field = substituted.partition("->")
+            if accessed is not None:
+                accessed.add(lookup_key)
             found = self._data.get(lookup_key)
             if sep:
                 if is_hash(found):

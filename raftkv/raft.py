@@ -9586,6 +9586,10 @@ class RaftNode:
         # read index: _values caches them here so every re-read
         # in the block wait measures from the same top.
         _xread_resolved: list[list[str] | None] = [None]
+        # The BY/GET pattern target keys a SORT read actually
+        # looked up, collected by the store so _values can
+        # note them once the read succeeds (v0.140.0).
+        _sort_accessed: set[str] = set()
 
         def _values_payload() -> dict:
             """The read payload, from the applied state machine
@@ -9746,13 +9750,15 @@ class RaftNode:
                 # "ok" in the response literal. A non-numeric
                 # member under a numeric sort is the same kind
                 # of error, from the store's own check.
+                _sort_accessed.clear()
                 try:
                     return {"members": self.sm.sort(
                         sort_key, by=sort_by,
                         limit_offset=sort_limit_offset,
                         limit_count=sort_limit_count,
                         get=sort_get, desc=sort_desc,
-                        alpha=sort_alpha)}
+                        alpha=sort_alpha,
+                        accessed=_sort_accessed)}
                 except (TypeError, ValueError) as e:
                     return {"status": "error", "error": str(e)}
             if getrange_key is not None:
@@ -10512,11 +10518,19 @@ class RaftNode:
         # the lookup failed to serve a value — and a miss
         # notes nothing, since note_access records only
         # present keys. Multi-key reads note every named
-        # key, duplicates included, like MGET/TOUCH. SORT
-        # notes its source key only: the BY/GET pattern
-        # target keys are looked up per member inside the
-        # store and are not named by the request, so they
-        # do not note. Noting happens once per served
+        # key, duplicates included, like MGET/TOUCH. Since
+        # v0.140.0 SORT also notes the BY/GET pattern target
+        # keys it actually looked up (collected by the store
+        # into _sort_accessed: BY for every member, GET only
+        # for members surviving LIMIT, "#" and BY nosort
+        # consulting nothing), each distinct target once per
+        # served request however many members or patterns
+        # named it, and not again when it is the source key
+        # itself — one request, one access per key. A miss
+        # target notes nothing (note_access records only
+        # present keys), and an errored sort notes nothing
+        # at all, targets included, by the error rule above.
+        # Noting happens once per served
         # request, on the first payload: a blocking XREAD
         # re-reads while it waits, and those re-reads are
         # one logical read, not several accesses.
@@ -10555,6 +10569,8 @@ class RaftNode:
                           xread_keys):
                 if group is not None:
                     named.extend(group)
+            named.extend(key for key in sorted(_sort_accessed)
+                         if key not in named)
             for named_key in named:
                 self.sm.note_access(named_key)
             return payload

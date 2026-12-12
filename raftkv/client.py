@@ -959,7 +959,10 @@ class Session:
         deduped by session id exactly like ``copy``, so a
         retry returns the first attempt's count instead of
         storing twice, and it advances the write watermark
-        like any other write."""
+        like any other write. Either form notes access for
+        OBJECT IDLETIME/FREQ on the source and on each
+        distinct BY/GET pattern target key it actually
+        looked up (v0.140.0)."""
         if store is not None:
             msg = {"type": "client", "op": "sort", "key": key,
                    "store": store}
