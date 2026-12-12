@@ -1544,7 +1544,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
-        "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
+        "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -3011,6 +3011,54 @@ class KVStore:
                 return result
             self._data[key] = _list_value(remaining)
             return result
+        elif op == "linsert":
+            # Insert an element before/after the first
+            # occurrence of a pivot, Redis LINSERT. Reply
+            # carries ``linsert``: the length after inserting,
+            # 0 for a missing key (a no-op that creates
+            # nothing, like Redis), -1 when the pivot is not
+            # in the list (also changing nothing). Position is
+            # matched case-insensitively and normalized before
+            # logging, but validated again here so a hand-built
+            # command cannot slip a bad one through. A
+            # successful insert keeps the deadline and fires
+            # ``set``; decided at apply time, so a dedup retry
+            # returns the first length instead of inserting a
+            # second copy. Non-list fails WRONGTYPE.
+            key = command["key"]
+            position = command.get("position")
+            pivot = command.get("pivot")
+            element = command.get("element")
+            if (not isinstance(position, str)
+                    or position.upper() not in ("BEFORE", "AFTER")):
+                raise ValueError(
+                    "linsert position must be BEFORE or AFTER")
+            if not isinstance(pivot, str):
+                raise ValueError("linsert pivot must be a string")
+            if not isinstance(element, str):
+                raise ValueError("linsert element must be a string")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "linsert": 0}
+            if not is_list(current):
+                return {"type": "client_response",
+                        "status": "linsert_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "linsert failed: value of "
+                                 f"{key!r} is not a list"}
+            items = _list_items(current)
+            if pivot not in items:
+                return {"type": "client_response", "status": "ok",
+                        "linsert": -1}
+            at = items.index(pivot)
+            if position.upper() == "AFTER":
+                at += 1
+            items.insert(at, element)
+            self._data[key] = _list_value(items)
+            return {"type": "client_response", "status": "ok",
+                    "linsert": len(items)}
         elif op == "hdel":
             # Delete fields from a hash, Redis HDEL: each field
             # named is removed when present, and the reply

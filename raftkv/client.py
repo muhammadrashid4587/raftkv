@@ -2825,6 +2825,24 @@ class Session:
                             "key": key, "start": start,
                             "stop": stop})
 
+    def linsert(self, key: str, position: str, pivot: str,
+                element: str) -> dict:
+        """Insert ``element`` BEFORE or AFTER the first
+        occurrence of ``pivot`` in the list at ``key``, Redis
+        LINSERT (position matched case-insensitively). The
+        reply carries ``linsert`` — the length after
+        inserting, 0 for a missing key (a no-op creating
+        nothing), -1 when the pivot is not in the list. A
+        successful insert keeps the deadline. Decided at
+        apply time, so a retry with the same session id
+        returns the first length instead of inserting a
+        second copy. A non-list value fails
+        ``linsert_failed``/``wrongtype``. The write watermark
+        advances like any other write."""
+        return self._write({"type": "client", "op": "linsert",
+                            "key": key, "position": position,
+                            "pivot": pivot, "element": element})
+
     def hget(self, key: str, field: str) -> dict:
         """Ask for the value of ``field`` in the hash at ``key``,
         Redis HGET: None when the key does not exist or the field
@@ -4718,7 +4736,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel", "lpush", "rpush", "lpop", "rpop",
-                    "lrem", "lset", "ltrim",
+                    "lrem", "lset", "ltrim", "linsert",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zmpop", "zunionstore", "zinterstore",
@@ -4739,7 +4757,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, lpush, rpush, lpop, rpop, lrem, lset, ltrim, zadd, zrem, zremrangebyscore, "
+                               "hdel, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5105,6 +5123,34 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "stop must be integers"}
         msg["start"] = start
         msg["stop"] = stop
+    if name == "linsert":
+        # ``position`` (BEFORE/AFTER, case-insensitive),
+        # ``pivot`` and ``element`` (strings) ride along with
+        # a pipelined linsert, validated here so a malformed
+        # one never goes on the wire; position is normalized
+        # to upper case, as the server logs it.
+        position = op.get("position")
+        if (not isinstance(position, str)
+                or position.upper() not in ("BEFORE", "AFTER")):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline linsert position "
+                                   "must be BEFORE or AFTER"}
+        pivot = op.get("pivot")
+        if not isinstance(pivot, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline linsert pivot must "
+                                   "be a string"}
+        element = op.get("element")
+        if not isinstance(element, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline linsert element must "
+                                   "be a string"}
+        msg["position"] = position.upper()
+        msg["pivot"] = pivot
+        msg["element"] = element
     if name == "geoadd":
         # ``members`` rides along with a pipelined geoadd,
         # validated here so a malformed one never goes on the
@@ -8158,6 +8204,23 @@ def ltrim(node_addr: tuple[str, int], key: str, start: int,
                    timeout=timeout)
 
 
+def linsert(node_addr: tuple[str, int], key: str, position: str,
+            pivot: str, element: str,
+            timeout: float = 12.0) -> dict:
+    """Insert ``element`` BEFORE or AFTER the first occurrence
+    of ``pivot`` in the list at ``key``, following leader
+    redirects — Redis LINSERT. Reply carries ``linsert``
+    (length after inserting, 0 for a missing key, -1 when
+    the pivot is not found), or
+    ``linsert_failed``/``wrongtype``. The deadline is kept on
+    success."""
+    return request(node_addr, {"type": "client", "op": "linsert",
+                               "key": key, "position": position,
+                               "pivot": pivot,
+                               "element": element},
+                   timeout=timeout)
+
+
 def hget(node_addr: tuple[str, int], key: str, field: str,
          timeout: float = 12.0) -> dict:
     """Ask for the value of ``field`` in the hash at ``key``,
@@ -10750,6 +10813,24 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_ltrim.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_linsert = sub.add_parser(
+        "linsert",
+        help="insert element BEFORE or AFTER the first "
+             "occurrence of pivot in the list at key and print "
+             "the length after inserting (0 for a missing key, "
+             "-1 when the pivot is not in the list)")
+    p_linsert.add_argument("key")
+    p_linsert.add_argument("position", type=str.upper,
+                           choices=("BEFORE", "AFTER"))
+    p_linsert.add_argument("pivot")
+    p_linsert.add_argument("element")
+    p_linsert.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_linsert.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_hget = sub.add_parser(
         "hget",
         help="print the value of field in the hash at key (or (nil) "
@@ -11606,7 +11687,7 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
-              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
+              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
@@ -11985,6 +12066,10 @@ def main(argv: list[str] | None = None) -> int:
     if op == "ltrim":
         msg["start"] = args.start
         msg["stop"] = args.stop
+    if op == "linsert":
+        msg["position"] = args.position
+        msg["pivot"] = args.pivot
+        msg["element"] = args.element
     if op == "lrange":
         msg["start"] = args.start
         msg["stop"] = args.stop
@@ -12154,7 +12239,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
-              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
+              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -12379,6 +12464,8 @@ def main(argv: list[str] | None = None) -> int:
             print("OK")
         elif op == "ltrim":
             print("OK")
+        elif op == "linsert":
+            print(resp.get("linsert"))
         elif op == "lrange":
             print(json.dumps(resp.get("elements")))
         elif op == "hset":

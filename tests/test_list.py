@@ -1,6 +1,7 @@
 """Tests for raftkv lists: LPUSH / LRANGE (v0.121.0),
 RPUSH / LPOP / LLEN (v0.122.0), RPOP / LINDEX (v0.123.0),
-LREM / LSET (v0.124.0), LTRIM (v0.125.0).
+LREM / LSET (v0.124.0), LTRIM (v0.125.0),
+LINSERT (v0.126.0).
 
 ``lpush key element [element ...]`` prepends each element to
 the head in argument order (LPUSH k a b c leaves c, b, a) and
@@ -28,7 +29,10 @@ out-of-range index. ``ltrim key start stop`` keeps only the
 inclusive slice (negatives from the tail, out-of-range
 clamps, as LRANGE), answering the length left; a missing key
 is a no-op answering 0, and keeping nothing deletes the key.
-There is no LINSERT yet, and no SORT STORE into a list yet.
+``linsert key BEFORE|AFTER pivot element`` inserts next to the
+first occurrence of the pivot and answers the length after
+inserting, 0 for a missing key, -1 when the pivot is absent.
+There is no LPOS yet, and no SORT STORE into a list yet.
 """
 
 import subprocess
@@ -42,6 +46,7 @@ from raftkv.client import lindex as client_lindex
 from raftkv.client import lrem as client_lrem
 from raftkv.client import lset as client_lset
 from raftkv.client import ltrim as client_ltrim
+from raftkv.client import linsert as client_linsert
 from raftkv.client import llen as client_llen
 from raftkv.client import lpop as client_lpop
 from raftkv.client import lpush as client_lpush
@@ -502,6 +507,84 @@ class TestListStore(unittest.TestCase):
                      "elements": ["b"]}, index=11)
         store.expire_up_to(11)
         self.assertEqual(store.lrange("k", 0, -1), ["b"])
+
+
+    def test_linsert(self):
+        store = KVStore()
+        # Missing key: no-op answering 0, creates nothing.
+        resp = store.apply({"op": "linsert", "key": "nope",
+                            "position": "BEFORE", "pivot": "a",
+                            "element": "x"})
+        self.assertEqual(resp.get("linsert"), 0, resp)
+        self.assertEqual(store.key_type("nope"), "none")
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b", "a", "c"]})
+        # AFTER the first pivot only; position case-insensitive.
+        resp = store.apply({"op": "linsert", "key": "k",
+                            "position": "after", "pivot": "a",
+                            "element": "x"})
+        self.assertEqual(resp.get("linsert"), 5, resp)
+        self.assertEqual(store.lrange("k", 0, -1),
+                         ["a", "x", "b", "a", "c"])
+        # BEFORE the first pivot (head insert).
+        resp = store.apply({"op": "linsert", "key": "k",
+                            "position": "Before", "pivot": "a",
+                            "element": "y"})
+        self.assertEqual(resp.get("linsert"), 6, resp)
+        self.assertEqual(store.lrange("k", 0, -1),
+                         ["y", "a", "x", "b", "a", "c"])
+        # Pivot absent: -1, list untouched.
+        resp = store.apply({"op": "linsert", "key": "k",
+                            "position": "AFTER", "pivot": "zz",
+                            "element": "q"})
+        self.assertEqual(resp.get("linsert"), -1, resp)
+        self.assertEqual(store.llen("k"), 6)
+        # Empty-string pivot and element are real values.
+        store.apply({"op": "rpush", "key": "k2",
+                     "elements": ["", "b"]})
+        resp = store.apply({"op": "linsert", "key": "k2",
+                            "position": "AFTER", "pivot": "",
+                            "element": ""})
+        self.assertEqual(resp.get("linsert"), 3, resp)
+        self.assertEqual(store.lrange("k2", 0, -1), ["", "", "b"])
+
+    def test_linsert_wrongtype_bad_args_deadline(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        for key in ("s", "h"):
+            resp = store.apply({"op": "linsert", "key": key,
+                                "position": "BEFORE",
+                                "pivot": "v", "element": "x"})
+            self.assertEqual(resp.get("status"),
+                             "linsert_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+        self.assertEqual(store.get("s"), "v")
+        for fields in ({"position": "MIDDLE", "pivot": "a",
+                        "element": "x"},
+                       {"position": None, "pivot": "a",
+                        "element": "x"},
+                       {"position": "BEFORE", "pivot": 1,
+                        "element": "x"},
+                       {"position": "BEFORE", "pivot": "a",
+                        "element": None},
+                       {"pivot": "a", "element": "x"}):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "linsert", "key": "k",
+                             **fields})
+        # A successful insert keeps the deadline.
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "c"]}, index=1)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=2)
+        store.apply({"op": "linsert", "key": "k",
+                     "position": "BEFORE", "pivot": "c",
+                     "element": "b"}, index=3)
+        self.assertEqual(store.lrange("k", 0, -1),
+                         ["a", "b", "c"])
+        store.expire_up_to(7)
+        self.assertEqual(store.llen("k"), 0)
 
 
 class TestListCluster(unittest.TestCase):
@@ -1135,6 +1218,135 @@ class TestListCluster(unittest.TestCase):
                     (["lrange", "k", "0", "-1"], '["f", "g"]'),
                     (["ltrim", "k", "5", "9"], "OK"),
                     (["lrange", "k", "0", "-1"], "[]")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+        finally:
+            cluster.stop_all()
+
+
+    def test_linsert_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("k", events.append)
+            write(addr, "rpush", key="k",
+                  elements=["a", "b", "a"])
+            resp = write(addr, "linsert", key="k",
+                         position="after", pivot="a",
+                         element="x")
+            self.assertEqual(resp.get("linsert"), 4, resp)
+            resp = write(addr, "linsert", key="k",
+                         position="BEFORE", pivot="b",
+                         element="y")
+            self.assertEqual(resp.get("linsert"), 5, resp)
+            # Missing key 0 / pivot absent -1: no change.
+            resp = write(addr, "linsert", key="nope",
+                         position="BEFORE", pivot="a",
+                         element="x")
+            self.assertEqual(resp.get("linsert"), 0, resp)
+            resp = write(addr, "linsert", key="k",
+                         position="AFTER", pivot="zz",
+                         element="x")
+            self.assertEqual(resp.get("linsert"), -1, resp)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"),
+                             ["a", "x", "y", "b", "a"], resp)
+            # Wrongtype and bad args (bad args log nothing).
+            write(addr, "set", key="s", value="v")
+            resp = write(addr, "linsert", key="s",
+                         position="BEFORE", pivot="v",
+                         element="x")
+            self.assertEqual(resp.get("status"),
+                             "linsert_failed", resp)
+            self.assertEqual(resp.get("reason"), "wrongtype", resp)
+            for fields in ({"position": "MIDDLE", "pivot": "a",
+                            "element": "x"},
+                           {"position": "BEFORE", "pivot": 1,
+                            "element": "x"},
+                           {"position": "BEFORE", "pivot": "a"},
+                           {"pivot": "a", "element": "x"}):
+                resp = write(addr, "linsert", key="k", **fields)
+                self.assertEqual(resp.get("status"), "error", resp)
+            # Dedup: a retried insert returns the first length
+            # and inserts no second copy.
+            first = write(addr, "linsert", key="k",
+                          position="AFTER", pivot="b",
+                          element="z", client_id="inserter",
+                          request_id="1")
+            retry = write(addr, "linsert", key="k",
+                          position="AFTER", pivot="b",
+                          element="z", client_id="inserter",
+                          request_id="1")
+            self.assertEqual(first.get("linsert"), 6, first)
+            self.assertEqual(retry.get("linsert"), 6, retry)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"),
+                             ["a", "x", "y", "b", "z", "a"], resp)
+            # Events: rpush + 3 successful inserts = 4 set; the
+            # missing-key / absent-pivot / failed inserts and
+            # the dedup retry fired nothing.
+            deadline = time.monotonic() + 5.0
+            while len(events) < 4 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual(len(events), 4, events)
+            self.assertEqual([e["op"] for e in events],
+                             ["set"] * 4, events)
+        finally:
+            cluster.stop_all()
+
+    def test_linsert_session_module_cli_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.rpush("k", ["a", "c"]).get("rpush"), 2)
+                self.assertEqual(
+                    session.linsert("k", "BEFORE", "c", "b")
+                    .get("linsert"), 3)
+                replies = session.pipeline(
+                    [{"op": "linsert", "key": "k",
+                      "position": "after", "pivot": "c",
+                      "element": "d"},
+                     {"op": "linsert", "key": "k",
+                      "position": "MIDDLE", "pivot": "c",
+                      "element": "x"},
+                     {"op": "linsert", "key": "k",
+                      "position": "AFTER", "pivot": "c"},
+                     {"op": "linsert", "key": "nope",
+                      "position": "AFTER", "pivot": "c",
+                      "element": "x"}])
+                self.assertEqual(replies[0].get("linsert"), 4,
+                                 replies[0])
+                self.assertEqual(replies[1].get("status"),
+                                 "error", replies[1])
+                self.assertEqual(replies[2].get("status"),
+                                 "error", replies[2])
+                self.assertEqual(replies[3].get("linsert"), 0,
+                                 replies[3])
+                self.assertEqual(
+                    session.lrange("k", 0, -1).get("elements"),
+                    ["a", "b", "c", "d"])
+            self.assertEqual(
+                client_linsert(addr, "k", "before", "a", "z")
+                .get("linsert"), 5)
+            host, port = addr
+            for argv, expected in (
+                    (["linsert", "k", "after", "d", "e"], "6"),
+                    (["linsert", "k", "AFTER", "zz", "e"], "-1"),
+                    (["linsert", "nope", "BEFORE", "a", "e"], "0"),
+                    (["lrange", "k", "0", "-1"],
+                     '["z", "a", "b", "c", "d", "e"]')):
                 out = subprocess.run(
                     [sys.executable, "-m", "raftkv.client",
                      "--node", f"{host}:{port}"] + argv,

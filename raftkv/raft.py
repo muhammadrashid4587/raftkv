@@ -2017,6 +2017,18 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+                elif (op == "linsert" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("linsert", 0) > 0):
+                    # An linsert that inserted fires like a set,
+                    # with the new blob. A missing key (0) or a
+                    # pivot not found (-1) changed nothing and
+                    # fires nothing, like an lrem that matched
+                    # nothing; a failed linsert wrote nothing.
+                    self.watch.notify(entry["command"]["key"],
+                                      self.sm.get(entry["command"]["key"]),
+                                      "set",
+                                      index=self.last_applied)
                 elif (op == "zadd" and result is not None
                         and result.get("status") == "ok"):
                     # A successful zadd fires like a set, with the
@@ -2450,7 +2462,7 @@ class RaftNode:
                            "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
                            "lpush", "rpush", "lpop", "rpop", "lrem",
-                           "lset", "ltrim", "geoadd", "zadd", "zrem",
+                           "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
                            "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -3785,7 +3797,7 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
-                      "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim",
+                      "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -3826,7 +3838,7 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
-                             "lpush/rpush/lpop/rpop/lrem/lset/ltrim/lrange/"
+                             "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -5609,6 +5621,33 @@ class RaftNode:
                                  "integers"}
             command["start"] = start
             command["stop"] = stop
+        if op == "linsert":
+            # Insert before/after a pivot: position BEFORE or
+            # AFTER (matched case-insensitively, normalized to
+            # upper case before logging so every node applies
+            # the same spelling), pivot and element strings.
+            # Whether the key exists, holds a list, and contains
+            # the pivot is decided at apply time, like a CAS.
+            position = msg.get("position")
+            if (not isinstance(position, str)
+                    or position.upper() not in ("BEFORE", "AFTER")):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "linsert position must be "
+                                 "BEFORE or AFTER"}
+            pivot = msg.get("pivot")
+            if not isinstance(pivot, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "linsert pivot must be a string"}
+            element = msg.get("element")
+            if not isinstance(element, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "linsert element must be a string"}
+            command["position"] = position.upper()
+            command["pivot"] = pivot
+            command["element"] = element
         if op == "hdel":
             # Delete fields from a hash: the fields must be a
             # non-empty list of at most HDEL_MAX_FIELDS strings

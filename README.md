@@ -6700,9 +6700,36 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the whole JSON blob, so it is O(list) — fine at this
   scale, not a quicklist — and there is still no
   LINSERT/LPOS or SORT STORE into a list yet.
+  Since v0.126.0 `linsert key BEFORE|AFTER pivot element`
+  (`Session.linsert(key, position, pivot, element)`,
+  `client.linsert(addr, key, position, pivot, element)`,
+  `linsert` on the CLI printing the length with the dedup
+  flags, and a pipeline write op) inserts the element next
+  to the first occurrence of the pivot — position matched
+  case-insensitively and normalized to upper case before
+  logging, Redis LINSERT — and answers the length after
+  inserting in the `linsert` field, 0 for a missing key
+  (a no-op that creates nothing) and -1 when the pivot is
+  not in the list (also changing nothing). A successful
+  insert keeps the deadline and fires `set`; the two
+  no-ops fire nothing; a non-list key fails
+  `linsert_failed`/`wrongtype`, and a dedup retry returns
+  the first length instead of inserting a second copy.
+  Bad positions/pivots/elements are client errors rejected
+  before anything logs. `tests/test_list.py` proves it:
+  before/after the first of repeated pivots, head insert,
+  missing-key and absent-pivot no-ops, empty-string pivot
+  and element, WRONGTYPE, bad args, deadline kept and
+  log-TTL expiry, the watch set sequence with no-op
+  inserts firing nothing, a dedup retry returning the
+  first length, and session/module/pipeline/CLI end to
+  end. The honest limit is the encoding's, as before:
+  every insert re-encodes the whole JSON blob, so it is
+  O(list) — fine at this scale, not a quicklist — and
+  there is still no LPOS or SORT STORE into a list yet.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: LINSERT or LPOS to finish the
+  by the next run — candidate: LPOS to finish the
   list surface, SORT STORE into a list (the type now exists
   for it), or OBJECT IDLETIME/FREQ on top of last-access
   tracking designed for it (which TOUCH would then feed).
