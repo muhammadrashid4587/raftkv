@@ -2776,6 +2776,37 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def lrem(self, key: str, count: int, element: str) -> dict:
+        """Remove occurrences of ``element`` from the list at
+        ``key``, Redis LREM: ``count`` > 0 removes up to that
+        many scanning from the head, ``count`` < 0 up to that
+        many from the tail, ``count`` == 0 every occurrence.
+        The reply carries ``lrem`` — how many were removed, 0
+        for a missing key or no match. Removing the last
+        element deletes the key, deadline and all; a removal
+        leaving elements keeps the deadline. Decided at apply
+        time, so a retry with the same session id returns the
+        first count instead of removing more. A non-list value
+        fails ``lrem_failed``/``wrongtype``. The write
+        watermark advances like any other write."""
+        return self._write({"type": "client", "op": "lrem",
+                            "key": key, "count": count,
+                            "element": element})
+
+    def lset(self, key: str, index: int, element: str) -> dict:
+        """Replace the element at ``index`` in the list at
+        ``key``, Redis LSET: 0 is the head, -1 the tail. The
+        reply carries ``lset`` 1 on success and keeps the
+        key's deadline. A missing key fails
+        ``lset_failed``/``no_such_key``, an out-of-range index
+        ``index_out_of_range``, a non-list value
+        ``wrongtype`` — all writing nothing, decided at apply
+        time so a dedup retry returns the first outcome. The
+        write watermark advances like any other write."""
+        return self._write({"type": "client", "op": "lset",
+                            "key": key, "index": index,
+                            "element": element})
+
     def hget(self, key: str, field: str) -> dict:
         """Ask for the value of ``field`` in the hash at ``key``,
         Redis HGET: None when the key does not exist or the field
@@ -4669,6 +4700,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "xgroup_setid", "xgroup_destroy",
                     "xgroup_delconsumer", "xgroup_createconsumer",
                     "hset", "hdel", "lpush", "rpush", "lpop", "rpop",
+                    "lrem", "lset",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zmpop", "zunionstore", "zinterstore",
@@ -4689,7 +4721,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, lpush, rpush, lpop, rpop, zadd, zrem, zremrangebyscore, "
+                               "hdel, lpush, rpush, lpop, rpop, lrem, lset, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
                                "pexpireat"}
@@ -5003,6 +5035,42 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                               "error": f"pipeline {name} count must "
                                        "be a non-negative integer"}
             msg["count"] = count
+
+    if name == "lrem":
+        # ``count`` (any-sign integer) and ``element`` (string)
+        # ride along with a pipelined lrem, validated here so
+        # a malformed one never goes on the wire.
+        count = op.get("count")
+        if not isinstance(count, int) or isinstance(count, bool):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lrem count must be "
+                                   "an integer"}
+        element = op.get("element")
+        if not isinstance(element, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lrem element must be "
+                                   "a string"}
+        msg["count"] = count
+        msg["element"] = element
+    if name == "lset":
+        # ``index`` (integer) and ``element`` (string) ride
+        # along with a pipelined lset, validated here.
+        index = op.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lset index must be "
+                                   "an integer"}
+        element = op.get("element")
+        if not isinstance(element, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lset element must be "
+                                   "a string"}
+        msg["index"] = index
+        msg["element"] = element
     if name == "geoadd":
         # ``members`` rides along with a pipelined geoadd,
         # validated here so a malformed one never goes on the
@@ -8012,6 +8080,35 @@ def lindex(node_addr: tuple[str, int], key: str, index: int,
 
 
 
+def lrem(node_addr: tuple[str, int], key: str, count: int,
+         element: str, timeout: float = 12.0) -> dict:
+    """Remove occurrences of ``element`` from the list at
+    ``key``, following leader redirects — Redis LREM:
+    ``count`` > 0 scans from the head, < 0 from the tail,
+    0 removes all. Reply carries ``lrem`` (removed count,
+    0 for a missing key or no match), or
+    ``lrem_failed``/``wrongtype``. Removing the last element
+    deletes the key; otherwise the deadline is kept."""
+    return request(node_addr, {"type": "client", "op": "lrem",
+                               "key": key, "count": count,
+                               "element": element},
+                   timeout=timeout)
+
+
+def lset(node_addr: tuple[str, int], key: str, index: int,
+         element: str, timeout: float = 12.0) -> dict:
+    """Replace the element at ``index`` in the list at
+    ``key``, following leader redirects — Redis LSET
+    (0 the head, -1 the tail). Reply carries ``lset`` 1,
+    or ``lset_failed`` with reason ``no_such_key`` /
+    ``index_out_of_range`` / ``wrongtype``. The deadline
+    is kept on success."""
+    return request(node_addr, {"type": "client", "op": "lset",
+                               "key": key, "index": index,
+                               "element": element},
+                   timeout=timeout)
+
+
 def hget(node_addr: tuple[str, int], key: str, field: str,
          timeout: float = 12.0) -> dict:
     """Ask for the value of ``field`` in the hash at ``key``,
@@ -10556,6 +10653,38 @@ def main(argv: list[str] | None = None) -> int:
              "does not exist or the index is out of range)")
     p_lindex.add_argument("key")
     p_lindex.add_argument("index", type=int)
+
+    p_lrem = sub.add_parser(
+        "lrem",
+        help="remove occurrences of element from the list at "
+             "key and print how many were removed (count > 0 "
+             "scans from the head, < 0 from the tail, 0 "
+             "removes all); removing the last element deletes "
+             "the key")
+    p_lrem.add_argument("key")
+    p_lrem.add_argument("count", type=int)
+    p_lrem.add_argument("element")
+    p_lrem.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_lrem.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
+    p_lset = sub.add_parser(
+        "lset",
+        help="replace the element at index in the list at key "
+             "(0 is the head, -1 the tail) and print OK")
+    p_lset.add_argument("key")
+    p_lset.add_argument("index", type=int)
+    p_lset.add_argument("element")
+    p_lset.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+    p_lset.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_hget = sub.add_parser(
         "hget",
         help="print the value of field in the hash at key (or (nil) "
@@ -11412,8 +11541,8 @@ def main(argv: list[str] | None = None) -> int:
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
               "bitop", "bitcount",
               "pfadd", "pfcount", "hset", "hget", "hdel", "hgetall",
-              "lpush", "rpush", "lpop", "rpop", "lrange", "llen",
-              "lindex",
+              "lpush", "rpush", "lpop", "rpop", "lrem", "lset",
+              "lrange", "llen", "lindex",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
@@ -11782,6 +11911,12 @@ def main(argv: list[str] | None = None) -> int:
         msg["count"] = args.count
     if op == "lindex":
         msg["index"] = args.index
+    if op == "lrem":
+        msg["count"] = args.count
+        msg["element"] = args.element
+    if op == "lset":
+        msg["index"] = args.index
+        msg["element"] = args.element
     if op == "lrange":
         msg["start"] = args.start
         msg["stop"] = args.stop
@@ -11951,7 +12086,7 @@ def main(argv: list[str] | None = None) -> int:
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel",
-              "lpush", "rpush", "lpop", "rpop",
+              "lpush", "rpush", "lpop", "rpop", "lrem", "lset",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -12170,6 +12305,10 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "lindex":
             element = resp.get("lindex")
             print(element if element is not None else "(nil)")
+        elif op == "lrem":
+            print(resp.get("lrem"))
+        elif op == "lset":
+            print("OK")
         elif op == "lrange":
             print(json.dumps(resp.get("elements")))
         elif op == "hset":

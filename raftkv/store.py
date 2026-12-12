@@ -1544,7 +1544,7 @@ class KVStore:
         state at apply time — currently "set", "cas", "expire", "expireat",
         "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "lpush",
-        "rpush", "lpop", "rpop",
+        "rpush", "lpop", "rpop", "lrem", "lset",
         "rename", "renamenx", "copy", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -2836,6 +2836,119 @@ class KVStore:
                 return result
             self._data[key] = _list_value(remaining)
             return result
+
+        elif op == "lrem":
+            # Remove occurrences of an element, Redis LREM:
+            # ``count`` > 0 removes up to that many scanning
+            # from the head, ``count`` < 0 up to that many
+            # scanning from the tail, ``count`` == 0 every
+            # occurrence; reply carries ``lrem``, how many
+            # were actually removed (0 for a missing key or
+            # no match, changing nothing and firing nothing).
+            # Removing the last element deletes the key
+            # outright — sorted index, deadlines and all —
+            # with ``deleted`` so the apply path fires ``del``;
+            # a removal leaving elements keeps the deadline
+            # and fires ``set``. Decided at apply time, so a
+            # dedup retry returns the first count instead of
+            # removing more. Non-list fails WRONGTYPE.
+            key = command["key"]
+            count = command.get("count")
+            element = command.get("element")
+            if (not isinstance(count, int)
+                    or isinstance(count, bool)):
+                raise ValueError("lrem count must be an integer")
+            if not isinstance(element, str):
+                raise ValueError("lrem element must be a string")
+            current = self._data.get(key)
+            if current is not None and not is_list(current):
+                return {"type": "client_response",
+                        "status": "lrem_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "lrem failed: value of "
+                                 f"{key!r} is not a list"}
+            items = (_list_items(current)
+                     if current is not None else [])
+            if count == 0:
+                remaining = [e for e in items if e != element]
+            elif count > 0:
+                remaining, left = [], count
+                for e in items:
+                    if e == element and left:
+                        left -= 1
+                    else:
+                        remaining.append(e)
+            else:
+                remaining_rev, left = [], -count
+                for e in reversed(items):
+                    if e == element and left:
+                        left -= 1
+                    else:
+                        remaining_rev.append(e)
+                remaining = list(reversed(remaining_rev))
+            removed = len(items) - len(remaining)
+            result = {"type": "client_response", "status": "ok",
+                      "lrem": removed}
+            if not removed:
+                return result
+            if not remaining:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+                result["deleted"] = True
+                return result
+            self._data[key] = _list_value(remaining)
+            return result
+        elif op == "lset":
+            # Replace the element at an index, Redis LSET:
+            # 0 is the head, -1 the tail, negatives count
+            # back from the tail; reply carries ``lset`` 1.
+            # Unlike a push, a missing key is a failure
+            # (``lset_failed``/``no_such_key``), as is an
+            # out-of-range index either way
+            # (``index_out_of_range``) and a non-list key
+            # (``wrongtype``) — all writing nothing, decided
+            # at apply time so a dedup retry returns the
+            # first outcome. A successful set keeps the
+            # deadline and fires ``set``, even when the new
+            # element equals the old.
+            key = command["key"]
+            index = command.get("index")
+            element = command.get("element")
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise ValueError("lset index must be an integer")
+            if not isinstance(element, str):
+                raise ValueError("lset element must be a string")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response",
+                        "status": "lset_failed",
+                        "reason": "no_such_key",
+                        "error": "lset failed: no such key "
+                                 f"{key!r}"}
+            if not is_list(current):
+                return {"type": "client_response",
+                        "status": "lset_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "lset failed: value of "
+                                 f"{key!r} is not a list"}
+            items = _list_items(current)
+            pos = index + len(items) if index < 0 else index
+            if pos < 0 or pos >= len(items):
+                return {"type": "client_response",
+                        "status": "lset_failed",
+                        "reason": "index_out_of_range",
+                        "error": "lset failed: index out of "
+                                 "range"}
+            items[pos] = element
+            self._data[key] = _list_value(items)
+            return {"type": "client_response", "status": "ok",
+                    "lset": 1}
         elif op == "hdel":
             # Delete fields from a hash, Redis HDEL: each field
             # named is removed when present, and the reply

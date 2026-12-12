@@ -6636,9 +6636,45 @@ entries left in `log.jsonl` are dropped by their index on reload.
   every pop re-encodes the whole JSON blob, so it is O(list)
   — fine at this scale, not a quicklist — and there is still
   no LREM/LINSERT/LSET or SORT STORE into a list yet.
+  Since v0.124.0 list mutation is rounded out: `lrem key
+  count element` (`Session.lrem(key, count, element)`,
+  `client.lrem(addr, key, count, element)`, `lrem` on the CLI
+  with the dedup flags, and a pipeline write op) removes
+  occurrences of the element — count > 0 up to that many
+  scanning from the head, count < 0 up to that many from the
+  tail, count 0 every occurrence, Redis LREM — and answers
+  how many were removed in the `lrem` field, 0 for a missing
+  key or no match (changing and firing nothing). Removing
+  the last element deletes the key outright, deadlines and
+  all, and fires `del`; a removal leaving elements keeps the
+  deadline and fires `set`; a non-list key fails
+  `lrem_failed`/`wrongtype`, and a dedup retry returns the
+  first count instead of removing more. `lset key index
+  element` (`Session.lset(key, index, element)`,
+  `client.lset(addr, key, index, element)`, `lset` on the CLI
+  printing OK, and a pipeline write op) replaces the element
+  at the index — 0 the head, -1 the tail — answering `lset`
+  1, keeping the deadline and firing `set` even when the new
+  element equals the old; a missing key fails
+  `lset_failed`/`no_such_key`, an out-of-range index either
+  way `index_out_of_range`, a non-list key `wrongtype`, all
+  writing nothing. Bad counts/indexes/elements are client
+  errors rejected before anything logs.
+  `tests/test_list.py` proves it: head/tail/all removal,
+  no-match, empty-string elements, last-element deletion
+  taking the deadline, LSET head/tail/out-of-range/missing,
+  WRONGTYPE both ways, bad args, deadline kept and log-TTL
+  expiry, the watch set/del sequence with a no-match removal
+  firing nothing, a dedup retry returning the first count,
+  and session/module/pipeline/CLI end to end. The honest
+  limits are the encoding's, as before: every removal and
+  replacement re-encodes the whole JSON blob, so both are
+  O(list) — fine at this scale, not a quicklist — and there
+  is still no LINSERT/LTRIM/LPOS or SORT STORE into a list
+  yet.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: LREM or LSET to round out list
-  mutation, SORT STORE into a list (the type now exists for
-  it), or OBJECT IDLETIME/FREQ on top of last-access tracking
-  designed for it (which TOUCH would then feed).
+  by the next run — candidate: LINSERT or LTRIM to finish the
+  list surface, SORT STORE into a list (the type now exists
+  for it), or OBJECT IDLETIME/FREQ on top of last-access
+  tracking designed for it (which TOUCH would then feed).

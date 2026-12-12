@@ -1,5 +1,6 @@
 """Tests for raftkv lists: LPUSH / LRANGE (v0.121.0),
-RPUSH / LPOP / LLEN (v0.122.0), RPOP / LINDEX (v0.123.0).
+RPUSH / LPOP / LLEN (v0.122.0), RPOP / LINDEX (v0.123.0),
+LREM / LSET (v0.124.0).
 
 ``lpush key element [element ...]`` prepends each element to
 the head in argument order (LPUSH k a b c leaves c, b, a) and
@@ -19,8 +20,12 @@ the ReadIndex/lease path like a get. ``rpop key [count]`` is
 LPOP mirrored at the tail (a count answers tail first, the
 order elements pop); ``lindex key index`` reads one element
 (0 the head, -1 the tail, None out of range) on the same
-ReadIndex/lease path. There is no LREM yet, and no SORT STORE
-into a list yet.
+ReadIndex/lease path. ``lrem key count element`` removes
+occurrences (count > 0 from the head, < 0 from the tail, 0
+all) and answers how many went; ``lset key index element``
+replaces one element, failing on a missing key or an
+out-of-range index. There is no LINSERT yet, and no SORT
+STORE into a list yet.
 """
 
 import subprocess
@@ -31,6 +36,8 @@ import unittest
 from harness import Cluster, client_request
 from raftkv.client import Session
 from raftkv.client import lindex as client_lindex
+from raftkv.client import lrem as client_lrem
+from raftkv.client import lset as client_lset
 from raftkv.client import llen as client_llen
 from raftkv.client import lpop as client_lpop
 from raftkv.client import lpush as client_lpush
@@ -283,6 +290,124 @@ class TestListStore(unittest.TestCase):
         store.apply({"op": "expire", "key": "k",
                      "ttl_entries": 2}, index=9)
         store.apply({"op": "rpop", "key": "k"}, index=10)
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["b"]}, index=11)
+        store.expire_up_to(11)
+        self.assertEqual(store.lrange("k", 0, -1), ["b"])
+
+    def test_lrem_lset(self):
+        store = KVStore()
+        # Missing key: lrem answers 0, lset fails no_such_key.
+        self.assertEqual(
+            store.apply({"op": "lrem", "key": "nope", "count": 0,
+                         "element": "x"}).get("lrem"), 0)
+        resp = store.apply({"op": "lset", "key": "nope",
+                            "index": 0, "element": "x"})
+        self.assertEqual(resp.get("status"), "lset_failed", resp)
+        self.assertEqual(resp.get("reason"), "no_such_key", resp)
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b", "a", "c", "a", "b"]})
+        # Positive count scans from the head.
+        resp = store.apply({"op": "lrem", "key": "k", "count": 2,
+                            "element": "a"})
+        self.assertEqual(resp.get("lrem"), 2, resp)
+        self.assertEqual(store.lrange("k", 0, -1),
+                         ["b", "c", "a", "b"])
+        # Negative count scans from the tail.
+        resp = store.apply({"op": "lrem", "key": "k", "count": -1,
+                            "element": "b"})
+        self.assertEqual(resp.get("lrem"), 1, resp)
+        self.assertEqual(store.lrange("k", 0, -1), ["b", "c", "a"])
+        # No match removes nothing; count 0 removes all.
+        resp = store.apply({"op": "lrem", "key": "k", "count": 0,
+                            "element": "zzz"})
+        self.assertEqual(resp.get("lrem"), 0, resp)
+        self.assertEqual(store.lrange("k", 0, -1), ["b", "c", "a"])
+        # LSET head, tail, and out of range both ways.
+        resp = store.apply({"op": "lset", "key": "k", "index": 0,
+                            "element": "z"})
+        self.assertEqual(resp.get("lset"), 1, resp)
+        store.apply({"op": "lset", "key": "k", "index": -1,
+                     "element": "y"})
+        self.assertEqual(store.lrange("k", 0, -1), ["z", "c", "y"])
+        for bad_index in (3, -4):
+            resp = store.apply({"op": "lset", "key": "k",
+                                "index": bad_index,
+                                "element": "q"})
+            self.assertEqual(resp.get("status"), "lset_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"),
+                             "index_out_of_range", resp)
+        self.assertEqual(store.lrange("k", 0, -1), ["z", "c", "y"])
+        # Removing every element deletes the key.
+        store.apply({"op": "rpush", "key": "k2",
+                     "elements": ["x", "x"]})
+        resp = store.apply({"op": "lrem", "key": "k2", "count": 0,
+                            "element": "x"})
+        self.assertEqual(resp.get("lrem"), 2, resp)
+        self.assertTrue(resp.get("deleted"), resp)
+        self.assertEqual(store.key_type("k2"), "none")
+        # Empty-string element is a real element both ways.
+        store.apply({"op": "rpush", "key": "k3",
+                     "elements": ["", "a", ""]})
+        store.apply({"op": "lset", "key": "k3", "index": 1,
+                     "element": ""})
+        resp = store.apply({"op": "lrem", "key": "k3", "count": 0,
+                            "element": ""})
+        self.assertEqual(resp.get("lrem"), 3, resp)
+        self.assertTrue(resp.get("deleted"), resp)
+
+    def test_lrem_lset_wrongtype_and_bad_args(self):
+        store = KVStore()
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        for key in ("s", "h"):
+            for op, fields in (
+                    ("lrem", {"count": 1, "element": "x"}),
+                    ("lset", {"index": 0, "element": "x"})):
+                resp = store.apply({"op": op, "key": key,
+                                    **fields})
+                self.assertEqual(resp.get("status"),
+                                 f"{op}_failed", resp)
+                self.assertEqual(resp.get("reason"), "wrongtype",
+                                 resp)
+        self.assertEqual(store.get("s"), "v")
+        for bad in (True, "1", None, 1.5):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "lrem", "key": "k",
+                             "count": bad, "element": "x"})
+            with self.assertRaises(ValueError):
+                store.apply({"op": "lset", "key": "k",
+                             "index": bad, "element": "x"})
+        for bad in (1, None, ["x"]):
+            with self.assertRaises(ValueError):
+                store.apply({"op": "lrem", "key": "k",
+                             "count": 1, "element": bad})
+            with self.assertRaises(ValueError):
+                store.apply({"op": "lset", "key": "k",
+                             "index": 0, "element": bad})
+
+    def test_lrem_lset_deadline_kept_and_expiry(self):
+        store = KVStore()
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a", "b", "a"]}, index=1)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 5}, index=2)
+        store.apply({"op": "lrem", "key": "k", "count": 1,
+                     "element": "a"}, index=3)
+        store.apply({"op": "lset", "key": "k", "index": 0,
+                     "element": "z"}, index=4)
+        self.assertEqual(store.lrange("k", 0, -1), ["z", "a"])
+        store.expire_up_to(7)
+        self.assertEqual(store.llen("k"), 0)
+        # Removing the last element takes the deadline with it.
+        store.apply({"op": "rpush", "key": "k",
+                     "elements": ["a"]}, index=8)
+        store.apply({"op": "expire", "key": "k",
+                     "ttl_entries": 2}, index=9)
+        store.apply({"op": "lrem", "key": "k", "count": 0,
+                     "element": "a"}, index=10)
         store.apply({"op": "rpush", "key": "k",
                      "elements": ["b"]}, index=11)
         store.expire_up_to(11)
@@ -659,6 +784,154 @@ class TestListCluster(unittest.TestCase):
                     (["rpop", "k"], "g"),
                     (["rpop", "k", "5"], '["f"]'),
                     (["rpop", "k"], "(nil)")):
+                out = subprocess.run(
+                    [sys.executable, "-m", "raftkv.client",
+                     "--node", f"{host}:{port}"] + argv,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), expected)
+        finally:
+            cluster.stop_all()
+
+    def test_lrem_lset_cluster(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            events = []
+            leader.watch.watch("k", events.append)
+            write(addr, "rpush", key="k",
+                  elements=["a", "b", "a", "c"])
+            resp = write(addr, "lrem", key="k", count=1,
+                         element="a")
+            self.assertEqual(resp.get("lrem"), 1, resp)
+            resp = write(addr, "lset", key="k", index=-1,
+                         element="z")
+            self.assertEqual(resp.get("lset"), 1, resp)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"),
+                             ["b", "a", "z"], resp)
+            # No-match lrem answers 0 and fires nothing; the
+            # push + lrem + lset fired three sets so far.
+            resp = write(addr, "lrem", key="k", count=0,
+                         element="zzz")
+            self.assertEqual(resp.get("lrem"), 0, resp)
+            resp = write(addr, "lrem", key="nope", count=0,
+                         element="x")
+            self.assertEqual(resp.get("lrem"), 0, resp)
+            # LSET failures: missing key, out of range.
+            resp = write(addr, "lset", key="nope", index=0,
+                         element="x")
+            self.assertEqual(resp.get("status"), "lset_failed",
+                             resp)
+            self.assertEqual(resp.get("reason"), "no_such_key",
+                             resp)
+            resp = write(addr, "lset", key="k", index=9,
+                         element="x")
+            self.assertEqual(resp.get("reason"),
+                             "index_out_of_range", resp)
+            # Wrongtype and bad args (bad args log nothing).
+            write(addr, "set", key="s", value="v")
+            for op, fields in (
+                    ("lrem", {"count": 1, "element": "x"}),
+                    ("lset", {"index": 0, "element": "x"})):
+                resp = write(addr, op, key="s", **fields)
+                self.assertEqual(resp.get("status"),
+                                 f"{op}_failed", resp)
+                self.assertEqual(resp.get("reason"), "wrongtype",
+                                 resp)
+            for op, fields in (
+                    ("lrem", {"count": True, "element": "x"}),
+                    ("lrem", {"count": 1, "element": 3}),
+                    ("lrem", {"element": "x"}),
+                    ("lset", {"index": "0", "element": "x"}),
+                    ("lset", {"index": 0}),
+                    ("lset", {"element": "x"})):
+                resp = write(addr, op, key="k", **fields)
+                self.assertEqual(resp.get("status"), "error", resp)
+            # Dedup: a retried lrem returns the first count
+            # and removes nothing more.
+            write(addr, "rpush", key="k", elements=["a", "a"])
+            first = write(addr, "lrem", key="k", count=1,
+                          element="a", client_id="remover",
+                          request_id="1")
+            retry = write(addr, "lrem", key="k", count=1,
+                          element="a", client_id="remover",
+                          request_id="1")
+            self.assertEqual(first.get("lrem"), 1, first)
+            self.assertEqual(retry.get("lrem"), 1, retry)
+            resp = write(addr, "lrange", key="k", start=0, stop=-1)
+            self.assertEqual(resp.get("elements"),
+                             ["b", "z", "a", "a"], resp)
+            # Removing everything deletes the key and fires
+            # del; total events: rpush/lrem/lset/rpush sets,
+            # lrem set, final lrem del = 5 set + 1 del.
+            resp = write(addr, "lrem", key="k", count=0,
+                         element="a")
+            self.assertEqual(resp.get("lrem"), 2, resp)
+            resp = write(addr, "lrem", key="k", count=0,
+                         element="b")
+            resp = write(addr, "lrem", key="k", count=0,
+                         element="z")
+            self.assertTrue(resp.get("deleted"), resp)
+            deadline = time.monotonic() + 5.0
+            while len(events) < 8 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            self.assertEqual(len(events), 8, events)
+            self.assertEqual(
+                sorted(e["op"] for e in events),
+                ["del"] + ["set"] * 7, events)
+        finally:
+            cluster.stop_all()
+
+    def test_lrem_lset_session_module_cli_pipeline(self):
+        cluster = Cluster(3)
+        try:
+            cluster.start_all()
+            leader = cluster.wait_for_leader()
+            addr = cluster.addrs[leader.id]
+            with Session(addr) as session:
+                self.assertEqual(
+                    session.rpush("k", ["a", "b", "a"]).get("rpush"),
+                    3)
+                self.assertEqual(
+                    session.lset("k", 1, "z").get("lset"), 1)
+                self.assertEqual(
+                    session.lrem("k", -1, "a").get("lrem"), 1)
+                replies = session.pipeline(
+                    [{"op": "rpush", "key": "k",
+                      "elements": ["a", "a"]},
+                     {"op": "lrem", "key": "k", "count": 1,
+                      "element": "a"},
+                     {"op": "lset", "key": "k", "index": 0,
+                      "element": "q"},
+                     {"op": "lrem", "key": "k", "count": "x",
+                      "element": "a"},
+                     {"op": "lset", "key": "k", "index": True,
+                      "element": "a"}])
+                self.assertEqual(replies[1].get("lrem"), 1,
+                                 replies[1])
+                self.assertEqual(replies[2].get("lset"), 1,
+                                 replies[2])
+                self.assertEqual(replies[3].get("status"),
+                                 "error", replies[3])
+                self.assertEqual(replies[4].get("status"),
+                                 "error", replies[4])
+                self.assertEqual(
+                    session.lrange("k", 0, -1).get("elements"),
+                    ["q", "a", "a"])
+            self.assertEqual(
+                client_lset(addr, "k", -1, "w").get("lset"), 1)
+            self.assertEqual(
+                client_lrem(addr, "k", 0, "w").get("lrem"), 1)
+            host, port = addr
+            for argv, expected in (
+                    (["lset", "k", "0", "m"], "OK"),
+                    (["lrem", "k", "0", "m"], "1"),
+                    (["lrem", "k", "0", "m"], "0"),
+                    (["lrange", "k", "0", "-1"], '["a"]')):
                 out = subprocess.run(
                     [sys.executable, "-m", "raftkv.client",
                      "--node", f"{host}:{port}"] + argv,

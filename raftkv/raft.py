@@ -1966,6 +1966,36 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+
+                elif (op == "lrem" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("lrem", 0) > 0):
+                    # An lrem that removed something fires like
+                    # the change it made: ``del`` when the last
+                    # element took the key, ``set`` with the
+                    # new blob while elements remain. Removing
+                    # nothing (missing key, no match) fires
+                    # nothing, like an hdel that removed
+                    # nothing; a failed lrem wrote nothing.
+                    if result.get("deleted"):
+                        self.watch.notify(entry["command"]["key"],
+                                          None, "del",
+                                          index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["key"],
+                            self.sm.get(entry["command"]["key"]),
+                            "set",
+                            index=self.last_applied)
+                elif (op == "lset" and result is not None
+                        and result.get("status") == "ok"):
+                    # A successful lset fires like a set, with
+                    # the new (list blob) value; a failed one
+                    # wrote nothing, so it fires nothing.
+                    self.watch.notify(entry["command"]["key"],
+                                      self.sm.get(entry["command"]["key"]),
+                                      "set",
+                                      index=self.last_applied)
                 elif (op == "zadd" and result is not None
                         and result.get("status") == "ok"):
                     # A successful zadd fires like a set, with the
@@ -2398,8 +2428,8 @@ class RaftNode:
                            "append", "getdel", "rename", "renamenx",
                            "copy", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
-                           "lpush", "rpush", "lpop", "rpop",
-                           "geoadd", "zadd", "zrem",
+                           "lpush", "rpush", "lpop", "rpop", "lrem",
+                           "lset", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
                            "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -3734,8 +3764,8 @@ class RaftNode:
                       "setbit", "getbit", "bitop", "bitcount",
                       "pfadd", "pfcount",
                       "hset", "hget", "hdel", "hgetall",
-                      "lpush", "rpush", "lpop", "rpop", "lrange", "llen",
-                      "lindex",
+                      "lpush", "rpush", "lpop", "rpop", "lrem", "lset",
+                      "lrange", "llen", "lindex",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
                       "geoadd", "geodist",
@@ -3775,7 +3805,8 @@ class RaftNode:
                              "getrange/setrange/getex/setbit/getbit/"
                              "bitop/bitcount/"
                              "pfadd/pfcount/hset/hget/hdel/hgetall/"
-                             "lpush/rpush/lpop/rpop/lrange/llen/lindex/"
+                             "lpush/rpush/lpop/rpop/lrem/lset/lrange/"
+                             "llen/lindex/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
                              "zadd/zrem/zremrangebyscore/"
@@ -5502,6 +5533,43 @@ class RaftNode:
                             "error": "rpop count must be a "
                                      "non-negative integer"}
                 command["count"] = count
+
+        if op == "lrem":
+            # Remove occurrences of an element: count is a
+            # required integer of any sign (positive scans
+            # from the head, negative from the tail, zero
+            # removes all — Redis LREM) and element a string.
+            # What is removed is decided at apply time.
+            count = msg.get("count")
+            if not isinstance(count, int) or isinstance(count, bool):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lrem count must be an integer"}
+            element = msg.get("element")
+            if not isinstance(element, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lrem element must be a string"}
+            command["count"] = count
+            command["element"] = element
+        if op == "lset":
+            # Replace an element by index: index a required
+            # integer (negative counts back from the tail)
+            # and element a string. Whether the key exists,
+            # holds a list, and the index is in range is
+            # decided at apply time, like a CAS.
+            index = msg.get("index")
+            if not isinstance(index, int) or isinstance(index, bool):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lset index must be an integer"}
+            element = msg.get("element")
+            if not isinstance(element, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lset element must be a string"}
+            command["index"] = index
+            command["element"] = element
         if op == "hdel":
             # Delete fields from a hash: the fields must be a
             # non-empty list of at most HDEL_MAX_FIELDS strings
