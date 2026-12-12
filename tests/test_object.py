@@ -1,6 +1,6 @@
 """Tests for raftkv OBJECT IDLETIME/FREQ (v0.136.0),
-OBJECT ENCODING (v0.137.0), and typed-read access noting
-(v0.138.0).
+OBJECT ENCODING (v0.137.0), typed-read access noting
+(v0.138.0), and OBJECT REFCOUNT (v0.139.0).
 
 ``object idletime key`` answers whole seconds since the
 serving node last noted an access to the key and ``object
@@ -22,7 +22,10 @@ kind, ``hll-registers`` for a HyperLogLog — None for a
 missing key, so it tells apart the kinds TYPE merges
 (geo from zset, HLL from string) without claiming Redis
 listpack/skiplist encodings this store does not have.
-OBJECT rides the ReadIndex/lease path like a ``get`` and
+``object refcount key`` answers 1 for a present key and
+None for a missing one: each key owns its value outright,
+there is no shared-object pool, and a COPY duplicates the
+entry so each copy answers 1 for itself. OBJECT rides the ReadIndex/lease path like a ``get`` and
 is not a pipeline op: the pipeline carries writes only.
 """
 
@@ -36,6 +39,7 @@ from raftkv.client import Session
 from raftkv.client import object_encoding as client_object_encoding
 from raftkv.client import object_freq as client_object_freq
 from raftkv.client import object_idletime as client_object_idletime
+from raftkv.client import object_refcount as client_object_refcount
 from raftkv.store import KVStore
 
 
@@ -141,6 +145,61 @@ class TestObjectStore(unittest.TestCase):
         store.load({"n": 42})
         with self.assertRaises(TypeError):
             store.object_encoding("n")
+
+    def test_refcount_every_value_kind(self):
+        store = KVStore()
+        self.assertIsNone(store.object_refcount("nope"))
+        store.apply({"op": "set", "key": "s", "value": "v"})
+        store.apply({"op": "set", "key": "empty", "value": ""})
+        # A numeric-looking string gets no shared-integer
+        # treatment: still one owner, still 1.
+        store.apply({"op": "set", "key": "num", "value": "42"})
+        store.apply({"op": "hset", "key": "h",
+                     "pairs": [["f", "v"]]})
+        store.apply({"op": "lpush", "key": "l",
+                     "elements": ["a"]})
+        store.apply({"op": "sadd", "key": "set",
+                     "members": ["a"]})
+        store.apply({"op": "zadd", "key": "z",
+                     "pairs": [["m", 1.0]]})
+        store.apply({"op": "geoadd", "key": "g",
+                     "members": [[0.0, 0.0, "place"]]})
+        store.apply({"op": "xadd", "key": "x", "id": "1-0",
+                     "pairs": [["f", "v"]]})
+        store.apply({"op": "pfadd", "key": "pf",
+                     "elements": ["a"]})
+        for key in ("s", "empty", "num", "h", "l", "set",
+                    "z", "g", "x", "pf"):
+            self.assertEqual(store.object_refcount(key), 1,
+                             key)
+        # Two keys holding equal strings are two objects,
+        # not one object with two references.
+        store.apply({"op": "set", "key": "twin",
+                     "value": "v"})
+        self.assertEqual(store.object_refcount("s"), 1)
+        self.assertEqual(store.object_refcount("twin"), 1)
+        # A COPY duplicates the entry: each copy answers 1
+        # for itself, and deleting the source leaves the
+        # copy's count where it was.
+        store.apply({"op": "copy", "key": "h",
+                     "newkey": "h2"})
+        self.assertEqual(store.object_refcount("h"), 1)
+        self.assertEqual(store.object_refcount("h2"), 1)
+        store.apply({"op": "del", "key": "h"})
+        self.assertIsNone(store.object_refcount("h"))
+        self.assertEqual(store.object_refcount("h2"), 1)
+        # The query is not an access, like the other
+        # OBJECT queries.
+        base = store._access["s"][0]
+        self.assertEqual(store.object_refcount("s"), 1)
+        self.assertEqual(store.object_freq("s", now=base), 5)
+        self.assertEqual(
+            store.object_idletime("s", now=base + 10), 10)
+        # A hand-built non-string value has no refcount,
+        # like object_encoding.
+        store.load({"n": 42})
+        with self.assertRaises(TypeError):
+            store.object_refcount("n")
 
     def test_freq_growth_is_logarithmic(self):
         store = KVStore()
@@ -255,6 +314,9 @@ class TestObjectCluster(unittest.TestCase):
             resp = object_query(addr, "ENCODING", "a")
             self.assertEqual(resp.get("status"), "ok", resp)
             self.assertIsNone(resp.get("encoding"), resp)
+            resp = object_query(addr, "REFCOUNT", "a")
+            self.assertEqual(resp.get("status"), "ok", resp)
+            self.assertIsNone(resp.get("refcount"), resp)
             write(addr, "set", key="a", value="1")
             resp = object_query(addr, "encoding", "a")
             self.assertEqual(resp.get("encoding"), "raw", resp)
@@ -263,7 +325,13 @@ class TestObjectCluster(unittest.TestCase):
             resp = object_query(addr, "ENCODING", "h")
             self.assertEqual(resp.get("encoding"), "hash-json",
                              resp)
-            # The encoding query noted no access on "a".
+            resp = object_query(addr, "refcount", "a")
+            self.assertEqual(resp.get("refcount"), 1, resp)
+            self.assertIsNotNone(resp.get("read_index"), resp)
+            resp = object_query(addr, "REFCOUNT", "h")
+            self.assertEqual(resp.get("refcount"), 1, resp)
+            # The encoding and refcount queries noted no
+            # access on "a".
             resp = object_query(addr, "FREQ", "a")
             self.assertEqual(resp.get("freq"), 5, resp)
             self.assertIsNotNone(resp.get("read_index"), resp)
@@ -285,7 +353,7 @@ class TestObjectCluster(unittest.TestCase):
             self.assertEqual(resp.get("idletime"), 0, resp)
             # Bad subcommands are client errors; a follower
             # redirects (client_request follows it).
-            for bad in ("REFCOUNT", "", None, 3):
+            for bad in ("HELP", "", None, 3):
                 resp = object_query(addr, bad, "a")
                 self.assertEqual(resp.get("status"), "error",
                                  resp)
@@ -443,6 +511,13 @@ class TestObjectCluster(unittest.TestCase):
                                 "ENCODING", "a", stale_ok=True)
             self.assertEqual(resp.get("encoding"), "raw", resp)
             self.assertEqual(resp.get("lease"), "follower", resp)
+            # Refcount is likewise a pure function of the
+            # applied state, so the follower lease answers
+            # it too.
+            resp = object_query(cluster.addrs[follower.id],
+                                "REFCOUNT", "a", stale_ok=True)
+            self.assertEqual(resp.get("refcount"), 1, resp)
+            self.assertEqual(resp.get("lease"), "follower", resp)
         finally:
             cluster.stop_all()
 
@@ -465,6 +540,11 @@ class TestObjectCluster(unittest.TestCase):
                     "raw")
                 self.assertIsNone(
                     session.object_encoding("b").get("encoding"))
+                self.assertEqual(
+                    session.object_refcount("a").get("refcount"),
+                    1)
+                self.assertIsNone(
+                    session.object_refcount("b").get("refcount"))
                 session.get("a")
                 self.assertEqual(
                     session.object_freq("a").get("freq"), 6)
@@ -480,6 +560,11 @@ class TestObjectCluster(unittest.TestCase):
             self.assertEqual(
                 client_object_encoding(addr, "a").get("encoding"),
                 "raw")
+            self.assertEqual(
+                client_object_refcount(addr, "a").get("refcount"),
+                1)
+            self.assertIsNone(
+                client_object_refcount(addr, "b").get("refcount"))
             host, port = addr
             out = subprocess.run(
                 [sys.executable, "-m", "raftkv.client",
@@ -506,6 +591,20 @@ class TestObjectCluster(unittest.TestCase):
                 [sys.executable, "-m", "raftkv.client",
                  "--node", f"{host}:{port}",
                  "object", "encoding", "b"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "(nil)")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}",
+                 "object", "refcount", "a"],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.strip(), "1")
+            out = subprocess.run(
+                [sys.executable, "-m", "raftkv.client",
+                 "--node", f"{host}:{port}",
+                 "object", "refcount", "b"],
                 capture_output=True, text=True, timeout=15)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(out.stdout.strip(), "(nil)")

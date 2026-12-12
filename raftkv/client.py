@@ -872,6 +872,22 @@ class Session:
         notes no access."""
         return self._object("ENCODING", key)
 
+    def object_refcount(self, key: str) -> dict:
+        """Ask the reference count of the value at
+        ``key``: the reply carries ``refcount`` — 1 when
+        the key exists, None when it does not — Redis
+        OBJECT REFCOUNT. It is always 1 here, honestly:
+        each key owns its value string outright, there is
+        no shared-object pool and no shared-integer cache
+        for a second reference to come from, and a COPY
+        duplicates the entry so each copy answers 1 for
+        itself. Redis answers more only for its shared
+        objects; this store shares nothing. It rides the
+        same ReadIndex path as ``get`` with the same
+        session watermark, like ``object_idletime``, and
+        the query itself notes no access."""
+        return self._object("REFCOUNT", key)
+
     def dump(self, key: str) -> dict:
         """Serialize the value at ``key``: the reply carries
         ``serialized`` — a portable payload ``restore`` turns
@@ -7190,6 +7206,27 @@ def object_encoding(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def object_refcount(node_addr: tuple[str, int], key: str,
+                    timeout: float = 12.0) -> dict:
+    """Ask the reference count of the value at ``key``,
+    following leader redirects like ``request`` — Redis
+    OBJECT REFCOUNT.
+
+    One request serves the answer through the leader's
+    ReadIndex path, like ``object_idletime``, so the
+    count names the value as of one read index. The reply
+    is the plain object response (``status`` ``ok`` with
+    ``refcount`` — 1 when the key exists, None when it
+    does not — plus the ``read_index`` / ``read_term``).
+    It is always 1 for a present key: each key owns its
+    value outright and nothing is shared, where Redis
+    answers more only for shared objects; the query notes
+    no access itself."""
+    return request(node_addr, {"type": "client", "op": "object",
+                               "sub": "REFCOUNT", "key": key},
+                   timeout=timeout)
+
+
 def getdel(node_addr: tuple[str, int], key: str,
            timeout: float = 12.0) -> dict:
     """Atomically get a key's value and delete it, following leader
@@ -10782,13 +10819,15 @@ def main(argv: list[str] | None = None) -> int:
         help="print a key's object metadata: idletime (whole "
              "seconds since the serving node last noted an "
              "access), freq (the LFU counter, 5 for a new "
-             "key), or encoding (the value's internal "
-             "encoding name, e.g. raw or hash-json); (nil) "
+             "key), encoding (the value's internal "
+             "encoding name, e.g. raw or hash-json), or "
+             "refcount (1 for a present key — each key "
+             "owns its value, nothing is shared); (nil) "
              "when the key does not exist — Redis OBJECT "
-             "IDLETIME/FREQ/ENCODING")
+             "IDLETIME/FREQ/ENCODING/REFCOUNT")
     p_object.add_argument("sub",
                           choices=("idletime", "freq",
-                                   "encoding"),
+                                   "encoding", "refcount"),
                           help="which metadata to print")
     p_object.add_argument("key")
     p_getdel = sub.add_parser(

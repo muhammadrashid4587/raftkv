@@ -9480,6 +9480,37 @@ class KVStore:
             return "hll-registers"
         return "raw"
 
+    def object_refcount(self, key: str) -> int | None:
+        """The reference count of the value at ``key`` —
+        Redis OBJECT REFCOUNT. None when the key does not
+        exist, Redis's nil; otherwise 1. That is this
+        store's actual ownership, not a placeholder: each
+        key owns its value string outright in ``_data`` —
+        there is no shared-object pool, no shared-integer
+        cache, and no other keyspace entry references the
+        same logical object. COPY duplicates the entry
+        under a second name (the two then evolve
+        independently: a write to either rewrites only its
+        own blob), so each copy answers 1 for itself, and
+        two keys holding equal strings are two objects
+        that happen to compare equal, not one object with
+        two references. Redis answers more than 1 only for
+        its shared objects (small integers and the like);
+        this store shares nothing, so it never does.
+        Raises TypeError when the value is not a string,
+        like ``object_encoding`` — a hand-built non-string
+        is not an object this store owns. Pure read: no log
+        entry, no state change, and — like the other
+        OBJECT queries — not itself an access."""
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError(
+                f"object refcount failed: value of {key!r} "
+                "is not a string")
+        return 1
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

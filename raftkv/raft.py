@@ -4085,9 +4085,13 @@ class RaftNode:
         if op == "object":
             # An object query: OBJECT IDLETIME (whole
             # seconds since this node last noted an access to
-            # the key), OBJECT FREQ (its LFU counter), or
+            # the key), OBJECT FREQ (its LFU counter),
             # OBJECT ENCODING (the value's internal encoding
-            # name), None for a missing key, Redis's nil. It
+            # name), or OBJECT REFCOUNT (how many keyspace
+            # entries reference the value object — always 1
+            # here, since each key owns its string outright
+            # and nothing is shared), None for a missing
+            # key, Redis's nil. It
             # rides the same ReadIndex/lease path as a
             # ``get`` so the key's existence is measured at
             # the read index the reply names — but the
@@ -4096,20 +4100,23 @@ class RaftNode:
             # follower-lease IDLETIME/FREQ read answers from
             # that follower's clock and a leader read from
             # the leader's, and the two can honestly differ,
-            # the way Redis replicas differ; the encoding is
-            # a pure function of the applied value, so every
-            # node at that index answers it the same. The
-            # query does not
+            # the way Redis replicas differ; the encoding
+            # and the refcount are pure functions of the
+            # applied value, so every node at that index
+            # answers them the same. The query does not
             # count as an access. A subcommand that is not
-            # IDLETIME, FREQ, or ENCODING is a client error,
+            # IDLETIME, FREQ, ENCODING, or REFCOUNT is a
+            # client error,
             # validated here before anything is served.
             sub = msg.get("sub")
             if not isinstance(sub, str) or sub.upper() not in (
-                    "IDLETIME", "FREQ", "ENCODING"):
+                    "IDLETIME", "FREQ", "ENCODING",
+                    "REFCOUNT"):
                 return {"type": "client_response",
                         "status": "error",
                         "error": "object subcommand must be "
-                                 "IDLETIME, FREQ, or ENCODING"}
+                                 "IDLETIME, FREQ, ENCODING, "
+                                 "or REFCOUNT"}
             min_index, session_term, error = self._parse_read_params(msg)
             if error is not None:
                 return error
@@ -9110,10 +9117,12 @@ class RaftNode:
         ``object_key`` with ``object_sub`` serves an
         object query instead — OBJECT IDLETIME in the
         ``idletime`` field, OBJECT FREQ in the ``freq``
-        field, or OBJECT ENCODING in the ``encoding``
-        field, None for a missing key — the first two
+        field, OBJECT ENCODING in the ``encoding`` field,
+        or OBJECT REFCOUNT in the ``refcount`` field, None
+        for a missing key — the first two
         measured against this node's local clock at the
-        read index the reply names, the encoding read off
+        read index the reply names, the encoding and
+        refcount read off
         the applied state like a type query; the query
         itself notes no access.
         ``dump_key`` serves a serialization query instead —
@@ -9679,17 +9688,21 @@ class RaftNode:
             if object_key is not None:
                 # An object query: OBJECT IDLETIME (whole
                 # seconds since this node last noted an
-                # access), OBJECT FREQ (the LFU counter), or
+                # access), OBJECT FREQ (the LFU counter),
                 # OBJECT ENCODING (the value's internal
-                # encoding name), None for a missing key,
-                # Redis's nil. The access metadata is this
-                # node's local clock, so those answers are
-                # the serving node's view at the read index
-                # the reply names; the encoding is a pure
-                # function of the applied value, so every
-                # node at that index answers the same. The
+                # encoding name), or OBJECT REFCOUNT (1 for
+                # a present key — each key owns its value
+                # outright, nothing is shared), None for a
+                # missing key, Redis's nil. The access
+                # metadata is this node's local clock, so
+                # those answers are the serving node's view
+                # at the read index the reply names; the
+                # encoding and refcount are pure functions
+                # of the applied value, so every node at
+                # that index answers them the same. The
                 # query notes no access itself. A non-string
-                # value is a client error for ENCODING, with
+                # value is a client error for ENCODING and
+                # REFCOUNT, with
                 # the same rule as type, carried the same
                 # way.
                 if object_sub == "FREQ":
@@ -9699,6 +9712,14 @@ class RaftNode:
                     try:
                         return {"encoding":
                                 self.sm.object_encoding(
+                                    object_key)}
+                    except TypeError as e:
+                        return {"status": "error",
+                                "error": str(e)}
+                if object_sub == "REFCOUNT":
+                    try:
+                        return {"refcount":
+                                self.sm.object_refcount(
                                     object_key)}
                     except TypeError as e:
                         return {"status": "error",

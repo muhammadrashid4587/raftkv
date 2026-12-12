@@ -7168,8 +7168,42 @@ entries left in `log.jsonl` are dropped by their index on reload.
   source key only — the BY/GET pattern target keys are
   looked up per member inside the store and are not named
   by the request, so they do not note.
+  Since v0.139.0 OBJECT also answers REFCOUNT:
+  `object refcount key` (`Session.object_refcount(key)`,
+  `client.object_refcount(addr, key)`, `object refcount`
+  on the CLI) answers the value's reference count in the
+  `refcount` field — Redis OBJECT REFCOUNT, None (Redis's
+  nil, `(nil)` on the CLI) for a missing key, a bad
+  subcommand still a client error. For a present key it
+  is always 1, and that is this store's actual ownership,
+  not a placeholder: each key owns its value string
+  outright, there is no shared-object pool and no
+  shared-integer cache for a second reference to come
+  from, a COPY duplicates the entry so each copy answers
+  1 for itself (and deleting the source leaves the
+  copy's count where it was), and two keys holding equal
+  strings — a numeric-looking one included — are two
+  objects that compare equal, not one object with two
+  references. Redis answers more than 1 only for its
+  shared objects; this store shares nothing, so it never
+  does. It rides the same ReadIndex/lease path as the
+  other OBJECT queries, and the answer is a pure function
+  of the applied state, so every node at the read index
+  the reply names answers it the same, a stale follower
+  lease included; the query notes no access, and it is
+  not a pipeline op, since the pipeline carries writes
+  only. `tests/test_object.py` proves it: missing key,
+  every value kind at 1 (empty and numeric strings
+  included), equal-valued twins each at 1, COPY giving
+  each copy its own 1 and a source delete leaving the
+  copy at 1, query-is-not-an-access, a hand-built
+  non-string value refused, cluster answers for string
+  and hash with the counter unmoved, a stale
+  follower-lease answer, and session/module/CLI end to
+  end. The honest limit: the count can never rise, so it
+  reports ownership, not sharing — a client looking for
+  Redis's shared-integer signal will always read 1.
   The roadmap is exhausted again, so the next real thing is a
   new roadmap item grounded in this project's purpose, proposed
-  by the next run — candidate: OBJECT REFCOUNT beside
-  IDLETIME/FREQ/ENCODING, or noting SORT's BY/GET pattern
-  target keys.
+  by the next run — candidate: noting SORT's BY/GET pattern
+  target keys for OBJECT IDLETIME/FREQ.
