@@ -267,7 +267,7 @@ class Session:
                     "zremrangebyrank_failed",
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
-                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "blmpop_failed", "bzmpop_failed",
+                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "blmpop_failed", "lmove_failed", "bzmpop_failed",
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
@@ -762,6 +762,7 @@ class Session:
                             "zremrangebylex_failed",
                             "zincrby_failed", "zpopmin_failed",
                             "zpopmax_failed", "zmpop_failed", "lmpop_failed",
+                            "lmove_failed",
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
                             "sinterstore_failed", "sunionstore_failed",
@@ -3134,6 +3135,48 @@ class Session:
                             "where": where.upper(),
                             "count": count},
                            timeout=wait + 10.0, pooled=False)
+
+    def lmove(self, source: str, destination: str,
+              wherefrom: str = "LEFT",
+              whereto: str = "LEFT") -> dict:
+        """Atomically move one element from the list at
+        ``source`` to the list at ``destination``, Redis
+        LMOVE: pop from the head (``wherefrom="LEFT"``, the
+        default) or tail (``"RIGHT"``) of the source and push
+        onto the head (``whereto="LEFT"``, the default) or
+        tail (``"RIGHT"``) of the destination, matched
+        case-insensitively. The reply carries ``lmove`` — the
+        element moved, or None when the source does not
+        exist, in which case nothing changes and the
+        destination is not created. Moving within one key
+        rotates it (head to tail or tail to head;
+        LEFT-to-LEFT leaves it as it was) and keeps its
+        deadline; taking the source's last element deletes
+        the source, deadline and all, while a source that
+        keeps elements and a destination that already
+        existed keep theirs. Decided at apply time, so a
+        retry with the same session id returns the first
+        attempt's element instead of moving the next one. A
+        non-list source — or, when there is an element to
+        move, a non-list destination — fails with
+        ``lmove_failed`` / ``wrongtype`` writing nothing.
+        Bad directions are answered locally and never go on
+        the wire. The write watermark advances from the
+        reply's index, like any other write — a failed one
+        too, since it still committed its entry."""
+        for field, where in (("wherefrom", wherefrom),
+                             ("whereto", whereto)):
+            if (not isinstance(where, str)
+                    or where.upper() not in ("LEFT", "RIGHT")):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"lmove {field} must be "
+                                 "LEFT or RIGHT"}
+        return self._write({"type": "client", "op": "lmove",
+                            "key": source,
+                            "destination": destination,
+                            "wherefrom": wherefrom.upper(),
+                            "whereto": whereto.upper()})
 
     def llen(self, key: str) -> dict:
         """Ask for the number of elements in the list at ``key``,
@@ -5589,8 +5632,11 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     list of at most 1000 string keys plus an optional ``where``
     of MIN / MAX and an optional positive integer ``count``
     (it names its candidate keys, not one key, so it carries
-    no ``key``), ``lmpop`` the same shape over lists with
-    ``where`` LEFT / RIGHT."""
+    no ``key``), ``lmpop`` the same shape over lists
+    with ``where`` LEFT / RIGHT, ``lmove`` a string source key
+    plus a string ``destination`` and optional ``wherefrom``
+    / ``whereto`` of LEFT / RIGHT (both default LEFT; the
+    destination may be the source itself)."""
     if not isinstance(op, dict):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be an object with "
@@ -5623,6 +5669,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "sinterstore",
                     "sunionstore", "sdiffstore",
                     "lpush", "rpush", "lpop", "rpop", "lmpop",
+                    "lmove",
                     "lrem", "lset", "ltrim", "linsert",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
@@ -5644,7 +5691,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lmpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lmpop, lmove, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, psetex, expireat, "
                                "pexpireat, pexpire, or persist"}
@@ -6091,6 +6138,31 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                    "string member"}
         msg["destination"] = destination
         msg["member"] = member
+    if name == "lmove":
+        # ``destination`` / ``wherefrom`` / ``whereto`` ride
+        # along with a pipelined lmove, validated here so a
+        # malformed one never goes on the wire: a string
+        # destination and LEFT / RIGHT directions matched
+        # case-insensitively, both defaulting to LEFT — the
+        # same shapes the server enforces. The destination
+        # may be the source itself, unlike a rename/copy
+        # newkey.
+        destination = op.get("destination")
+        if not isinstance(destination, str):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lmove needs a "
+                                   "string destination"}
+        msg["destination"] = destination
+        for field in ("wherefrom", "whereto"):
+            where = op.get(field, "LEFT")
+            if (not isinstance(where, str)
+                    or where.upper() not in ("LEFT", "RIGHT")):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": f"pipeline lmove {field} "
+                                       "must be LEFT or RIGHT"}
+            msg[field] = where.upper()
     if name == "lrem":
         # ``count`` (any-sign integer) and ``element`` (string)
         # ride along with a pipelined lrem, validated here so
@@ -9571,6 +9643,40 @@ def blmpop(node_addr: tuple[str, int], keys: list[str],
                    timeout=request_timeout)
 
 
+def lmove(node_addr: tuple[str, int], source: str,
+          destination: str, wherefrom: str = "LEFT",
+          whereto: str = "LEFT",
+          timeout: float = 12.0) -> dict:
+    """Atomically move one element from the list at
+    ``source`` to the list at ``destination``, following
+    leader redirects like ``request`` — Redis LMOVE. Pop
+    from the head (``wherefrom="LEFT"``, the default) or
+    tail (``"RIGHT"``) of the source and push onto the head
+    (``whereto="LEFT"``, the default) or tail (``"RIGHT"``)
+    of the destination. One request appends the lmove
+    entry, so which element moves is decided at its log
+    position: the reply carries ``lmove`` — the element
+    moved, or None when the source does not exist — plus
+    ``deleted`` when the source's last element took it with
+    it, or ``lmove_failed`` / ``wrongtype`` when the source,
+    or (with an element to move) the destination, is not a
+    list. Moving within one key rotates it and keeps its
+    deadline. Bad directions are answered locally and never
+    go on the wire."""
+    for field, where in (("wherefrom", wherefrom),
+                         ("whereto", whereto)):
+        if (not isinstance(where, str)
+                or where.upper() not in ("LEFT", "RIGHT")):
+            return {"type": "client_response", "status": "error",
+                    "error": f"lmove {field} must be LEFT or RIGHT"}
+    return request(node_addr, {"type": "client", "op": "lmove",
+                               "key": source,
+                               "destination": destination,
+                               "wherefrom": wherefrom.upper(),
+                               "whereto": whereto.upper()},
+                   timeout=timeout)
+
+
 def llen(node_addr: tuple[str, int], key: str,
          timeout: float = 12.0) -> dict:
     """Ask for the number of elements in the list at ``key``,
@@ -12750,6 +12856,33 @@ def main(argv: list[str] | None = None) -> int:
                                "twice")
     p_blmpop.add_argument("--request-id", default=None,
                           help="id of this write within the client session")
+    p_lmove = sub.add_parser(
+        "lmove",
+        help="atomically move one element from the list at "
+             "source to the list at destination and print it "
+             "((nil) when the source does not exist); "
+             "WHEREFROM and WHERETO are LEFT or RIGHT "
+             "(default LEFT); taking the source's last "
+             "element deletes the source")
+    p_lmove.add_argument("key", help="source key")
+    p_lmove.add_argument("destination", help="destination key")
+    p_lmove.add_argument("wherefrom", nargs="?",
+                         choices=["LEFT", "RIGHT"],
+                         default="LEFT",
+                         help="pop from the head (LEFT, the "
+                              "default) or the tail (RIGHT)")
+    p_lmove.add_argument("whereto", nargs="?",
+                         choices=["LEFT", "RIGHT"],
+                         default="LEFT",
+                         help="push onto the head (LEFT, the "
+                              "default) or the tail (RIGHT)")
+    p_lmove.add_argument("--client-id", default=None,
+                         help="session id for at-most-once writes: a retry "
+                              "with the same client id + request id returns "
+                              "the first attempt's result instead of writing "
+                              "twice")
+    p_lmove.add_argument("--request-id", default=None,
+                         help="id of this write within the client session")
     p_llen = sub.add_parser(
         "llen",
         help="print the number of elements in the list at key "
@@ -13855,7 +13988,7 @@ def main(argv: list[str] | None = None) -> int:
               "sismember", "spop", "srandmember", "smove",
               "sinterstore", "sunionstore",
               "sdiffstore",
-              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
+              "lpush", "rpush", "lpop", "rpop", "lmove", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex", "lpos",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
@@ -14253,6 +14386,10 @@ def main(argv: list[str] | None = None) -> int:
     if op == "smove":
         msg["destination"] = args.destination
         msg["member"] = args.member
+    if op == "lmove":
+        msg["destination"] = args.destination
+        msg["wherefrom"] = args.wherefrom
+        msg["whereto"] = args.whereto
     if op in ("lpop", "rpop", "spop",
               "srandmember") and args.count is not None:
         msg["count"] = args.count
@@ -14449,7 +14586,7 @@ def main(argv: list[str] | None = None) -> int:
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
               "srem", "spop", "smove", "sinterstore", "sunionstore", "sdiffstore",
-              "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem", "lset", "ltrim", "linsert",
+              "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -14682,6 +14819,9 @@ def main(argv: list[str] | None = None) -> int:
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None
                   else "(nil)")
+        elif op == "lmove":
+            moved = resp.get("lmove")
+            print(moved if moved is not None else "(nil)")
         elif op == "llen":
             print(resp.get("llen"))
         elif op == "sadd":

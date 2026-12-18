@@ -1593,7 +1593,7 @@ class KVStore:
         """Note one applied command's accesses (see
         ``apply``). Candidate keys come from the fields
         commands name keys in: ``key`` / ``newkey`` /
-        ``destination`` (smove) / ``src`` (copy) / ``store``
+        ``destination`` (smove / lmove) / ``src`` (copy) / ``store``
         (sort ... STORE), the ``keys`` list (bitop and the
         store forms), an mset's / msetnx's ``pairs`` (only
         theirs — an hset's pairs are fields, a zadd's
@@ -1734,7 +1734,7 @@ class KVStore:
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
-        "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem", "lset", "ltrim", "linsert",
+        "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -3675,6 +3675,114 @@ class KVStore:
                         op: [key, popped]}
             return {"type": "client_response", "status": "ok",
                     op: None}
+        elif op == "lmove":
+            # Atomically move one element from the list at
+            # ``key`` to the list at ``destination``, Redis
+            # LMOVE: pop from the head (``wherefrom`` LEFT, the
+            # default) or tail (RIGHT) of the source and push
+            # onto the head (``whereto`` LEFT, the default) or
+            # tail (RIGHT) of the destination, answering the
+            # element moved — or None, Redis's nil, when the
+            # source does not exist, in which case nothing
+            # changes and the destination is not even created.
+            # Decided here at apply time, so a dedup retry
+            # returns the first attempt's element instead of
+            # moving the next one. The checks run in Redis's
+            # order: a non-list source fails WRONGTYPE, a
+            # missing source answers None without looking at
+            # the destination at all (so a non-list destination
+            # only fails when there is an element to move), and
+            # a non-list destination then fails WRONGTYPE
+            # writing nothing — the element stays in the
+            # source. Moving within one key rotates it: head to
+            # tail or tail to head, while LEFT-to-LEFT and
+            # RIGHT-to-RIGHT leave the list exactly as it was
+            # (``changed`` says which, so the apply path fires
+            # no watch event for an unmoved list), and the
+            # deadline survives either way, even for a
+            # one-element list that a naive pop-then-push
+            # would delete and recreate. A real move that takes
+            # the source's last element deletes the source
+            # outright, deadline and all, like an lpop, and
+            # the reply carries ``deleted`` so the apply path
+            # fires a ``del`` watch event for it; a source that
+            # keeps elements keeps its deadline, as does a
+            # destination that already existed, like an lpush.
+            # Destination and directions were validated on the
+            # leader; a hand-built entry with bad ones still
+            # raises. Directions match case-insensitively.
+            key = command["key"]
+            destination = command.get("destination")
+            wherefrom = command.get("wherefrom", "LEFT")
+            whereto = command.get("whereto", "LEFT")
+            if not isinstance(destination, str):
+                raise ValueError(
+                    "lmove destination must be a string")
+            for field, where in (("wherefrom", wherefrom),
+                                 ("whereto", whereto)):
+                if (not isinstance(where, str)
+                        or where.upper() not in ("LEFT", "RIGHT")):
+                    raise ValueError(
+                        f"lmove {field} must be LEFT or RIGHT")
+            current = self._data.get(key)
+            if current is None:
+                return {"type": "client_response", "status": "ok",
+                        "lmove": None}
+            if not is_list(current):
+                return {"type": "client_response",
+                        "status": "lmove_failed",
+                        "reason": "wrongtype",
+                        "current": current,
+                        "error": "lmove failed: value of "
+                                 f"{key!r} is not a list"}
+            items = _list_items(current)
+            if not items:
+                return {"type": "client_response", "status": "ok",
+                        "lmove": None}
+            if wherefrom.upper() == "LEFT":
+                element, remaining = items[0], items[1:]
+            else:
+                element, remaining = items[-1], items[:-1]
+            if destination == key:
+                rotated = ([element] + remaining
+                           if whereto.upper() == "LEFT"
+                           else remaining + [element])
+                changed = rotated != items
+                if changed:
+                    self._data[key] = _list_value(rotated)
+                return {"type": "client_response", "status": "ok",
+                        "lmove": element, "deleted": False,
+                        "changed": changed}
+            dest_current = self._data.get(destination)
+            if (dest_current is not None
+                    and not is_list(dest_current)):
+                return {"type": "client_response",
+                        "status": "lmove_failed",
+                        "reason": "wrongtype",
+                        "current": dest_current,
+                        "error": "lmove failed: value of "
+                                 f"{destination!r} is not a list"}
+            dest_items = (_list_items(dest_current)
+                          if dest_current is not None else [])
+            dest_items = ([element] + dest_items
+                          if whereto.upper() == "LEFT"
+                          else dest_items + [element])
+            if destination not in self._data:
+                bisect.insort(self._keys, destination)
+            self._data[destination] = _list_value(dest_items)
+            deleted = not remaining
+            if deleted:
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+            else:
+                self._data[key] = _list_value(remaining)
+            return {"type": "client_response", "status": "ok",
+                    "lmove": element, "deleted": deleted,
+                    "changed": True}
         elif op == "lrem":
             # Remove occurrences of an element, Redis LREM:
             # ``count`` > 0 removes up to that many scanning

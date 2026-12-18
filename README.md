@@ -358,6 +358,41 @@ logic and the failure handling, not the key-value API on top.
   count are client errors appending nothing. The honest
   limit is the cap: timeout 0 waits at most 25s here, not
   forever as in Redis.
+- **Atomic list-to-list move** — since v0.151.0
+  `lmove source destination [LEFT|RIGHT] [LEFT|RIGHT]`
+  (`Session.lmove(source, destination, wherefrom, whereto)`,
+  `client.lmove(addr, source, destination, wherefrom,
+  whereto)`, `lmove` on the CLI printing the element or
+  `(nil)`) is Redis LMOVE: pop one element from the head
+  (WHEREFROM LEFT, the default) or tail (RIGHT) of the
+  source and push it onto the head (WHERETO LEFT, the
+  default) or tail (RIGHT) of the destination, answering
+  the element moved — or None when the source does not
+  exist, in which case nothing changes and the destination
+  is not even created. The move is decided at apply time,
+  like a CAS, so a retry with the same session id returns
+  the first attempt's element instead of moving the next
+  one. The checks run in Redis's order: a non-list source
+  fails `lmove_failed` / `wrongtype`, a missing source
+  answers None without looking at the destination at all,
+  and a non-list destination then fails WRONGTYPE writing
+  nothing. Moving within one key rotates it — head to tail
+  or tail to head, LEFT-to-LEFT leaving it exactly as it
+  was and firing no watch event — and keeps its deadline,
+  even for a one-element list. Taking the source's last
+  element deletes the source, deadline and all, firing
+  `del` after the destination's `set` (destination first,
+  like a `smove`, so a prefix watcher never sees the
+  element nowhere); a source keeping elements and a
+  destination that already existed keep their deadlines.
+  It rides the same write path as an `lpop` — group-commit
+  batching, dedup, the response's log index advancing a
+  session's watermark — and `{"op": "lmove", "key": src,
+  "destination": dst, "wherefrom": "LEFT", "whereto":
+  "RIGHT"}` is a pipeline op too. Bad destination or
+  directions are client errors appending nothing. The
+  honest limit is that it never waits — no blocking form
+  yet.
 - **Get-and-set** — since v0.42.0 `getset key value`
   (`Session.getset(k, v)`, `client.getset(addr, k, v)`, `getset key
   value` on the CLI) atomically sets the key and answers with the
@@ -7787,3 +7822,41 @@ entries left in `log.jsonl` are dropped by their index on reload.
   so the next real thing is a new roadmap item grounded
   in this project's purpose, proposed by the next run —
   candidate: LMOVE, the atomic list-to-list move.
+  Since v0.151.0 LMOVE is here: `lmove source destination
+  [LEFT|RIGHT] [LEFT|RIGHT]`
+  (`Session.lmove(source, destination, wherefrom, whereto)`,
+  `client.lmove(addr, source, destination, wherefrom,
+  whereto)`, `lmove` on the CLI printing the element or
+  `(nil)`) atomically pops one element from the head
+  (WHEREFROM LEFT, the default) or tail (RIGHT) of the
+  source and pushes it onto the head (WHERETO LEFT, the
+  default) or tail (RIGHT) of the destination, answering
+  the element moved, or None when the source does not
+  exist — in which case the destination is not even
+  created and never looked at, so a non-list destination
+  only fails WRONGTYPE when there is an element to move,
+  writing nothing. Decided at apply time, so a dedup retry
+  returns the first attempt's element; moving within one
+  key rotates it (LEFT-to-LEFT changes nothing and fires
+  nothing) and keeps its deadline, taking the source's
+  last element deletes it with a `del` watch event after
+  the destination's `set`, and a source keeping elements
+  and an existing destination keep their deadlines.
+  `tests/test_lmove.py` proves it: store-level all four
+  directions with defaults and an empty-string element,
+  missing-source nil with the destination uncreated and
+  unexamined, wrongtype on both sides writing nothing, bad
+  arguments raising, same-key rotations and deadline
+  keeping (including a one-element list), and source /
+  destination deadlines kept then taken on delete; and
+  cluster answers for one-entry replication, watch events
+  destination-first then source set/del, malformed
+  requests appending nothing, session and pipeline forms
+  with malformed ops refused in position, the module form
+  through a follower redirect, the dedup retry, and CLI
+  end to end. The honest limit is that it never waits —
+  no blocking form yet. The roadmap is exhausted again, so
+  the next real thing is a new roadmap item grounded in
+  this project's purpose, proposed by the next run —
+  candidate: BLMOVE, the blocking list-to-list move,
+  mirroring `blmpop`'s wait on the leader.

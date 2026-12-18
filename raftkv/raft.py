@@ -2302,6 +2302,49 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
+                elif (op == "lmove" and result is not None
+                        and result.get("status") == "ok"
+                        and result.get("lmove") is not None):
+                    # An lmove that moved an element fires both
+                    # halves at this entry's index, destination
+                    # first — a ``set`` with the new blob — then
+                    # the source: a ``del`` when its last
+                    # element went, a ``set`` with the new blob
+                    # while elements remain. Destination first,
+                    # like a smove, so a prefix watcher never
+                    # sees the element nowhere. A move within
+                    # one key fires a single ``set`` on that key,
+                    # and only when the rotation actually
+                    # changed the list (``changed``); a
+                    # LEFT-to-LEFT rotation, a missing source
+                    # (its reply field is None — an empty-string
+                    # element is a real move and fires, since
+                    # "" is not None), and a failed lmove
+                    # changed nothing and fire nothing.
+                    if (entry["command"]["destination"]
+                            == entry["command"]["key"]):
+                        if result.get("changed"):
+                            self.watch.notify(
+                                entry["command"]["key"],
+                                self.sm.get(
+                                    entry["command"]["key"]),
+                                "set", index=self.last_applied)
+                    else:
+                        self.watch.notify(
+                            entry["command"]["destination"],
+                            self.sm.get(
+                                entry["command"]["destination"]),
+                            "set", index=self.last_applied)
+                        if result.get("deleted"):
+                            self.watch.notify(
+                                entry["command"]["key"], None,
+                                "del", index=self.last_applied)
+                        else:
+                            self.watch.notify(
+                                entry["command"]["key"],
+                                self.sm.get(
+                                    entry["command"]["key"]),
+                                "set", index=self.last_applied)
                 elif (op in ("lmpop", "blmpop", "zmpop", "bzmpop", "bzpopmin", "bzpopmax")
                         and result is not None
                         and result.get("status") == "ok"
@@ -2611,7 +2654,7 @@ class RaftNode:
                            "sadd", "srem", "spop", "smove",
                            "sinterstore",
                            "sunionstore", "sdiffstore",
-                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem",
+                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -2725,6 +2768,8 @@ class RaftNode:
         was missing, or wrongtype for a zmpop / bzmpop; the
         [key, elements] popped, None when every key was
         missing, or wrongtype for an lmpop / blmpop; the
+        element moved, None for a missing source, or
+        wrongtype for an lmove; the
         [key, member, score] popped, None on expiry, or
         wrongtype for a bzpopmin / bzpopmax; the count of
         members in the stored set, or
@@ -4042,7 +4087,7 @@ class RaftNode:
                       "sismember", "spop", "srandmember", "smove",
                       "sinterstore", "sunionstore",
                       "sdiffstore",
-                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem", "lset", "ltrim", "linsert",
+                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -4088,7 +4133,7 @@ class RaftNode:
                              "sismember/spop/srandmember/smove/"
                              "sinterstore/sunionstore/"
                              "sdiffstore/"
-                             "lpush/rpush/lpop/rpop/lmpop/blmpop/lrem/lset/ltrim/linsert/lrange/"
+                             "lpush/rpush/lpop/rpop/lmpop/blmpop/lmove/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -6258,6 +6303,31 @@ class RaftNode:
                                      "non-negative number of "
                                      "seconds"}
                 blmpop_timeout_s = float(timeout)
+        if op == "lmove":
+            # Move one element between lists: ``destination``
+            # must be a string and ``wherefrom`` / ``whereto``
+            # LEFT or RIGHT — matched case-insensitively and
+            # normalized before logging, both defaulting to
+            # LEFT. Naming the source itself is allowed — a
+            # rotation, unlike a rename. Whether either key
+            # holds a list, and which element moves, is decided
+            # at apply time, like a CAS.
+            destination = msg.get("destination")
+            if not isinstance(destination, str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lmove destination must be a "
+                                 "string"}
+            command["destination"] = destination
+            for field in ("wherefrom", "whereto"):
+                where = msg.get(field, "LEFT")
+                if (not isinstance(where, str)
+                        or where.upper() not in ("LEFT", "RIGHT")):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"lmove {field} must be "
+                                     "LEFT or RIGHT"}
+                command[field] = where.upper()
         if op == "lrem":
             # Remove occurrences of an element: count is a
             # required integer of any sign (positive scans
