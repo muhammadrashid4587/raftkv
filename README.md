@@ -469,6 +469,27 @@ logic and the failure handling, not the key-value API on top.
   deadline. The honest limit is the same clock as `setex`: the
   deadline is identical on every node, but each node enforces
   it against its own clock.
+- **Remove a deadline** — since v0.144.0 `persist key`
+  (`Session.persist(k)`, `client.persist(addr, k)`, `persist
+  key` on the CLI) removes a key's deadline — Redis PERSIST:
+  whichever kind is recorded, log-entry or wall-clock, is
+  cleared, the value is untouched, and the key then lives
+  until deleted. It answers 1 when a deadline was removed
+  and 0 when the key is missing or had none — both no-ops,
+  not errors — and the reply names what went: `deadline`,
+  the cleared log-entry purge index, and `wall_deadline`,
+  the cleared absolute Unix time, each None when that kind
+  was not the one recorded, the same dual reporting the TTL
+  queries do. It rides the same write path as an `expire` —
+  group-commit batching, dedup (a retry returns the first
+  attempt's 1 instead of the second clear's 0), the
+  response's log index advancing a session's watermark —
+  and `{"op": "persist", "key": k}` is a pipeline op too. A
+  pure expiry change fires no watch event, like an `expire`.
+  The honest limit: PERSIST cannot say how long the key
+  would have lived beyond naming the deadline it removed —
+  for a log-entry key that index is exact, but how much
+  wall-clock time it stood for was never knowable.
 - **SET NX / XX / KEEPTTL** — since v0.50.0 `set key value
   [--nx | --xx] [--keepttl]` (`Session.set(k, v, nx=True, ...)`,
   `set key value --nx` on the CLI) carries Redis's SET options:
@@ -7382,3 +7403,38 @@ entries left in `log.jsonl` are dropped by their index on reload.
   proposed by the next run — candidate: PERSIST as its own
   command, clearing whichever deadline kind is recorded, with the
   same honest dual reporting of which kind went.
+  Since v0.144.0 PERSIST is here: `persist key`
+  (`Session.persist(key)`, `client.persist(addr, key)`,
+  `persist` on the CLI printing the bare answer) removes a
+  key's deadline — Redis PERSIST: 1 when a timeout was
+  removed, 0 when the key does not exist or has no timeout,
+  both no-ops rather than errors. Whichever kind is recorded
+  is the one cleared — log-entry or wall-clock, a key holds
+  at most one — the value is untouched, and the reply names
+  what went: `deadline`, the cleared purge index, and
+  `wall_deadline`, the cleared absolute Unix time, each None
+  when that kind was not recorded, the same dual reporting
+  the TTL queries do, so a caller can tell which expiry it
+  cancelled. Unlike the queries before it, PERSIST is a
+  write: it appends a log entry, carries a session request
+  id (a retry returns the first attempt's 1 from the dedup
+  table instead of the second clear's 0), advances the
+  session watermark, and is a pipeline op; a pure expiry
+  change fires no watch event, like an `expire`.
+  `tests/test_persist.py` proves it: store-level clearing of
+  both kinds with the cleared deadline named, the key
+  surviving both purges afterwards, plain and missing keys
+  at 0, a second persist at 0, clearing after a deadline-kind
+  switch, and cluster answers for wall, log-entry, plain,
+  and missing keys logging an entry and firing no watch
+  event, session and pipeline forms beside a running op, the
+  module form, follower redirect, and CLI end to end
+  including the dedup retry. The honest limit: PERSIST
+  cannot say how long the key would have lived beyond naming
+  the deadline it removed — a log-entry index is exact, but
+  the wall-clock time it stood for was never knowable. The
+  roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: EXPIRE with the NX /
+  XX / GT / LT condition flags Redis 7 added, decided at
+  apply time against whichever deadline kind is recorded.

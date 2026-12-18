@@ -1697,7 +1697,7 @@ class RaftNode:
                 pass
             else:
                 # The apply result matters for set, CAS, expire,
-                # expireat, pexpireat, incr, incrbyfloat, setnx,
+                # expireat, pexpireat, persist, incr, incrbyfloat, setnx,
                 # getset, append, getdel, rename, renamenx, copy, sort,
                 # setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
@@ -1922,7 +1922,9 @@ class RaftNode:
                     # fires like a del. Any other expireat
                     # changed only the deadline, not the value,
                     # so it fires nothing — a pure expiry change
-                    # is not a set, like a getex or an expire.
+                    # is not a set, like a getex, an expire, or
+                    # a persist (which likewise only clears a
+                    # deadline and so has no branch here).
                     self.watch.notify(entry["command"]["key"], None, "del",
                                       index=self.last_applied)
                 elif (op == "setbit" and result is not None
@@ -2590,7 +2592,7 @@ class RaftNode:
                                       "set",
                                       index=self.last_applied)
                 if (op in ("set", "cas", "expire", "expireat",
-                           "pexpireat",
+                           "pexpireat", "persist",
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
@@ -2623,7 +2625,7 @@ class RaftNode:
                     # would sit in _apply_results forever. A write
                     # without a session id has no dedup key, so it
                     # always records: its waiter is identified by
-                    # index alone. Set, CAS, expire, expireat, pexpireat,
+                    # index alone. Set, CAS, expire, expireat, pexpireat, persist,
                     # incr, incrbyfloat, setnx, getset, append,
                     # getdel, rename, renamenx, copy, sort, setrange, getex,
                     # setbit, bitop, pfadd, hset, and
@@ -2670,7 +2672,7 @@ class RaftNode:
         always ok once committed; for a set it is 1 or 0 — whether
         the write happened (a set that lost on NX / XX answers 0);
         for CAS, expire, expireat,
-        pexpireat, incr, incrbyfloat, setnx,
+        pexpireat, persist, incr, incrbyfloat, setnx,
         getset, append, getdel, rename, renamenx, copy, sort, setrange,
         getex,
         setbit, bitop,
@@ -2678,7 +2680,8 @@ class RaftNode:
         it is the
         apply-time outcome (success, mismatch, or missing key for a
         CAS; 1 or 0 for an expire; 1 or 0 for an expireat /
-        pexpireat; the new value, or not_an_integer
+        pexpireat; 1 or 0 for a persist; the new value, or
+        not_an_integer
         / overflow for an incr; the new value, or not_a_float
         / overflow for an incrbyfloat; 1 or 0 for a setnx; the old value
         for a getset; the new value and length, or wrongtype for
@@ -3967,7 +3970,7 @@ class RaftNode:
         key = msg.get("key")
         if op not in ("set", "get", "del", "cas", "ttl", "pttl",
                       "expiretime", "pexpiretime", "expire",
-                      "expireat", "pexpireat",
+                      "expireat", "pexpireat", "persist",
                       "incr", "incrbyfloat", "setnx", "getset",
                       "append", "strlen", "type", "object",
                       "getdel", "rename", "renamenx", "copy", "dump", "sort",
@@ -4016,7 +4019,7 @@ class RaftNode:
             return {"type": "client_response", "status": "error",
                     "error": "op must be set/get/del/cas/ttl/pttl/"
                              "expiretime/pexpiretime/expire/"
-                             "expireat/pexpireat/"
+                             "expireat/pexpireat/persist/"
                              "incr/incrbyfloat/setnx/getset/append/"
                              "strlen/type/object/getdel/rename/renamenx/copy/dump/sort/restore/"
                              "getrange/setrange/getex/setbit/getbit/"

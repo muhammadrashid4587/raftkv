@@ -394,6 +394,26 @@ class Session:
         return self._write({"type": "client", "op": "pexpireat",
                             "key": key, "timestamp_ms": timestamp_ms})
 
+    def persist(self, key: str) -> dict:
+        """Remove a key's deadline, Redis PERSIST: whichever
+        kind is recorded — log-entry or wall-clock — is
+        cleared, the value is untouched, and the key then
+        lives until deleted. Returns ``persist`` 1 when a
+        deadline was removed and 0 when the key is missing
+        or had none — like Redis, both are no-ops, not
+        errors. The reply also names what went:
+        ``deadline``, the cleared log-entry purge index, and
+        ``wall_deadline``, the cleared absolute Unix time,
+        each None when that kind was not the one recorded,
+        so a caller can tell which expiry it cancelled. A
+        write like ``expire``: it appends a log entry,
+        carries a session request id (a retry returns the
+        first attempt's result instead of clearing twice —
+        the second clear would answer 0), and advances the
+        write watermark from the reply's index."""
+        return self._write({"type": "client", "op": "persist",
+                            "key": key})
+
     def mset(self, pairs: list,
              ttl_entries: int | None = None) -> dict:
         """Write many keys with one ``mset`` RPC: the whole batch
@@ -462,6 +482,7 @@ class Session:
             {"op": "setex", "key": k, "value": v, "seconds": n}
             {"op": "expireat", "key": k, "timestamp": t}
             {"op": "pexpireat", "key": k, "timestamp_ms": t}
+            {"op": "persist", "key": k}
 
         The whole list goes out in batches of ``depth`` on a single
         persistent socket without waiting between requests, and the
@@ -5275,6 +5296,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     log time — ``expireat`` a string key and a positive integer
     ``timestamp`` (Unix seconds), ``pexpireat`` a string key and
     a positive integer ``timestamp_ms`` (Unix milliseconds),
+    ``persist`` a string key and nothing else,
     ``zunionstore`` / ``zinterstore`` a string destination key
     and a non-empty list of at most 1000 string source keys,
     plus an optional list of one finite weight per key and an
@@ -5331,7 +5353,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "zrangestore", "zdiffstore",
                     "setex",
                     "expireat",
-                    "pexpireat"):
+                    "pexpireat", "persist"):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be set, del, cas, "
                                "incr, incrbyfloat, setnx, getset, append, "
@@ -5347,8 +5369,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_createconsumer, hset, "
                                "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
-                               "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, or "
-                               "pexpireat"}
+                               "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, "
+                               "pexpireat, or persist"}
     key = op.get("key")
     if name != "zmpop" and not isinstance(key, str):
         return None, {"type": "client_response", "status": "error",
@@ -6871,7 +6893,7 @@ def pipeline(node_addr: tuple[str, int], ops: list,
     ``getset`` / ``append`` / ``getdel`` / ``rename`` / ``renamenx`` /
     ``copy`` / ``getex`` / ``setrange`` /
     ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``expireat`` /
-    ``pexpireat``
+    ``pexpireat`` / ``persist``
     op per
     dict (see
     ``Session.pipeline`` for the shapes): the ops go out in
@@ -7142,6 +7164,25 @@ def pexpireat(node_addr: tuple[str, int], key: str,
                                "key": key,
                                "timestamp_ms": timestamp_ms},
                    timeout=timeout)
+
+
+def persist(node_addr: tuple[str, int], key: str,
+            timeout: float = 12.0) -> dict:
+    """Remove a key's deadline, Redis PERSIST, following
+    leader redirects like ``request``.
+
+    One request appends the persist entry, so whichever
+    deadline kind is recorded at that point in the log —
+    log-entry or wall-clock — is cleared on every replica
+    and the key lives until deleted. The reply is the
+    plain persist response (``status`` ``ok`` with
+    ``persist`` 1 when a deadline was removed — plus
+    ``deadline`` / ``wall_deadline``, the cleared purge
+    index / absolute Unix time, each None when that kind
+    was not recorded — and 0 when the key is missing or
+    had no deadline, like Redis's PERSIST)."""
+    return request(node_addr, {"type": "client", "op": "persist",
+                               "key": key}, timeout=timeout)
 
 
 def incr(node_addr: tuple[str, int], key: str, by: int = 1,
@@ -10910,6 +10951,21 @@ def main(argv: list[str] | None = None) -> int:
     p_pexpireat.add_argument("--request-id", default=None,
                              help="id of this write within the client "
                                   "session")
+    p_persist = sub.add_parser(
+        "persist",
+        help="remove a key's deadline, Redis PERSIST: prints 1 "
+             "when a deadline was removed (whichever kind was "
+             "recorded, log-entry or wall-clock) and 0 when the "
+             "key is missing or had none")
+    p_persist.add_argument("key")
+    p_persist.add_argument("--client-id", default=None,
+                           help="session id for at-most-once writes: a "
+                                "retry with the same client id + request "
+                                "id returns the first attempt's result "
+                                "instead of writing twice")
+    p_persist.add_argument("--request-id", default=None,
+                           help="id of this write within the client "
+                                "session")
     p_mget = sub.add_parser(
         "mget",
         help="read many keys with one request: prints the values as "
@@ -13082,7 +13138,7 @@ def main(argv: list[str] | None = None) -> int:
               "xgroup_setid", "xgroup_destroy", "xgroup_delconsumer",
               "xgroup_createconsumer",
               "setex", "expireat",
-              "pexpireat"):
+              "pexpireat", "persist"):
         msg["key"] = args.key
         if op == "object":
             msg["sub"] = args.sub.upper()
@@ -13642,7 +13698,7 @@ def main(argv: list[str] | None = None) -> int:
               "zrangestore", "zdiffstore",
               "setex",
               "expireat",
-              "pexpireat", "xadd", "xtrim", "xdel", "xgroup_create",
+              "pexpireat", "persist", "xadd", "xtrim", "xdel", "xgroup_create",
               "xreadgroup", "xreadgroup_multi", "xack", "xclaim",
               "xautoclaim",
               "xgroup_setid",
@@ -13702,6 +13758,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("expireat"))
         elif op == "pexpireat":
             print(resp.get("pexpireat"))
+        elif op == "persist":
+            print(resp.get("persist"))
         elif op == "incr":
             print(resp.get("value"))
         elif op == "incrbyfloat":

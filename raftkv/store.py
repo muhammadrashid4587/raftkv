@@ -1729,7 +1729,7 @@ class KVStore:
 
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
-        "pexpireat", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
+        "pexpireat", "persist", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
@@ -2020,6 +2020,36 @@ class KVStore:
             self._wall_expiry[key] = float(deadline)
             return {"type": "client_response", "status": "ok",
                     op: 1, "wall_deadline": float(deadline)}
+        elif op == "persist":
+            # Remove a key's deadline, Redis PERSIST: whichever
+            # kind is recorded — log-entry or wall-clock — is
+            # cleared (a key holds at most one), the value is
+            # untouched, and the key then lives until deleted.
+            # Answers 1 when a deadline was removed and 0 when
+            # the key is missing or had none — like Redis, both
+            # are no-ops, not errors; the entry still committed
+            # (the outcome is decided at apply time, like an
+            # expire), it just cleared nothing. The reply names
+            # what went — ``deadline``, the cleared log-entry
+            # purge index, and ``wall_deadline``, the cleared
+            # absolute Unix time, each None when that kind was
+            # not the one recorded — the same dual reporting
+            # the TTL queries do, so a caller can tell which
+            # kind of expiry it just cancelled. Needs no log
+            # index and no clock: clearing is the same on every
+            # replica whenever it applies.
+            key = command["key"]
+            if key not in self._data:
+                return {"type": "client_response", "status": "ok",
+                        "persist": 0, "deadline": None,
+                        "wall_deadline": None}
+            deadline = self._expiry.pop(key, None)
+            wall_deadline = self._wall_expiry.pop(key, None)
+            removed = deadline is not None or wall_deadline is not None
+            return {"type": "client_response", "status": "ok",
+                    "persist": 1 if removed else 0,
+                    "deadline": deadline,
+                    "wall_deadline": wall_deadline}
         elif op == "cas":
             key = command["key"]
             expected = command["expected"]
