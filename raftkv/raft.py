@@ -573,6 +573,17 @@ class RaftNode:
         self.log: list[dict] = []  # {"term": int, "index": int, "command": dict}
         self.snapshot_index = 0
         self.snapshot_term = 0
+        # Unix seconds when snapshot.json was last successfully
+        # written on this node (LASTSAVE, v0.160.0), or None
+        # when this node has never written one. Set only after
+        # _write_snapshot_file's atomic replace lands — a failed
+        # write leaves the previous value standing — and seeded
+        # from the file's mtime on load, so a restart reports
+        # the snapshot it actually resumed from. Node-local:
+        # each replica snapshots on its own schedule, and the
+        # fsynced log (see _durable_index) is the durability
+        # story for writes after the snapshot, not this time.
+        self._last_snapshot_at: int | None = None
         # Highest log index known fsynced on this node (the
         # snapshot file covers up to snapshot_index, log.jsonl
         # the rest): WAITAOF's local leg. Every append fsyncs
@@ -767,6 +778,11 @@ class RaftNode:
         # The snapshot comes first: it defines the state machine's
         # starting point and which log indices are already covered.
         if self._snapshot_path.exists():
+            # The file's mtime is when this snapshot was last
+            # successfully written (by this node, a previous
+            # incarnation, or an install): LASTSAVE's seed.
+            self._last_snapshot_at = int(
+                self._snapshot_path.stat().st_mtime)
             with open(self._snapshot_path, "r", encoding="utf-8") as f:
                 snap = json.load(f)
             self.snapshot_index = int(snap.get("last_included_index", 0))
@@ -1003,6 +1019,13 @@ class RaftNode:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self._snapshot_path)
+        # Only a snapshot that actually landed counts for
+        # LASTSAVE: stamp from the file itself, so the answer
+        # matches what a restart would seed from its mtime.
+        # A failure anywhere above raises before this line
+        # and leaves the previous timestamp standing.
+        self._last_snapshot_at = int(
+            self._snapshot_path.stat().st_mtime)
 
     def _take_snapshot(self, index: int) -> None:
         """Compact the log up to ``index``. Only correct when ``index``
@@ -3650,6 +3673,17 @@ class RaftNode:
                     "log_length": len(self.log),
                     "snapshot_index": self.snapshot_index,
                     "snapshot_term": self.snapshot_term,
+                    # Redis's name for LASTSAVE; 0 here means
+                    # no snapshot has ever landed on this
+                    # node (LASTSAVE itself answers null).
+                    "rdb_last_save_time":
+                        self._last_snapshot_at or 0,
+                    # Applied entries the snapshot does not
+                    # cover yet; they live in the fsynced
+                    # log, so this is compaction lag, not
+                    # data at risk.
+                    "rdb_changes_since_last_save":
+                        self.last_applied - self.snapshot_index,
                     "group_commit_batches":
                         group_commit["batches"],
                     "group_commit_entries":
@@ -3825,6 +3859,50 @@ class RaftNode:
             return {"type": "client_response", "status": "ok",
                     "time": [now_ns // 1_000_000_000,
                              (now_ns // 1_000) % 1_000_000],
+                    "node_id": self.id, "raft_role": self.role,
+                    "term": self.current_term,
+                    "leader_id": self.leader_id or "",
+                    "removed": self._is_removed()}
+
+    def _on_lastsave(self, msg: dict) -> dict:
+        """Serve LASTSAVE (v0.160.0): Redis's timestamp of the
+        last successful snapshot, over this node's own
+        snapshot.json. Node-local by design, like INFO, ROLE,
+        PING / ECHO, and TIME: any node answers for itself and
+        never redirects, and even a removed or candidate node
+        answers — each replica compacts on its own schedule,
+        so the point is reading *that* node's snapshot age.
+        The reply carries ``lastsave`` — Unix seconds when
+        snapshot.json was last successfully written here
+        (local compaction or an installed snapshot; both go
+        through _write_snapshot_file, which stamps only after
+        the atomic replace lands, so a failed write never
+        moves it), seeded from the file's mtime on restart —
+        or None when this node has never written a snapshot,
+        where Redis would report its start time: reporting a
+        save that never happened would be a fabrication, so
+        None says so plainly. ``snapshot_index`` /
+        ``snapshot_term`` say what that snapshot covers, and
+        ``durable_index`` keeps the honest context alongside:
+        writes after the snapshot are not at risk, they sit in
+        the fsynced log.jsonl (see WAITAOF) — LASTSAVE here
+        measures compaction freshness, not write durability.
+        Plus ``node_id``, ``raft_role``, ``term``,
+        ``leader_id``, and ``removed``, so sweeping a cluster
+        tells you whose snapshot each answer is. LASTSAVE
+        takes no arguments, as in Redis; an extra field is a
+        client error. Nothing is appended, no snapshot is
+        triggered, and no leadership is confirmed. Not a
+        pipeline op: the pipeline carries writes only."""
+        if set(msg) - {"type", "op"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "lastsave takes no arguments"}
+        with self.lock:
+            return {"type": "client_response", "status": "ok",
+                    "lastsave": self._last_snapshot_at,
+                    "snapshot_index": self.snapshot_index,
+                    "snapshot_term": self.snapshot_term,
+                    "durable_index": self._durable_index,
                     "node_id": self.id, "raft_role": self.role,
                     "term": self.current_term,
                     "leader_id": self.leader_id or "",
@@ -4234,7 +4312,8 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
-        if op in ("info", "role", "ping", "echo", "time"):
+        if op in ("info", "role", "ping", "echo", "time",
+                  "lastsave"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
             if op == "info":
@@ -4243,6 +4322,8 @@ class RaftNode:
                 return self._on_role(msg)
             if op == "time":
                 return self._on_time(msg)
+            if op == "lastsave":
+                return self._on_lastsave(msg)
             return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():

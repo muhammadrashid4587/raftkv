@@ -3464,6 +3464,28 @@ class Session:
                        {"type": "client", "op": "time"},
                        pool=self._pooled)
 
+    def lastsave(self) -> dict:
+        """Ask the node this session was opened against when
+        it last successfully wrote its snapshot, Redis
+        LASTSAVE: the reply carries ``lastsave`` as Unix
+        seconds, or None when that node has never written a
+        snapshot (no fabricated start time), plus
+        ``snapshot_index``, ``snapshot_term``,
+        ``durable_index``, ``node_id``, ``raft_role``,
+        ``term``, ``leader_id``, and ``removed``. Node-local,
+        like ``time`` / ``ping``: a follower answers for its
+        own snapshot and never redirects, so open a session
+        per node to compare compaction freshness. Writes
+        after the snapshot sit in the fsynced log, so an old
+        LASTSAVE is compaction lag, not data at risk.
+        Nothing is appended, no snapshot is triggered, no
+        request id is spent, and the watermarks do not move.
+        Not a pipeline op: the pipeline carries writes
+        only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "lastsave"},
+                       pool=self._pooled)
+
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
               whereto: str = "LEFT") -> dict:
@@ -10218,6 +10240,25 @@ def time(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def lastsave(node_addr: tuple[str, int],
+             timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` when it last
+    successfully wrote its snapshot, Redis LASTSAVE: the
+    reply carries ``lastsave`` as Unix seconds, or None
+    when that node has never written one, plus
+    ``snapshot_index``, ``snapshot_term``,
+    ``durable_index``, ``node_id``, ``raft_role``, ``term``,
+    ``leader_id``, and ``removed``. Node-local, like
+    ``time`` / ``ping``: a follower answers for its own
+    snapshot instead of redirecting, so this is how
+    per-replica compaction freshness is compared. Writes
+    after the snapshot sit in the fsynced log, so an old
+    LASTSAVE is compaction lag, not data at risk."""
+    return request(node_addr,
+                   {"type": "client", "op": "lastsave"},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13564,6 +13605,13 @@ def main(argv: list[str] | None = None) -> int:
              "Redis TIME: [unix seconds, microseconds]; "
              "node-local, so a follower reports its own "
              "clock instead of redirecting")
+    sub.add_parser(
+        "lastsave",
+        help="print when the --node last successfully wrote "
+             "its snapshot, Redis LASTSAVE: unix seconds, "
+             "or null when it never has; node-local, so a "
+             "follower reports its own snapshot instead of "
+             "redirecting")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -15588,6 +15636,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get(op))
         elif op == "time":
             print(json.dumps(resp.get("time")))
+        elif op == "lastsave":
+            print(json.dumps(resp.get("lastsave")))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

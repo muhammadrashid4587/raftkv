@@ -8241,3 +8241,46 @@ entries left in `log.jsonl` are dropped by their index on reload.
   project's purpose, proposed by the next run —
   candidate: LASTSAVE, Redis's last-successful-snapshot
   timestamp.
+  Since v0.160.0 LASTSAVE is here: `lastsave`
+  (`Session.lastsave()`, `client.lastsave(addr)`, `lastsave`
+  on the CLI printing the timestamp as JSON) is Redis's
+  last-successful-snapshot timestamp, answered node-locally
+  like INFO, ROLE, PING / ECHO, and TIME — any node answers
+  for its own `snapshot.json` and never redirects, and even
+  a removed or candidate node answers, because each replica
+  compacts on its own schedule and the point is reading
+  that node's snapshot age. The reply carries `lastsave` in
+  Unix seconds — stamped only after the snapshot write's
+  atomic replace lands, so a failed write never moves it,
+  covering both local compaction and an installed snapshot,
+  and seeded from the file's mtime on restart so a node
+  reports the snapshot it resumed from — or null when the
+  node has never written a snapshot, where Redis would
+  report its start time: a save that never happened is not
+  fabricated here. `snapshot_index` / `snapshot_term` say
+  what the snapshot covers and `durable_index` rides along
+  for the honest context, plus `node_id`, `raft_role`,
+  `term`, `leader_id`, and `removed`. INFO's persistence
+  section carries the same stamp as `rdb_last_save_time`
+  (0 there means never) and `rdb_changes_since_last_save`,
+  the applied entries the snapshot does not cover yet.
+  LASTSAVE takes no arguments, as in Redis; an extra field
+  is a client error appending nothing. Nothing is appended,
+  no snapshot is triggered, no leadership is confirmed, no
+  watermark moves, and it is not a pipeline op, since the
+  pipeline carries writes only. `tests/test_lastsave.py`
+  proves it: no snapshot yet answering null on leader and
+  follower with the write still durable in the log, a fresh
+  per-node stamp matching the snapshot file's mtime once
+  compaction lands, INFO agreeing, a restart seeding the
+  same stamp from disk, a failed snapshot write never
+  stamping, arguments rejected, and session, module
+  (against a follower), pipeline rejection, and CLI end to
+  end. The honest limit is what the timestamp means:
+  compaction freshness, not write durability — writes after
+  the snapshot sit in the fsynced `log.jsonl` (see
+  WAITAOF), so an old or null LASTSAVE is lag, not data at
+  risk. The roadmap is exhausted again, so the next real
+  thing is a new roadmap item grounded in this project's
+  purpose, proposed by the next run — candidate: BGSAVE,
+  forcing a snapshot compaction on demand.
