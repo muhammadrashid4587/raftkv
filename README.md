@@ -8093,3 +8093,45 @@ entries left in `log.jsonl` are dropped by their index on reload.
   this project's purpose, proposed by the next run —
   candidate: INFO, a Redis-shaped server/cluster info
   reply over the status fields.
+  Since v0.156.0 INFO is here: `info [section ...]`
+  (`Session.info(sections)`, `client.info(addr, sections)`,
+  `info` on the CLI printing the text form) answers
+  node-locally, like Redis — any node reports itself and
+  never redirects, so a follower says `role:slave` with its
+  own commit index and its leader's address, and even a
+  removed node answers, with `removed:1`. Five sections,
+  the ones this store can fill honestly: server (version,
+  node id, Raft role, port, pid, uptime), replication
+  (Redis's master/slave spelling, connected slaves, term,
+  commit/applied/log indexes, one `slaveN` line per peer
+  with `match_index` and lag in log entries), persistence
+  (`aof_enabled:1` — the log is always fsynced —
+  `durable_index`, log length, snapshot index/term, group
+  commit batches/entries/fsyncs/largest batch), keyspace
+  (`db0:keys=N,expires=M`, wall-expired keys purged first
+  so the count is what a read would see), and cluster
+  (size, learners, membership phase, removed). No
+  clients/memory/cpu/stats sections: nothing tracks those
+  honestly yet, and an invented number is worse than a
+  missing section. Section names are case-insensitive,
+  `all` / `default` mean every section, and an unknown
+  name matches nothing — INFO of only unknown sections
+  answers empty, as in Redis. The reply carries `info`
+  (the Redis text form: `# Server` headers, `key:value`
+  lines, CRLF) plus `sections`, the same fields
+  structured, so a program never parses the text. Nothing
+  is appended, no leadership is confirmed — it is a local
+  snapshot and can lag the leader — and it is not a
+  pipeline op, since the pipeline carries writes only.
+  `tests/test_info.py` proves it: the leader reporting all
+  five sections with both followers at lag 0 and nothing
+  logged, a follower reporting itself with no redirect,
+  section filtering (case, order, duplicates, all/default,
+  unknown empty, unknown mixed with known), malformed
+  requests appending nothing, and session, module (against
+  a follower), pipeline rejection, and CLI end to end.
+  The honest limit is the missing sections above. The
+  roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: ROLE, Redis's
+  compact master/slave + replication-offset reply.

@@ -185,6 +185,25 @@ def _validate_waitaof_args(numlocal, numreplicas, timeout_ms):
     return None
 
 
+def _validate_info_args(sections):
+    """Validate INFO arguments the way the node does; return
+    (error, normalized) — an error response dict or None, and
+    the section list to put on the wire (None for every
+    section). ``sections`` is None, one section name, or a
+    list of names; names are matched case-insensitively by
+    the node, and an unknown name simply matches nothing."""
+    if sections is None:
+        return None, None
+    if isinstance(sections, str):
+        sections = [sections]
+    if (not isinstance(sections, (list, tuple))
+            or not all(isinstance(s, str) for s in sections)):
+        return ({"type": "client_response", "status": "error",
+                 "error": "info sections must be a section name "
+                          "or a list of section names"}, None)
+    return None, list(sections)
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -3328,6 +3347,30 @@ class Session:
                "session_term": self.last_write_term}
         return request(self.node_addr, msg,
                        timeout=wait_s + 10.0, pool=None)
+
+    def info(self, sections=None) -> dict:
+        """Ask for a Redis-shaped INFO reply — server,
+        replication, persistence, keyspace, and cluster
+        sections over the node's own state. Node-local, like
+        Redis: it reports the node this session was opened
+        against, follower or leader, and never redirects, so
+        open a session per node to compare replicas.
+        ``sections`` is None for every section, one name, or
+        a list of names (case-insensitive; ``all`` /
+        ``default`` mean every section; an unknown name
+        matches nothing). The reply carries ``info`` (the
+        Redis text form) plus ``sections`` (the same fields
+        structured). Nothing is appended, no request id is
+        spent, and the watermarks do not move; bad arguments
+        are answered locally. Not a pipeline op: the pipeline
+        carries writes only."""
+        error, normalized = _validate_info_args(sections)
+        if error is not None:
+            return error
+        msg: dict = {"type": "client", "op": "info"}
+        if normalized is not None:
+            msg["sections"] = normalized
+        return request(self.node_addr, msg, pool=self._pooled)
 
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
@@ -9991,6 +10034,28 @@ def waitaof(node_addr: tuple[str, int], numlocal: int,
                    timeout=request_timeout)
 
 
+def info(node_addr: tuple[str, int], sections=None,
+         timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for a Redis-shaped INFO
+    reply about itself — server, replication, persistence,
+    keyspace, and cluster sections. Node-local, like Redis:
+    a follower answers for itself (``role:slave``, its own
+    commit index) instead of redirecting, so this is how
+    replicas are compared. ``sections`` is None for every
+    section, one name, or a list of names (case-insensitive;
+    an unknown name matches nothing). The reply carries
+    ``info`` (the Redis text form) plus ``sections`` (the
+    same fields structured). Bad arguments are answered
+    locally and never go on the wire."""
+    error, normalized = _validate_info_args(sections)
+    if error is not None:
+        return error
+    msg: dict = {"type": "client", "op": "info"}
+    if normalized is not None:
+        msg["sections"] = normalized
+    return request(node_addr, msg, timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13295,6 +13360,16 @@ def main(argv: list[str] | None = None) -> int:
                            metavar="timeout",
                            help="milliseconds to wait "
                                 "(0 = server cap)")
+    p_info = sub.add_parser(
+        "info",
+        help="print a Redis-shaped INFO reply about the "
+             "--node itself (server, replication, "
+             "persistence, keyspace, cluster sections); "
+             "node-local, so a follower reports itself "
+             "instead of redirecting; name sections to "
+             "print only those")
+    p_info.add_argument("sections", nargs="*",
+                        help="sections to print (default: all)")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -14524,6 +14599,9 @@ def main(argv: list[str] | None = None) -> int:
             msg["numlocal"] = args.numlocal
         msg["numreplicas"] = args.numreplicas
         msg["timeout_ms"] = args.timeout_ms
+    elif op == "info":
+        if args.sections:
+            msg["sections"] = args.sections
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -15303,6 +15381,10 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("wait"))
         elif op == "waitaof":
             print(json.dumps(resp.get("waitaof")))
+        elif op == "info":
+            # The Redis text form, CRLF and all, minus the
+            # trailing blank line print would double.
+            print((resp.get("info") or "").rstrip("\r\n"))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

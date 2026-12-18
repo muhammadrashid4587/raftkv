@@ -698,6 +698,11 @@ class RaftNode:
         # WALL_TTL_SWEEP_INTERVAL, so a quiet cluster still retires
         # them promptly without scanning on every tick.
         self._last_wall_sweep = 0.0
+        # When start() last brought this node up (monotonic
+        # seconds), for INFO's uptime_in_seconds; None until
+        # then, and a restart of the process resets it, like
+        # Redis's uptime.
+        self._started_at: float | None = None
 
         self._load_persistent_state()
 
@@ -1522,6 +1527,7 @@ class RaftNode:
             if self._running:
                 return
             self._running = True
+            self._started_at = time.monotonic()
             # Record our own address in the config so the other members
             # learn it from the log/snapshot, and so a restart on the
             # same port keeps a config that names us correctly.
@@ -3557,6 +3563,141 @@ class RaftNode:
                 # cap also re-checks leadership.
                 self.commit_cond.wait(min(remaining, 0.05))
 
+    # INFO sections, in reply order. A subset of Redis's: the
+    # ones this store can fill with real numbers. There is no
+    # clients/memory/cpu/stats section because nothing here
+    # tracks those honestly yet, and an invented number in an
+    # INFO reply is worse than a missing section.
+    INFO_SECTIONS = ("server", "replication", "persistence",
+                     "keyspace", "cluster")
+
+    def _on_info(self, msg: dict) -> dict:
+        """Serve INFO (v0.156.0): a Redis-shaped server/cluster
+        info reply over this node's own state — the status
+        RPC's fields, sectioned and named the way Redis names
+        them. Node-local by design, like Redis: any node
+        answers for itself and never redirects, so a follower
+        reports ``role:slave`` and its own commit index, which
+        is exactly what an operator comparing replicas wants;
+        even a removed node answers, with ``removed:1`` in the
+        cluster section. ``sections`` optionally names the
+        sections wanted (case-insensitive; ``all`` / ``default``
+        mean every section, as in Redis); an unknown name
+        matches nothing, so INFO of only unknown sections
+        answers empty, also as in Redis. The reply carries
+        ``info`` — the Redis text form (``# Server`` headers,
+        ``key:value`` lines, CRLF) — plus ``sections``, the
+        same fields structured, so a program never has to
+        parse the text. Nothing is appended and no leadership
+        is confirmed: INFO is a local snapshot, it can lag
+        the leader, and it is not a pipeline op (the pipeline
+        carries writes only)."""
+        sections = msg.get("sections")
+        if sections is not None and (
+                not isinstance(sections, list)
+                or not all(isinstance(s, str) for s in sections)):
+            return {"type": "client_response", "status": "error",
+                    "error": "info sections must be a list of "
+                             "section names"}
+        if not sections or any(s.lower() in ("all", "default")
+                                for s in sections):
+            wanted = list(self.INFO_SECTIONS)
+        else:
+            named = {s.lower() for s in sections}
+            wanted = [s for s in self.INFO_SECTIONS
+                      if s in named]
+        from . import __version__
+        with self.lock:
+            # Keyspace counts what a read would see: purge
+            # wall-expired keys first, like the read path.
+            self._purge_wall_expired()
+            last_index = self._last_log_index()
+            is_leader = self.role == "leader"
+            leader_addr = (self.config.get(self.leader_id)
+                           if self.leader_id else None)
+            group_commit = self._group_commit_status()
+            membership = self._membership_status()
+            expires = (len(self.sm.expiries())
+                       + len(self.sm.wall_expiries()))
+            fields: dict[str, dict] = {
+                "server": {
+                    "raftkv_version": __version__,
+                    "node_id": self.id,
+                    "raft_role": self.role,
+                    "tcp_port": (self._self_addr[1]
+                                 if self._self_addr else 0),
+                    "process_id": os.getpid(),
+                    "uptime_in_seconds": (
+                        int(time.monotonic() - self._started_at)
+                        if self._started_at is not None else 0),
+                },
+                "replication": {
+                    # Redis's spelling: the leader is the master.
+                    "role": "master" if is_leader else "slave",
+                    "connected_slaves": (len(self.peers)
+                                         if is_leader else 0),
+                    "leader_id": self.leader_id or "",
+                    "current_term": self.current_term,
+                    "commit_index": self.commit_index,
+                    "last_applied": self.last_applied,
+                    "last_log_index": last_index,
+                },
+                "persistence": {
+                    # log.jsonl is always fsynced (see WAITAOF),
+                    # so the AOF is always on.
+                    "aof_enabled": 1,
+                    "durable_index": self._durable_index,
+                    "log_length": len(self.log),
+                    "snapshot_index": self.snapshot_index,
+                    "snapshot_term": self.snapshot_term,
+                    "group_commit_batches":
+                        group_commit["batches"],
+                    "group_commit_entries":
+                        group_commit["entries"],
+                    "group_commit_fsyncs":
+                        group_commit["fsyncs"],
+                    "group_commit_largest_batch":
+                        group_commit["largest_batch"],
+                },
+                "keyspace": {
+                    "db0": f"keys={len(self.sm)},"
+                           f"expires={expires}",
+                },
+                "cluster": {
+                    "cluster_enabled": 1,
+                    "cluster_size": len(self.config),
+                    "learners": len(self.learners),
+                    "membership_phase": membership["phase"],
+                    "removed": 1 if self._is_removed() else 0,
+                },
+            }
+            if not is_leader and leader_addr:
+                fields["replication"]["master_host"] = \
+                    leader_addr[0]
+                fields["replication"]["master_port"] = \
+                    leader_addr[1]
+            if is_leader:
+                # One slaveN line per peer, Redis-shaped, with
+                # match_index as the acknowledgement and lag in
+                # log entries behind the leader's log end.
+                for i, peer in enumerate(sorted(self.peers)):
+                    match = self.match_index.get(peer, 0)
+                    fields["replication"][f"slave{i}"] = (
+                        f"id={peer},match_index={match},"
+                        f"lag={last_index - match}")
+            chosen = {name: fields[name] for name in wanted}
+            lines: list[str] = []
+            for name in wanted:
+                lines.append(f"# {name.capitalize()}")
+                lines.extend(f"{k}:{v}" for k, v
+                             in fields[name].items())
+                lines.append("")
+            return {"type": "client_response", "status": "ok",
+                    "info": "\r\n".join(lines),
+                    "sections": chosen,
+                    "node_id": self.id, "role": self.role,
+                    "term": self.current_term}
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -3961,6 +4102,10 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
+        if op == "info":
+            # Node-local introspection: no redirect, and a
+            # removed node still answers for itself.
+            return self._on_info(msg)
         if op in ("wait", "waitaof"):
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
