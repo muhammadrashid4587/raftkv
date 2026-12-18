@@ -1720,7 +1720,7 @@ class KVStore:
         too — the ordered result lands there as a list, any
         deadline it had cleared, and an empty result deletes
         the destination outright, deadline and all. A
-        ``setex`` carries an absolute wall-clock deadline
+        ``setex`` / ``psetex`` carries an absolute wall-clock deadline
         (``wall_deadline``, fixed by the leader before the entry
         was logged) instead of a log distance: it is recorded
         the same way, purged by the wall-clock path (see
@@ -1860,8 +1860,9 @@ class KVStore:
             if get:
                 result["old_value"] = old
             return result
-        elif op == "setex":
-            # Set a key with a wall-clock TTL, Redis SETEX: the
+        elif op in ("setex", "psetex"):
+            # Set a key with a wall-clock TTL, Redis SETEX /
+            # PSETEX (v0.147.0, the millisecond form): the
             # value is written like a ``set``, and the key dies
             # when the wall clock reaches ``wall_deadline`` — an
             # absolute Unix time, fixed once by the leader when
@@ -1880,7 +1881,7 @@ class KVStore:
             deadline = command.get("wall_deadline")
             if deadline is None:
                 raise ValueError(
-                    "setex needs a wall_deadline computed by the "
+                    f"{op} needs a wall_deadline computed by the "
                     "leader before the entry was logged")
             if key not in self._data:
                 bisect.insort(self._keys, key)

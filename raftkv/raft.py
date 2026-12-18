@@ -103,9 +103,10 @@ TTL_MAX_ENTRIES = 1_000_000
 # only rejects nonsense, never a real use. The same scale as the
 # log-entry TTL cap, for the same reason.
 WALL_TTL_MAX_SECONDS = 1_000_000
-# Largest wall-clock TTL a ``set`` may carry with PX, in
-# milliseconds: the same 1,000,000-second span as the seconds cap,
-# so EX and PX reject the same nonsense at the same horizon.
+# Largest wall-clock TTL a ``set`` may carry with PX (or a
+# ``psetex`` / ``pexpire`` may carry), in milliseconds: the same
+# 1,000,000-second span as the seconds cap, so EX and PX reject
+# the same nonsense at the same horizon.
 WALL_TTL_MAX_MS = 1_000_000_000
 # How often the background sweep checks for wall-clock deadlines
 # that have passed: a key dies at most this long after its
@@ -1747,9 +1748,9 @@ class RaftNode:
                                           entry["command"]["value"],
                                           "set",
                                           index=self.last_applied)
-                elif op == "setex":
-                    # A setex writes like a set, so it fires like
-                    # one, with the value it wrote.
+                elif op in ("setex", "psetex"):
+                    # A setex / psetex writes like a set, so it
+                    # fires like one, with the value it wrote.
                     self.watch.notify(entry["command"]["key"],
                                       entry["command"]["value"], "set",
                                       index=self.last_applied)
@@ -4008,7 +4009,7 @@ class RaftNode:
                       "xclaim", "xautoclaim",
                       "xgroup_setid", "xgroup_destroy",
                       "xgroup_delconsumer", "xgroup_createconsumer",
-                      "setex") \
+                      "setex", "psetex") \
                 or (key is None and op not in ("xreadgroup_multi",
                                         "zmpop", "bzmpop",
                                         "bzpopmin", "bzpopmax")):
@@ -4050,7 +4051,7 @@ class RaftNode:
                              "xgroup_setid/xgroup_destroy/"
                              "xgroup_delconsumer/"
                              "xgroup_createconsumer/"
-                             "setex "
+                             "setex/psetex "
                              "with a key"}
         if self._is_removed():
             return {"type": "client_response", "status": "error",
@@ -5745,7 +5746,7 @@ class RaftNode:
         xreadgroup_multi_block_ms: int | None = None
         bzpop_timeout_s: float | None = None
         if op in ("set", "setnx", "getset", "append", "setrange",
-                  "setex"):
+                  "setex", "psetex"):
             command["value"] = msg.get("value")
         if op == "setnx":
             # Set-if-not-exists: the value is required, like a
@@ -7531,6 +7532,36 @@ class RaftNode:
                                  f"{WALL_TTL_MAX_SECONDS}"}
             command["seconds"] = seconds
             command["wall_deadline"] = time.time() + seconds
+        if op == "psetex":
+            # Set a key with a wall-clock TTL in milliseconds,
+            # Redis PSETEX (v0.147.0): the millisecond analogue
+            # of ``setex``, for a caller who wants a sub-second
+            # (or precisely counted) duration — the value is
+            # required, like a set's, and ``milliseconds`` must
+            # be an integer from 1 to WALL_TTL_MAX_MS, the same
+            # cap SET ... PX and ``pexpire`` carry (the same
+            # 1,000,000-second span as setex). The absolute
+            # deadline is fixed here, on the leader, before the
+            # command is ever logged — time.time() +
+            # milliseconds / 1000, stored in the command
+            # itself, exactly like a setex — so every replica
+            # applies the same deadline and a replay or a
+            # snapshot restores it exactly; a follower fixing
+            # it at apply time would read its own clock and
+            # disagree. A positive count can never already be
+            # past, so there is no delete_now path here.
+            if msg.get("value") is None:
+                return {"type": "client_response", "status": "error",
+                        "error": "psetex requires value"}
+            ms = msg.get("milliseconds")
+            if (not isinstance(ms, int) or isinstance(ms, bool)
+                    or ms < 1 or ms > WALL_TTL_MAX_MS):
+                return {"type": "client_response", "status": "error",
+                        "error": "psetex milliseconds must be an "
+                                 "integer between 1 and "
+                                 f"{WALL_TTL_MAX_MS}"}
+            command["milliseconds"] = ms
+            command["wall_deadline"] = time.time() + ms / 1000.0
         if op == "pexpire":
             # Set a relative wall-clock deadline on an existing
             # key, Redis PEXPIRE (v0.146.0): the key dies

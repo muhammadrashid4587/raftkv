@@ -548,6 +548,35 @@ logic and the failure handling, not the key-value API on top.
   too, flags included. The honest limit is the same clock
   as `setex`: the deadline is identical on every node, but
   each node enforces it against its own clock.
+- **Millisecond wall-clock set** — since v0.147.0 `psetex key
+  value milliseconds` (`Session.psetex(k, v, ms)`,
+  `client.psetex(addr, k, v, ms)`, `psetex key value
+  milliseconds` on the CLI) writes the key with a wall-clock
+  TTL counted in milliseconds — Redis PSETEX, the
+  millisecond analogue of `setex` for a sub-second or
+  precisely counted duration (argument order follows this
+  repo's `setex key value seconds`). The leader fixes the
+  absolute deadline at log time — its clock plus the count,
+  like a `pexpire` — so every replica applies the same
+  deadline, it rides snapshots like any other, and a dedup
+  retry returns the first attempt's result instead of
+  re-fixing a later deadline. Like a plain `set` it is a
+  fresh life for the key: any deadline it had, log-entry or
+  wall-clock, is replaced, so a key holds at most one kind
+  of TTL, and the write fires a `set` watch event. It
+  answers like a `setex` — the plain write response, with
+  the deadline read back through `ttl` / `pttl`.
+  Milliseconds must be an integer from 1 to 1,000,000,000,
+  the cap SET ... PX carries, and a value is required; a
+  bad request is a client error and appends no log entry,
+  and a positive count is never already past, so there is
+  no delete-outright path. It rides the same write path as
+  a `setex` — group-commit batching, dedup, the response's
+  log index advancing a session's watermark — and `{"op":
+  "psetex", "key": k, "value": v, "milliseconds": n}` is a
+  pipeline op too. The honest limit is the same clock as
+  `setex`: the deadline is identical on every node, but
+  each node enforces it against its own clock.
 - **SET NX / XX / KEEPTTL** — since v0.50.0 `set key value
   [--nx | --xx] [--keepttl]` (`Session.set(k, v, nx=True, ...)`,
   `set key value --nx` on the CLI) carries Redis's SET options:
@@ -7565,3 +7594,35 @@ entries left in `log.jsonl` are dropped by their index on reload.
   roadmap item grounded in this project's purpose, proposed
   by the next run — candidate: PSETEX, the relative
   wall-clock millisecond set, leader-fixed like `setex`.
+  Since v0.147.0 PSETEX is here: `psetex key value
+  milliseconds` (`Session.psetex(key, value, ms)`,
+  `client.psetex(addr, key, value, ms)`, `psetex` on the CLI
+  printing OK) writes a key that dies a relative count of
+  wall-clock milliseconds after the leader logs the entry —
+  Redis PSETEX, the millisecond analogue of `setex`
+  (argument order follows this repo's `setex key value
+  seconds`). The leader fixes the absolute deadline at log
+  time (its clock plus the count, like a `pexpire`), so
+  every replica applies the same deadline and a dedup retry
+  returns the first attempt's index with its deadline
+  unchanged; any deadline the key had is replaced, the
+  write fires a `set` watch event, and the count is capped
+  at 1..1,000,000,000, the SET ... PX cap, a bad count or a
+  missing value appending nothing. `tests/test_psetex.py`
+  proves it: store-level deadline recording with the log
+  kind dropped, no leader-fixed deadline raising, and the
+  wall purge taking the key at the deadline; and cluster
+  answers for the leader-fixed deadline read back through
+  `ttl` / `pttl`, a short count actually killing the key,
+  the `set` watch event, bad counts and a missing value
+  appending nothing, session and pipeline forms with
+  malformed ops refused in position, the module form
+  through a follower redirect, the dedup retry's identical
+  index and deadline, and CLI end to end. The honest limit
+  is the same clock as `setex`: the deadline is identical
+  on every node, but each node enforces it against its own
+  clock. The roadmap is exhausted again, so the next real
+  thing is a new roadmap item grounded in this project's
+  purpose, proposed by the next run — candidate: MSETNX,
+  the atomic multi-key set-if-none-exist, decided at apply
+  time like a CAS.

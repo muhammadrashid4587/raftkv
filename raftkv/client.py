@@ -342,6 +342,30 @@ class Session:
                             "key": key, "value": value,
                             "seconds": seconds})
 
+    def psetex(self, key: str, value: str,
+               milliseconds: int) -> dict:
+        """Write one key with a wall-clock TTL in milliseconds,
+        Redis PSETEX (v0.147.0): the key dies ``milliseconds``
+        wall-clock milliseconds after the leader logs the
+        entry — an absolute deadline fixed by the leader at
+        log time, so every replica applies the same deadline.
+        The millisecond analogue of ``setex``, for a sub-second
+        or precisely counted duration; the same opt-in clock
+        caveat applies (two nodes may disagree briefly about
+        whether the key is alive). Like ``set`` it is a fresh
+        life for the key: any deadline it had (log or
+        wall-clock) is dropped. ``milliseconds`` must be an
+        integer from 1 to 1,000,000,000, the cap SET ... PX
+        carries; a bad value is a client error and appends no
+        log entry. A write like ``setex``: it appends a log
+        entry, carries a session request id (a retry returns
+        the first attempt's result instead of re-fixing a
+        later deadline), and advances the write watermark
+        from the reply's index."""
+        return self._write({"type": "client", "op": "psetex",
+                            "key": key, "value": value,
+                            "milliseconds": milliseconds})
+
     def expire(self, key: str, entries: int, nx: bool = False,
                xx: bool = False, gt: bool = False,
                lt: bool = False) -> dict:
@@ -591,6 +615,7 @@ class Session:
             {"op": "pfadd", "key": k, "elements": [e1, e2, ...]}
             {"op": "hset", "key": k, "pairs": [[f1, v1], [f2, v2]]}
             {"op": "setex", "key": k, "value": v, "seconds": n}
+            {"op": "psetex", "key": k, "value": v, "milliseconds": n}
             {"op": "expireat", "key": k, "timestamp": t}
             {"op": "expireat", "key": k, "timestamp": t, "gt": True}
             {"op": "pexpireat", "key": k, "timestamp_ms": t}
@@ -5407,7 +5432,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     string key and
     value plus an integer ``seconds`` from 1 to 1000000 — the
     wall-clock TTL, whose absolute deadline the leader fixes at
-    log time — ``expireat`` a string key and a positive integer
+    log time — ``psetex`` a string key and value plus an integer
+    ``milliseconds`` from 1 to 1000000000, the same TTL counted
+    in milliseconds, ``expireat`` a string key and a positive integer
     ``timestamp`` (Unix seconds), ``pexpireat`` a string key and
     a positive integer ``timestamp_ms`` (Unix milliseconds),
     ``pexpire`` a string key and an integer ``milliseconds``
@@ -5473,7 +5500,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
                     "zpopmax", "zmpop", "zunionstore", "zinterstore",
                     "zrangestore", "zdiffstore",
-                    "setex",
+                    "setex", "psetex",
                     "expireat",
                     "pexpireat", "pexpire", "persist"):
         return None, {"type": "client_response", "status": "error",
@@ -5491,7 +5518,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_createconsumer, hset, "
                                "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
-                               "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, "
+                               "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, psetex, expireat, "
                                "pexpireat, pexpire, or persist"}
     key = op.get("key")
     if name != "zmpop" and not isinstance(key, str):
@@ -5503,7 +5530,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     if name != "zmpop":
         msg["key"] = key
     if name in ("set", "cas", "setnx", "getset", "append", "setrange",
-                "setex"):
+                "setex", "psetex"):
         value = op.get("value")
         if not isinstance(value, str):
             return None, {"type": "client_response", "status": "error",
@@ -6930,6 +6957,21 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline setex seconds must be "
                                    "an integer between 1 and 1000000"}
         msg["seconds"] = seconds
+    if name == "psetex":
+        # ``milliseconds`` rides along with a pipelined psetex,
+        # validated here so a malformed one never goes on the
+        # wire: an integer number of wall-clock milliseconds,
+        # 1..1,000,000,000 — the same bounds the server
+        # enforces.
+        ms = op.get("milliseconds")
+        if (not isinstance(ms, int) or isinstance(ms, bool)
+                or ms < 1 or ms > 1_000_000_000):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline psetex milliseconds "
+                                   "must be an integer between "
+                                   "1 and 1000000000"}
+        msg["milliseconds"] = ms
     if name == "expireat":
         # ``timestamp`` rides along with a pipelined expireat,
         # validated here so a malformed one never goes on the
@@ -7061,7 +7103,8 @@ def pipeline(node_addr: tuple[str, int], ops: list,
     One ``set`` / ``del`` / ``cas`` / ``incr`` / ``setnx`` /
     ``getset`` / ``append`` / ``getdel`` / ``rename`` / ``renamenx`` /
     ``copy`` / ``getex`` / ``setrange`` /
-    ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``expireat`` /
+    ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``psetex`` /
+    ``expireat`` /
     ``pexpireat`` / ``pexpire`` / ``persist``
     op per
     dict (see
@@ -7302,6 +7345,26 @@ def setex(node_addr: tuple[str, int], key: str, value: str,
     return request(node_addr, {"type": "client", "op": "setex",
                                "key": key, "value": value,
                                "seconds": seconds}, timeout=timeout)
+
+
+def psetex(node_addr: tuple[str, int], key: str, value: str,
+           milliseconds: int, timeout: float = 12.0) -> dict:
+    """Write one key with a wall-clock TTL in milliseconds,
+    Redis PSETEX (v0.147.0), following leader redirects like
+    ``request``.
+
+    One request appends the psetex entry, so the deadline is
+    the leader's wall clock at log time + ``milliseconds`` —
+    an absolute Unix time every replica applies, so the key
+    dies everywhere at the same wall-clock moment (up to clock
+    skew between nodes). The reply is the plain write response
+    (``status`` ``ok`` with the entry's index and term), like
+    ``setex``; read the deadline back through ``ttl`` /
+    ``pttl``."""
+    return request(node_addr, {"type": "client", "op": "psetex",
+                               "key": key, "value": value,
+                               "milliseconds": milliseconds},
+                   timeout=timeout)
 
 
 def expireat(node_addr: tuple[str, int], key: str, timestamp: int,
@@ -11150,6 +11213,27 @@ def main(argv: list[str] | None = None) -> int:
     p_setex.add_argument("--request-id", default=None,
                          help="id of this write within the client "
                               "session")
+    p_psetex = sub.add_parser(
+        "psetex",
+        help="set a key with a wall-clock TTL in milliseconds, "
+             "Redis PSETEX: prints OK; the key dies "
+             "MILLISECONDS wall-clock milliseconds after the "
+             "leader logs the entry, at the same absolute "
+             "deadline on every replica (up to clock skew)")
+    p_psetex.add_argument("key")
+    p_psetex.add_argument("value")
+    p_psetex.add_argument("milliseconds", type=int,
+                          help="wall-clock milliseconds until "
+                               "the key is purged "
+                               "(1-1000000000)")
+    p_psetex.add_argument("--client-id", default=None,
+                          help="session id for at-most-once writes: a "
+                               "retry with the same client id + request "
+                               "id returns the first attempt's result "
+                               "instead of writing twice")
+    p_psetex.add_argument("--request-id", default=None,
+                          help="id of this write within the client "
+                               "session")
     p_expireat = sub.add_parser(
         "expireat",
         help="set an absolute wall-clock deadline on an existing "
@@ -13445,7 +13529,7 @@ def main(argv: list[str] | None = None) -> int:
               "xinfo",
               "xgroup_setid", "xgroup_destroy", "xgroup_delconsumer",
               "xgroup_createconsumer",
-              "setex", "expireat",
+              "setex", "psetex", "expireat",
               "pexpireat", "pexpire", "persist"):
         msg["key"] = args.key
         if op == "object":
@@ -13533,6 +13617,9 @@ def main(argv: list[str] | None = None) -> int:
     if op == "setex":
         msg["value"] = args.value
         msg["seconds"] = args.seconds
+    if op == "psetex":
+        msg["value"] = args.value
+        msg["milliseconds"] = args.milliseconds
     if op == "expireat":
         msg["timestamp"] = args.timestamp
         for field in ("nx", "xx", "gt", "lt"):
@@ -14018,7 +14105,7 @@ def main(argv: list[str] | None = None) -> int:
               "bzpopmin", "bzpopmax",
               "zunionstore", "zinterstore",
               "zrangestore", "zdiffstore",
-              "setex",
+              "setex", "psetex",
               "expireat",
               "pexpireat", "pexpire", "persist", "xadd", "xtrim", "xdel", "xgroup_create",
               "xreadgroup", "xreadgroup_multi", "xack", "xclaim",
