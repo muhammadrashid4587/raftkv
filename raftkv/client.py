@@ -574,6 +574,31 @@ class Session:
             msg["ttl_entries"] = ttl_entries
         return self._write(msg)
 
+    def msetnx(self, pairs: list) -> dict:
+        """Set many keys only if none of them exists, Redis
+        MSETNX (v0.148.0): the whole batch appends as a single
+        log entry, and at that entry's position either every
+        pair is set (reply ``msetnx`` 1) or — if even one
+        named key already exists — nothing is written at all
+        (``msetnx`` 0). The outcome is decided at apply time,
+        like a CAS, so two concurrent batches naming a common
+        key race in log order and exactly one wins; a
+        duplicate key inside one call does not block its own
+        batch and keeps its last value, as in Redis. It
+        carries a session request id like ``mset`` — a retry
+        returns the first attempt's 1 or 0 instead of
+        re-deciding against keys the first attempt created —
+        and the response's index advances the write watermark.
+        No TTL, as in Redis. An empty batch is a client error
+        — the server rejects it — so this returns the error
+        response instead of sending it."""
+        if not pairs:
+            return {"type": "client_response", "status": "error",
+                    "error": "msetnx takes a list of 1-1000 "
+                             "[key, value] pairs"}
+        return self._write({"type": "client", "op": "msetnx",
+                            "pairs": [[k, v] for k, v in pairs]})
+
     def pipeline(self, ops: list, depth: int = 50,
                  timeout: float = 12.0) -> list[dict]:
         """Send many writes pipelined over one connection.
@@ -594,6 +619,7 @@ class Session:
             {"op": "incr", "key": k, "by": n}
             {"op": "incrbyfloat", "key": k, "by": x}
             {"op": "setnx", "key": k, "value": v}
+            {"op": "msetnx", "pairs": [[k1, v1], [k2, v2]]}
             {"op": "getset", "key": k, "value": v}
             {"op": "append", "key": k, "value": v}
             {"op": "getdel", "key": k}
@@ -646,7 +672,8 @@ class Session:
         and pays its own fsync, so the batch is not atomic — a
         failure part-way leaves the earlier ops applied — and a
         batch of pure sets is cheaper as one ``mset`` (one entry,
-        one fsync, atomic). Pipelining removes the client's
+        one fsync, atomic), and an all-or-nothing conditional
+        batch is one ``msetnx`` entry. Pipelining removes the client's
         round-trip wait between writes, not the server's per-entry
         fsync: on localhost that wait is ~0.2ms against an ~8-9ms
         commit, so expect a modest gain here and a bigger one over
@@ -5361,7 +5388,10 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``cas`` a string key, expected, and value, ``incr`` a string
     key and an integer ``by`` (default 1), ``incrbyfloat`` a string
     key and a finite number ``by`` (default 1.0), ``setnx`` a string key
-    and value, ``getset`` a string key and value, ``append`` a
+    and value, ``msetnx`` a non-empty list of at most 1000
+    [key, value] string pairs (it names its keys in the pairs,
+    not one key, so it carries no ``key``), ``getset`` a string
+    key and value, ``append`` a
     string key and value, ``getdel`` a string key, ``rename`` /
     ``renamenx`` / ``copy`` a string key and a string ``newkey``
     different from it (``copy`` also an optional boolean
@@ -5481,7 +5511,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "the pipeline carries writes "
                                "only"}
     if name not in ("set", "del", "cas", "incr", "incrbyfloat",
-                    "setnx", "getset",
+                    "setnx", "msetnx", "getset",
                     "append", "getdel", "rename", "renamenx", "copy",
                     "sort", "restore",
                     "getex", "setrange", "setbit",
@@ -5505,7 +5535,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "pexpireat", "pexpire", "persist"):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be set, del, cas, "
-                               "incr, incrbyfloat, setnx, getset, append, "
+                               "incr, incrbyfloat, setnx, msetnx, getset, append, "
                                "getdel, rename, renamenx, copy, "
                                "sort (with store), restore, "
                                "getex, "
@@ -5521,14 +5551,41 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, psetex, expireat, "
                                "pexpireat, pexpire, or persist"}
     key = op.get("key")
-    if name != "zmpop" and not isinstance(key, str):
+    if name not in ("zmpop", "msetnx") \
+            and not isinstance(key, str):
         return None, {"type": "client_response", "status": "error",
                       "error": f"pipeline {name} needs a string key"}
-    # A zmpop names its candidate keys in "keys", not one key,
-    # so its message carries no "key" — every other op's does.
+    # A zmpop names its candidate keys in "keys" and an
+    # msetnx names its keys in "pairs", not one key, so
+    # their messages carry no "key" — every other op's does.
     msg: dict = {"type": "client", "op": name}
-    if name != "zmpop":
+    if name not in ("zmpop", "msetnx"):
         msg["key"] = key
+    if name == "msetnx":
+        # ``pairs`` rides along with a pipelined msetnx,
+        # validated here so a malformed one never goes on the
+        # wire: a list of 1-1000 [key, value] string pairs —
+        # the same bounds the server enforces. No TTL, as in
+        # Redis: a ttl_entries field is refused rather than
+        # silently dropped.
+        if op.get("ttl_entries") is not None:
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline msetnx takes no "
+                                   "ttl_entries"}
+        pairs = op.get("pairs")
+        if (not isinstance(pairs, list) or not pairs
+                or len(pairs) > 1000
+                or not all(isinstance(pr, (list, tuple))
+                           and len(pr) == 2
+                           and isinstance(pr[0], str)
+                           and isinstance(pr[1], str)
+                           for pr in pairs)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline msetnx takes a list "
+                                   "of 1-1000 [key, value] pairs"}
+        msg["pairs"] = [[k, v] for k, v in pairs]
     if name in ("set", "cas", "setnx", "getset", "append", "setrange",
                 "setex", "psetex"):
         value = op.get("value")
@@ -7101,6 +7158,7 @@ def pipeline(node_addr: tuple[str, int], ops: list,
     """Send many writes pipelined over one connection.
 
     One ``set`` / ``del`` / ``cas`` / ``incr`` / ``setnx`` /
+    ``msetnx`` /
     ``getset`` / ``append`` / ``getdel`` / ``rename`` / ``renamenx`` /
     ``copy`` / ``getex`` / ``setrange`` /
     ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``psetex`` /
@@ -10916,6 +10974,30 @@ def mset(node_addr: tuple[str, int], pairs: list,
     return request(node_addr, msg, timeout=timeout)
 
 
+def msetnx(node_addr: tuple[str, int], pairs: list,
+           timeout: float = 12.0) -> dict:
+    """Set many keys only if none exists, Redis MSETNX
+    (v0.148.0), following leader redirects like ``request``.
+
+    One request appends a single log entry carrying the whole
+    batch, and the outcome is decided at that entry's
+    position in the log: every pair is set and the reply
+    carries ``msetnx`` 1, or one named key already existed,
+    nothing was written, and it carries 0. A duplicate key
+    inside the batch does not block itself and keeps its
+    last value, as in Redis. No TTL. An empty batch never
+    goes on the wire and returns the server's error shape
+    instead."""
+    if not pairs:
+        return {"type": "client_response", "status": "error",
+                "error": "msetnx takes a list of 1-1000 [key, value] "
+                         "pairs"}
+    return request(node_addr,
+                   {"type": "client", "op": "msetnx",
+                    "pairs": [[k, v] for k, v in pairs]},
+                   timeout=timeout)
+
+
 def keys(node_addr: tuple[str, int], prefix: str = "",
          limit: int = 1000, start_after: str | None = None,
          timeout: float = 12.0) -> dict:
@@ -11090,6 +11172,23 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_mset.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_msetnx = sub.add_parser(
+        "msetnx",
+        help="set many keys only if none exists, Redis MSETNX: "
+             "msetnx k1 v1 k2 v2 ... appends one log entry and "
+             "prints 1 when every pair was set, 0 when one key "
+             "already existed and nothing was written")
+    p_msetnx.add_argument("pairs", nargs="+",
+                          help="alternating keys and values: "
+                               "k1 v1 k2 v2 ...")
+    p_msetnx.add_argument("--client-id", default=None,
+                          help="session id for at-most-once writes: a "
+                               "retry with the same client id + request "
+                               "id returns the first attempt's result "
+                               "instead of writing twice")
+    p_msetnx.add_argument("--request-id", default=None,
+                          help="id of this write within the client "
+                               "session")
     p_pipe = sub.add_parser(
         "pipeline",
         help="send many writes pipelined over one connection: "
@@ -13534,10 +13633,10 @@ def main(argv: list[str] | None = None) -> int:
         msg["key"] = args.key
         if op == "object":
             msg["sub"] = args.sub.upper()
-    elif op == "mset":
+    elif op in ("mset", "msetnx"):
         if len(args.pairs) % 2:
-            parser.error("mset takes alternating keys and values: "
-                         "k1 v1 k2 v2 ...")
+            parser.error(f"{op} takes alternating keys and "
+                         "values: k1 v1 k2 v2 ...")
         msg["pairs"] = [[args.pairs[i], args.pairs[i + 1]]
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
@@ -14092,7 +14191,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["increment"] = args.increment
     if op in ("zpopmin", "zpopmax"):
         msg["count"] = args.count
-    if op in ("set", "del", "cas", "mset", "expire", "incr",
+    if op in ("set", "del", "cas", "mset", "msetnx", "expire",
+              "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
               "copy", "sort", "restore", "getex", "setrange",
@@ -14177,6 +14277,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("value"))
         elif op == "setnx":
             print(resp.get("setnx"))
+        elif op == "msetnx":
+            print(resp.get("msetnx"))
         elif op == "getset":
             old = resp.get("old_value")
             print(old if old is not None else "(nil)")

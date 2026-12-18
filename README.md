@@ -280,6 +280,32 @@ logic and the failure handling, not the key-value API on top.
   without releasing leaves the key held; pair it with `expire`
   for a lease, or use it only where a permanent claim is what
   you want.
+- **Atomic multi-key set-if-none-exist** — since v0.148.0
+  `msetnx k1 v1 k2 v2 ...` (`Session.msetnx(pairs)`,
+  `client.msetnx(addr, pairs)`, `msetnx k1 v1 k2 v2 ...` on
+  the CLI) is Redis MSETNX: the whole batch appends as one
+  log entry, and at that entry's position either every pair
+  is set (answer 1) or — if even one named key already
+  exists — nothing is written at all (answer 0, existing
+  values and deadlines untouched, absent keys still
+  absent). The outcome is decided at apply time, like a
+  CAS, so two concurrent batches naming a common key race
+  in log order and exactly one wins, and a retry with the
+  same session id returns the first attempt's 1 or 0
+  instead of re-deciding against keys the first attempt
+  itself created. A duplicate key inside one call does not
+  block its own batch — the check runs before any write, as
+  in Redis — and keeps its last value, like an `mset`. A
+  winning batch fires one `set` watch event per pair at the
+  entry's index; a losing one fires nothing. It rides the
+  same write path as an `mset` — group-commit batching,
+  dedup, the response's log index advancing a session's
+  watermark — and `{"op": "msetnx", "pairs": [[k1, v1],
+  [k2, v2]]}` is a pipeline op too. The batch is capped at
+  1000 pairs like an `mset`, a malformed batch is a client
+  error appending nothing, and there is no TTL, as in
+  Redis — a `ttl_entries` field is refused rather than
+  silently ignored, unlike this repo's `mset` extension.
 - **Get-and-set** — since v0.42.0 `getset key value`
   (`Session.getset(k, v)`, `client.getset(addr, k, v)`, `getset key
   value` on the CLI) atomically sets the key and answers with the
@@ -7626,3 +7652,29 @@ entries left in `log.jsonl` are dropped by their index on reload.
   purpose, proposed by the next run — candidate: MSETNX,
   the atomic multi-key set-if-none-exist, decided at apply
   time like a CAS.
+  Since v0.148.0 MSETNX is here: `msetnx k1 v1 k2 v2 ...`
+  (`Session.msetnx(pairs)`, `client.msetnx(addr, pairs)`,
+  `msetnx` on the CLI printing 1 or 0) appends the whole
+  batch as one log entry and decides at apply time, like a
+  CAS: every pair is set and it answers 1, or one named key
+  already exists, nothing is written, and it answers 0. A
+  duplicate key inside one call does not block its own
+  batch (the check runs before any write, as in Redis) and
+  keeps its last value; a winning batch fires one `set`
+  watch event per pair, a losing one fires nothing; a dedup
+  retry returns the first attempt's result instead of
+  re-deciding against keys it created; and there is no TTL,
+  as in Redis — a `ttl_entries` field is refused rather
+  than silently ignored. `tests/test_msetnx.py` proves it:
+  store-level all-or-nothing with values, deadlines, and
+  the sorted index untouched on a loss, and duplicate keys
+  last-wins; and cluster answers for one-entry replication,
+  a blocked batch writing nothing on any node, malformed
+  batches and a TTL appending nothing, session and pipeline
+  forms with malformed ops refused in position, the module
+  form through a follower redirect, dedup retries of both a
+  winning and a losing batch, and CLI end to end. The
+  roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: LMPOP, the
+  multi-key list pop, decided at apply time like a CAS.

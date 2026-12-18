@@ -1595,8 +1595,9 @@ class KVStore:
         commands name keys in: ``key`` / ``newkey`` /
         ``destination`` (smove) / ``src`` (copy) / ``store``
         (sort ... STORE), the ``keys`` list (bitop and the
-        store forms), an mset's ``pairs`` (only an mset's —
-        an hset's pairs are fields, a zadd's members), and an
+        store forms), an mset's / msetnx's ``pairs`` (only
+        theirs — an hset's pairs are fields, a zadd's
+        members), and an
         xreadgroup_multi's ``streams`` pairs. A sort ...
         STORE also notes the BY/GET pattern target keys it
         actually looked up (``sort_accessed``, collected by
@@ -1621,7 +1622,7 @@ class KVStore:
         if isinstance(keys, list):
             candidates.extend(k for k in keys
                               if isinstance(k, str))
-        if command.get("op") == "mset":
+        if command.get("op") in ("mset", "msetnx"):
             pairs = command.get("pairs")
             if isinstance(pairs, list):
                 candidates.extend(
@@ -1729,7 +1730,7 @@ class KVStore:
 
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
-        "pexpireat", "pexpire", "persist", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
+        "pexpireat", "pexpire", "persist", "incr", "incrbyfloat", "setnx", "msetnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
@@ -1925,6 +1926,40 @@ class KVStore:
                 # kind of TTL.
                 self._wall_expiry.pop(key, None)
             return None
+        elif op == "msetnx":
+            # Atomic multi-key set-if-none-exist, Redis MSETNX
+            # (v0.148.0): every pair is set, or none is. The
+            # existence check for the whole batch runs here,
+            # at this exact point in the log, before any pair
+            # is written — so if even one named key already
+            # exists the batch answers ``msetnx`` 0 and writes
+            # nothing at all (existing values and deadlines
+            # untouched, absent keys still absent), and two
+            # concurrent msetnx batches naming a common key
+            # race in log order with exactly one winner, like
+            # a CAS. Checking first and writing second is also
+            # what makes a duplicate key inside one call behave
+            # like Redis: the duplicate is not yet written when
+            # it is checked, so it does not block its own
+            # batch — the pairs then apply in order and the
+            # last value for a repeated key wins, exactly as
+            # in an ``mset``. A winning batch's keys are fresh
+            # sets with no deadline, like a ``setnx`` (Redis
+            # MSETNX carries no TTL, unlike this repo's
+            # ``mset`` extension), and new keys join the
+            # sorted index per pair.
+            pairs = command["pairs"]
+            if any(key in self._data for key, _ in pairs):
+                return {"type": "client_response", "status": "ok",
+                        "msetnx": 0}
+            for key, value in pairs:
+                if key not in self._data:
+                    bisect.insort(self._keys, key)
+                self._data[key] = value
+                self._expiry.pop(key, None)
+                self._wall_expiry.pop(key, None)
+            return {"type": "client_response", "status": "ok",
+                    "msetnx": 1}
         elif op == "del":
             key = command["key"]
             if key in self._data:

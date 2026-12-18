@@ -1698,7 +1698,7 @@ class RaftNode:
                 pass
             else:
                 # The apply result matters for set, CAS, expire,
-                # expireat, pexpireat, pexpire, persist, incr, incrbyfloat, setnx,
+                # expireat, pexpireat, pexpire, persist, incr, incrbyfloat, setnx, msetnx,
                 # getset, append, getdel, rename, renamenx, copy, sort,
                 # setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
@@ -1759,6 +1759,15 @@ class RaftNode:
                     # entry's index: a watcher sees the batch as the
                     # sequence of sets it is, exactly like the
                     # individual writes it replaces.
+                    for key, value in entry["command"]["pairs"]:
+                        self.watch.notify(key, value, "set",
+                                          index=self.last_applied)
+                elif (op == "msetnx" and result is not None
+                        and result.get("msetnx") == 1):
+                    # A winning msetnx fires one event per pair,
+                    # in batch order at this entry's index, like
+                    # an mset; a losing one wrote nothing, so it
+                    # fires nothing, like a failed setnx.
                     for key, value in entry["command"]["pairs"]:
                         self.watch.notify(key, value, "set",
                                           index=self.last_applied)
@@ -2594,7 +2603,8 @@ class RaftNode:
                                       index=self.last_applied)
                 if (op in ("set", "cas", "expire", "expireat",
                            "pexpireat", "pexpire", "persist",
-                           "incr", "incrbyfloat", "setnx", "getset",
+                           "incr", "incrbyfloat", "setnx", "msetnx",
+                           "getset",
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
                            "setbit", "bitop", "pfadd", "hset", "hdel",
@@ -2627,7 +2637,8 @@ class RaftNode:
                     # without a session id has no dedup key, so it
                     # always records: its waiter is identified by
                     # index alone. Set, CAS, expire, expireat, pexpireat, pexpire, persist,
-                    # incr, incrbyfloat, setnx, getset, append,
+                    # incr, incrbyfloat, setnx, msetnx, getset,
+                    # append,
                     # getdel, rename, renamenx, copy, sort, setrange, getex,
                     # setbit, bitop, pfadd, hset, and
                     # geoadd, xadd, xtrim, xdel, xgroup_create,
@@ -2674,6 +2685,7 @@ class RaftNode:
         the write happened (a set that lost on NX / XX answers 0);
         for CAS, expire, expireat,
         pexpireat, pexpire, persist, incr, incrbyfloat, setnx,
+        msetnx,
         getset, append, getdel, rename, renamenx, copy, sort, setrange,
         getex,
         setbit, bitop,
@@ -2684,7 +2696,8 @@ class RaftNode:
         pexpireat / pexpire; 1 or 0 for a persist; the new value, or
         not_an_integer
         / overflow for an incr; the new value, or not_a_float
-        / overflow for an incrbyfloat; 1 or 0 for a setnx; the old value
+        / overflow for an incrbyfloat; 1 or 0 for a setnx or
+        an msetnx; the old value
         for a getset; the new value and length, or wrongtype for
         an append; the old value and 1 or 0 for a getdel; 1, or
         no_such_key / same_key, for a rename; 1 or 0, or
@@ -3611,6 +3624,47 @@ class RaftNode:
                 command[field] = msg[field]
         return self._submit_write(command)
 
+    def _on_msetnx(self, msg: dict) -> dict:
+        """Serve an atomic multi-key set-if-none-exist, Redis
+        MSETNX (v0.148.0): many key/value pairs in one request,
+        appended as ONE log entry. Whether the batch writes is
+        decided at apply time, at that entry's position — if
+        any named key already exists there, nothing is written
+        and the reply carries ``msetnx`` 0; otherwise every
+        pair is set and it carries 1 — so the leader only
+        validates the shape here (the same 1-MAX_MSET_PAIRS
+        ``[key, value]`` string pairs an ``mset`` takes) and
+        never pre-checks existence against its own state,
+        which a concurrent write could invalidate before the
+        entry commits. It rides the same write path as
+        ``mset`` (group-commit batching, dedup by session id —
+        a retry returns the first attempt's 1 or 0 instead of
+        re-deciding against keys the first attempt itself
+        created — and the response's log index/term). Unlike
+        this repo's ``mset`` it carries no TTL, as in Redis:
+        a ``ttl_entries`` field is a client error rather than
+        silently ignored, so nobody believes the batch will
+        expire when it will not."""
+        pairs = msg.get("pairs")
+        if (not isinstance(pairs, list) or not pairs
+                or len(pairs) > MAX_MSET_PAIRS
+                or not all(isinstance(p, (list, tuple)) and len(p) == 2
+                           and isinstance(p[0], str)
+                           and isinstance(p[1], str) for p in pairs)):
+            return {"type": "client_response", "status": "error",
+                    "error": "msetnx takes a list of 1-"
+                             f"{MAX_MSET_PAIRS} [key, value] pairs"}
+        if msg.get("ttl_entries") is not None:
+            return {"type": "client_response", "status": "error",
+                    "error": "msetnx takes no ttl_entries "
+                             "(Redis MSETNX carries no TTL)"}
+        command: dict = {"op": "msetnx",
+                         "pairs": [[k, v] for k, v in pairs]}
+        for field in ("client_id", "request_id"):
+            if msg.get(field):
+                command[field] = msg[field]
+        return self._submit_write(command)
+
     def _on_keys(self, msg: dict) -> dict:
         """Serve a key enumeration: every key in the applied state
         machine, sorted, optionally restricted to a prefix and to
@@ -3709,10 +3763,12 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_keys(msg)
-        if op == "mset":
+        if op in ("mset", "msetnx"):
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
+            if op == "msetnx":
+                return self._on_msetnx(msg)
             return self._on_mset(msg)
         if op == "xread":
             # Read the entries appended to one or more streams
