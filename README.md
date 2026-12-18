@@ -8399,3 +8399,73 @@ entries left in `log.jsonl` are dropped by their index on reload.
   next run — candidate: BGREWRITEAOF, rewriting
   `log.jsonl` on demand to drop entries a snapshot
   already covers.
+  Since v0.163.0 BGREWRITEAOF is here: `bgrewriteaof`
+  (`Session.bgrewriteaof()`, `client.bgrewriteaof(addr)`,
+  `bgrewriteaof` on the CLI) is Redis's background AOF
+  rewrite, over the answering node's `log.jsonl` — a
+  background thread rewrites the file atomically from the
+  in-memory log, which holds only the entries after
+  `snapshot_index`, so entries a snapshot already covers
+  that still sit in the file are dropped from disk. That
+  state is real here: a crash between writing
+  `snapshot.json` and rewriting `log.jsonl` leaves covered
+  entries in the file, load drops them in memory, and
+  until now nothing dropped them from disk short of the
+  next compaction; legacy lines are normalized to the
+  current format on the way through. Node-local like
+  INFO, ROLE, PING / ECHO, TIME, LASTSAVE, BGSAVE, and
+  SAVE: any node rewrites its own `log.jsonl` and never
+  redirects, and even a removed or candidate node
+  answers, because each replica's file is its own —
+  BGREWRITEAOF on a follower says nothing about the
+  leader's log. The reply is Redis's `"Background append
+  only file rewriting started"` (plus the pre-rewrite
+  `snapshot_index`, `log_length`, `aof_current_size`,
+  `last_applied`, `durable_index`, `node_id`, `raft_role`,
+  `term`, `leader_id`, and `removed`) and returns before
+  the write lands; the thread takes the node lock and
+  rewrites whatever the log holds when it gets it, which
+  can include entries appended after the request arrived.
+  Completion is observed through INFO's persistence
+  section, which now carries `aof_rewrite_in_progress`,
+  `aof_last_bgrewrite_status` (`ok` / `err`, or `never`
+  before any explicit BGREWRITEAOF since start; internal
+  rewrites for truncation, compaction, and snapshot
+  install are not BGREWRITEAOFs and do not move it),
+  `aof_last_rewrite_time_sec`,
+  `aof_current_rewrite_time_sec` (-1 when none applies),
+  and `aof_current_size`, the bytes of `log.jsonl` on
+  disk. One at a time: a second BGREWRITEAOF while one
+  runs is an error and starts nothing, while a BGSAVE or
+  SAVE in flight serializes on the node lock instead of
+  erroring. A failed write leaves the previous
+  `log.jsonl` standing — the rewrite is an atomic replace
+  of a temp file — and reports `err` through INFO.
+  BGREWRITEAOF takes no arguments, as in Redis; an extra
+  field is a client error and rewrites nothing. Nothing
+  is appended, no leadership is confirmed, no watermark
+  moves, and it is not a pipeline op, since the pipeline
+  carries writes only. `tests/test_bgrewriteaof.py`
+  proves it: covered entries planted back in front of the
+  suffix dropping from disk with INFO's size agreeing and
+  coverage, LASTSAVE, and the BGSAVE fields unmoved, a
+  rewrite with no snapshot keeping every entry and
+  creating none, a follower rewriting only itself,
+  already-in-progress and argument errors, BGREWRITEAOF
+  succeeding while a BGSAVE is marked in flight,
+  unstarted and candidate nodes answering, a failed
+  write leaving the log standing before a retry lands,
+  and session, module (against a follower), pipeline
+  rejection, and CLI end to end. The honest limit is
+  what a rewrite can drop: only entries a snapshot
+  already covers. Unlike Redis's rewrite, which
+  synthesizes a minimal command stream from memory, the
+  Raft log suffix is the replication and recovery record,
+  so un-snapshotted entries stay however redundant they
+  look — BGSAVE / SAVE are how coverage advances, and
+  BGREWRITEAOF only reclaims the file space coverage
+  already freed. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: DBSIZE, Redis's key count for the answering
+  node's state machine.

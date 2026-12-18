@@ -597,6 +597,20 @@ class RaftNode:
         self._bgsave_started_at: float | None = None
         self._bgsave_last_duration: float | None = None
         self._bgsave_thread: threading.Thread | None = None
+        # Explicit BGREWRITEAOF state (v0.163.0), node-local
+        # like BGSAVE: whether a background log.jsonl rewrite
+        # thread is running on this node, and how the last
+        # explicit BGREWRITEAOF ended. Internal rewrites
+        # (truncation, compaction, snapshot install) do not
+        # touch these — they are not BGREWRITEAOFs, and INFO
+        # must not claim they were. In-memory only: a restart
+        # has no rewrite in flight and none to report.
+        self._aof_rewrite_in_progress = False
+        self._aof_rewrite_last_status: str | None = None  # ok | err
+        self._aof_rewrite_last_error: str | None = None
+        self._aof_rewrite_started_at: float | None = None
+        self._aof_rewrite_last_duration: float | None = None
+        self._aof_rewrite_thread: threading.Thread | None = None
         # Highest log index known fsynced on this node (the
         # snapshot file covers up to snapshot_index, log.jsonl
         # the rest): WAITAOF's local leg. Every append fsyncs
@@ -3692,6 +3706,30 @@ class RaftNode:
                     # log.jsonl is always fsynced (see WAITAOF),
                     # so the AOF is always on.
                     "aof_enabled": 1,
+                    # Explicit BGREWRITEAOF only (v0.163.0):
+                    # internal log rewrites are not
+                    # BGREWRITEAOFs. "never" / -1 mean no
+                    # explicit BGREWRITEAOF has run on this
+                    # node since it started.
+                    "aof_rewrite_in_progress":
+                        1 if self._aof_rewrite_in_progress else 0,
+                    "aof_last_bgrewrite_status":
+                        self._aof_rewrite_last_status or "never",
+                    "aof_last_rewrite_time_sec": (
+                        int(self._aof_rewrite_last_duration)
+                        if self._aof_rewrite_last_duration
+                        is not None else -1),
+                    "aof_current_rewrite_time_sec": (
+                        int(time.monotonic()
+                            - self._aof_rewrite_started_at)
+                        if self._aof_rewrite_in_progress
+                        and self._aof_rewrite_started_at
+                        is not None else -1),
+                    # Bytes of log.jsonl on disk right now
+                    # (0 before the first append creates it):
+                    # what a BGREWRITEAOF would shrink when
+                    # the file still holds covered entries.
+                    "aof_current_size": self._aof_current_size(),
                     "durable_index": self._durable_index,
                     "log_length": len(self.log),
                     "snapshot_index": self.snapshot_index,
@@ -4133,6 +4171,130 @@ class RaftNode:
                     "leader_id": self.leader_id or "",
                     "removed": self._is_removed()}
 
+    def _aof_current_size(self) -> int:
+        """Bytes of log.jsonl on disk, 0 if it does not exist
+        yet. Lock held by callers; a stat racing an append is
+        still an honest size the file had."""
+        try:
+            return self._log_path.stat().st_size
+        except OSError:
+            return 0
+
+    def _run_bgrewriteaof(self) -> None:
+        """Background body of BGREWRITEAOF: rewrite this
+        node's log.jsonl from the in-memory log, which holds
+        only entries after ``snapshot_index``. Takes the node
+        lock for the write, exactly like BGSAVE, so the file
+        is a consistent cut at whatever the log holds when
+        the thread gets the lock — that can include entries
+        appended after the BGREWRITEAOF request arrived, and
+        the reply's ``log_length`` says where things stood
+        when it started. A failure leaves the previous
+        log.jsonl standing (the rewrite is an atomic replace
+        of a temp file) and is reported through INFO's
+        ``aof_last_bgrewrite_status``."""
+        status, error = "ok", None
+        try:
+            with self.lock:
+                self._rewrite_log()
+        except Exception as exc:  # reported via INFO, not raised
+            status, error = "err", str(exc)
+        with self.lock:
+            self._aof_rewrite_in_progress = False
+            self._aof_rewrite_last_status = status
+            self._aof_rewrite_last_error = error
+            if self._aof_rewrite_started_at is not None:
+                self._aof_rewrite_last_duration = (
+                    time.monotonic()
+                    - self._aof_rewrite_started_at)
+            self._aof_rewrite_started_at = None
+            self._aof_rewrite_thread = None
+            self.commit_cond.notify_all()
+
+    def _on_bgrewriteaof(self, msg: dict) -> dict:
+        """Serve BGREWRITEAOF (v0.163.0): Redis's background
+        AOF rewrite, over this node's log.jsonl. A background
+        thread rewrites the file atomically from the
+        in-memory log — only the entries after
+        ``snapshot_index`` — so entries a snapshot already
+        covers that still sit in the file (a crash between
+        writing snapshot.json and rewriting log.jsonl leaves
+        exactly that, and load drops them in memory but not
+        from the file) are dropped from disk, and legacy
+        lines are normalized to the current format.
+        Node-local by design, like INFO, ROLE, PING / ECHO,
+        TIME, LASTSAVE, BGSAVE, and SAVE: any node rewrites
+        its own log.jsonl and never redirects, and even a
+        removed or candidate node answers, because each
+        replica's file is its own — BGREWRITEAOF on a
+        follower says nothing about the leader's log. The
+        reply is Redis's ``"Background append only file
+        rewriting started"`` plus the pre-rewrite
+        ``snapshot_index``, ``log_length``,
+        ``aof_current_size``, ``last_applied``,
+        ``durable_index``, ``node_id``, ``raft_role``,
+        ``term``, ``leader_id``, and ``removed``, and returns
+        before the write lands; completion is observed
+        through INFO's ``aof_rewrite_in_progress`` /
+        ``aof_last_bgrewrite_status`` / ``aof_current_size``.
+        One at a time: a second BGREWRITEAOF while one runs
+        is an error and starts nothing; a BGSAVE or SAVE in
+        flight is not an error — the writes serialize on the
+        node lock. This is not a snapshot: it does not move
+        ``snapshot_index`` or LASTSAVE, does not touch INFO's
+        BGSAVE fields, and cannot drop entries no snapshot
+        covers yet — unlike Redis's rewrite, which
+        synthesizes a minimal command stream from memory,
+        the Raft log suffix is the replication and recovery
+        record, so only covered entries ever leave the file
+        (BGSAVE / SAVE are how coverage advances). Nothing
+        is appended to the log, no leadership is confirmed,
+        and no watermark moves. BGREWRITEAOF takes no
+        arguments, as in Redis; an extra field is a client
+        error and rewrites nothing. Not a pipeline op: the
+        pipeline carries writes only."""
+        if set(msg) - {"type", "op"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "bgrewriteaof takes no arguments"}
+        with self.lock:
+            if self._aof_rewrite_in_progress:
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "Background append only file "
+                                 "rewriting already in progress",
+                        "node_id": self.id,
+                        "raft_role": self.role,
+                        "term": self.current_term,
+                        "leader_id": self.leader_id or "",
+                        "removed": self._is_removed()}
+            self._aof_rewrite_in_progress = True
+            self._aof_rewrite_started_at = time.monotonic()
+            thread = threading.Thread(
+                target=self._run_bgrewriteaof,
+                name=f"raft-bgrewriteaof-{self.id}",
+                daemon=True)
+            self._aof_rewrite_thread = thread
+            reply = {"type": "client_response", "status": "ok",
+                     "bgrewriteaof":
+                         "Background append only file "
+                         "rewriting started",
+                     "snapshot_index": self.snapshot_index,
+                     "log_length": len(self.log),
+                     "aof_current_size":
+                         self._aof_current_size(),
+                     "last_applied": self.last_applied,
+                     "durable_index": self._durable_index,
+                     "node_id": self.id,
+                     "raft_role": self.role,
+                     "term": self.current_term,
+                     "leader_id": self.leader_id or "",
+                     "removed": self._is_removed()}
+            # Started under the lock: the thread blocks on
+            # it until this reply is built, so log_length /
+            # aof_current_size are honestly pre-rewrite.
+            thread.start()
+            return reply
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -4538,7 +4700,8 @@ class RaftNode:
                   "promote_learner"):
             return self._on_membership_request(msg)
         if op in ("info", "role", "ping", "echo", "time",
-                  "lastsave", "bgsave", "save"):
+                  "lastsave", "bgsave", "save",
+                  "bgrewriteaof"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
             if op == "info":
@@ -4553,6 +4716,8 @@ class RaftNode:
                 return self._on_bgsave(msg)
             if op == "save":
                 return self._on_save(msg)
+            if op == "bgrewriteaof":
+                return self._on_bgrewriteaof(msg)
             return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():

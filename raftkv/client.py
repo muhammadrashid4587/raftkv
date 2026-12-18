@@ -3534,6 +3534,35 @@ class Session:
                        {"type": "client", "op": "save"},
                        pool=self._pooled)
 
+    def bgrewriteaof(self) -> dict:
+        """Ask the node this session was opened against to
+        rewrite its log.jsonl in the background, Redis
+        BGREWRITEAOF: the reply carries ``bgrewriteaof`` as
+        ``"Background append only file rewriting started"``
+        and returns before the write lands, plus the
+        pre-rewrite ``snapshot_index``, ``log_length``,
+        ``aof_current_size``, ``last_applied``,
+        ``durable_index``, ``node_id``, ``raft_role``,
+        ``term``, ``leader_id``, and ``removed``. The
+        rewrite drops entries a snapshot already covers
+        that still sit in the file; it is not a snapshot,
+        so ``snapshot_index`` and LASTSAVE do not move, and
+        entries no snapshot covers stay — BGSAVE / SAVE are
+        how coverage advances. Node-local, like ``bgsave``
+        / ``save``: a follower rewrites its own disk and
+        never redirects, so open a session per node to
+        rewrite each replica. A second BGREWRITEAOF while
+        one runs is an error and starts nothing. Observe
+        completion through INFO's
+        ``aof_rewrite_in_progress`` /
+        ``aof_last_bgrewrite_status`` / ``aof_current_size``.
+        Nothing is appended, no request id is spent, and
+        the watermarks do not move. Not a pipeline op: the
+        pipeline carries writes only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "bgrewriteaof"},
+                       pool=self._pooled)
+
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
               whereto: str = "LEFT") -> dict:
@@ -10345,6 +10374,27 @@ def save(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def bgrewriteaof(node_addr: tuple[str, int],
+                 timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` to rewrite its
+    log.jsonl in the background, Redis BGREWRITEAOF: the
+    reply carries ``bgrewriteaof`` as ``"Background append
+    only file rewriting started"`` and returns before the
+    write lands, plus the pre-rewrite ``snapshot_index``,
+    ``log_length``, ``aof_current_size``, ``last_applied``,
+    ``durable_index``, ``node_id``, ``raft_role``,
+    ``term``, ``leader_id``, and ``removed``. Node-local,
+    like ``bgsave`` / ``save``: a follower rewrites its own
+    disk instead of redirecting. A second BGREWRITEAOF
+    while one runs is an error. Observe completion through
+    INFO's ``aof_rewrite_in_progress`` /
+    ``aof_last_bgrewrite_status`` / ``aof_current_size``.
+    Not a snapshot: coverage and LASTSAVE do not move."""
+    return request(node_addr,
+                   {"type": "client", "op": "bgrewriteaof"},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13712,6 +13762,15 @@ def main(argv: list[str] | None = None) -> int:
              "once the snapshot has landed on that node; "
              "node-local, so a follower snapshots its own "
              "disk instead of redirecting")
+    sub.add_parser(
+        "bgrewriteaof",
+        help="rewrite the --node's log.jsonl in the "
+             "background, Redis BGREWRITEAOF: prints "
+             "Background append only file rewriting started "
+             "and returns before the write lands, dropping "
+             "entries a snapshot already covers; node-local, "
+             "so a follower rewrites its own disk instead of "
+             "redirecting")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -15742,6 +15801,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("bgsave"))
         elif op == "save":
             print(resp.get("save"))
+        elif op == "bgrewriteaof":
+            print(resp.get("bgrewriteaof"))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None
