@@ -584,6 +584,19 @@ class RaftNode:
         # fsynced log (see _durable_index) is the durability
         # story for writes after the snapshot, not this time.
         self._last_snapshot_at: int | None = None
+        # Explicit BGSAVE state (v0.161.0), node-local like
+        # LASTSAVE: whether a background snapshot thread is
+        # running on this node, and how the last explicit
+        # BGSAVE ended. Threshold compaction and installed
+        # snapshots do not touch these — they are not BGSAVEs,
+        # and INFO must not claim they were. In-memory only:
+        # a restart has no BGSAVE in flight and none to report.
+        self._bgsave_in_progress = False
+        self._bgsave_last_status: str | None = None  # ok | err
+        self._bgsave_last_error: str | None = None
+        self._bgsave_started_at: float | None = None
+        self._bgsave_last_duration: float | None = None
+        self._bgsave_thread: threading.Thread | None = None
         # Highest log index known fsynced on this node (the
         # snapshot file covers up to snapshot_index, log.jsonl
         # the rest): WAITAOF's local leg. Every append fsyncs
@@ -1039,9 +1052,19 @@ class RaftNode:
             return
         term = self._term_at(index)
         cut = index - self.snapshot_index
+        old_index, old_term = self.snapshot_index, self.snapshot_term
         self.snapshot_index = index
         self.snapshot_term = term
-        self._write_snapshot_file()
+        try:
+            self._write_snapshot_file()
+        except BaseException:
+            # The snapshot never landed: the in-memory index
+            # must not claim coverage the file does not have,
+            # or log indexes (snapshot_index + offset) would
+            # shift under the entries still in the log.
+            self.snapshot_index = old_index
+            self.snapshot_term = old_term
+            raise
         del self.log[:cut]
         self._rewrite_log()
 
@@ -3684,6 +3707,24 @@ class RaftNode:
                     # data at risk.
                     "rdb_changes_since_last_save":
                         self.last_applied - self.snapshot_index,
+                    # Explicit BGSAVE only (v0.161.0):
+                    # threshold compaction is not a BGSAVE.
+                    # "never" / -1 mean no explicit BGSAVE
+                    # has run on this node since it started.
+                    "rdb_bgsave_in_progress":
+                        1 if self._bgsave_in_progress else 0,
+                    "rdb_last_bgsave_status":
+                        self._bgsave_last_status or "never",
+                    "rdb_last_bgsave_time_sec": (
+                        int(self._bgsave_last_duration)
+                        if self._bgsave_last_duration is not None
+                        else -1),
+                    "rdb_current_bgsave_time_sec": (
+                        int(time.monotonic()
+                            - self._bgsave_started_at)
+                        if self._bgsave_in_progress
+                        and self._bgsave_started_at is not None
+                        else -1),
                     "group_commit_batches":
                         group_commit["batches"],
                     "group_commit_entries":
@@ -3907,6 +3948,103 @@ class RaftNode:
                     "term": self.current_term,
                     "leader_id": self.leader_id or "",
                     "removed": self._is_removed()}
+
+    def _run_bgsave(self) -> None:
+        """Background body of BGSAVE: compact this node's
+        applied state into snapshot.json. Takes the node lock
+        for the write, exactly like threshold compaction, so
+        the snapshot is a consistent cut at whatever
+        ``last_applied`` is when the thread gets the lock —
+        that can include writes applied after the BGSAVE
+        request arrived, and the reply's ``last_applied``
+        says where things stood when it started. A failure
+        leaves the previous snapshot and LASTSAVE standing
+        (see _take_snapshot's rollback) and is reported
+        through INFO's ``rdb_last_bgsave_status``."""
+        status, error = "ok", None
+        try:
+            with self.lock:
+                if self.last_applied > self.snapshot_index:
+                    self._take_snapshot(self.last_applied)
+                else:
+                    # Nothing new to compact, but Redis still
+                    # rewrites the RDB: rewrite snapshot.json
+                    # at the same index (the state machine
+                    # holds exactly that state), refreshing
+                    # LASTSAVE for a save that really landed.
+                    self._write_snapshot_file()
+        except Exception as exc:  # reported via INFO, not raised
+            status, error = "err", str(exc)
+        with self.lock:
+            self._bgsave_in_progress = False
+            self._bgsave_last_status = status
+            self._bgsave_last_error = error
+            if self._bgsave_started_at is not None:
+                self._bgsave_last_duration = (
+                    time.monotonic() - self._bgsave_started_at)
+            self._bgsave_started_at = None
+            self._bgsave_thread = None
+            self.commit_cond.notify_all()
+
+    def _on_bgsave(self, msg: dict) -> dict:
+        """Serve BGSAVE (v0.161.0): Redis's background snapshot,
+        forcing a snapshot compaction of this node's applied
+        state on demand instead of waiting for the threshold.
+        Node-local by design, like INFO, ROLE, PING / ECHO,
+        TIME, and LASTSAVE: any node snapshots its own
+        snapshot.json and never redirects, and even a removed
+        or candidate node answers — each replica compacts its
+        own disk, so BGSAVE on a follower says nothing about
+        the leader's snapshot. The reply is Redis's
+        ``"Background saving started"`` and returns before
+        the write lands; completion is observed through
+        LASTSAVE (the stamp moves only when the atomic
+        replace lands) and INFO's ``rdb_bgsave_in_progress``
+        / ``rdb_last_bgsave_status``. One at a time: a second
+        BGSAVE while one runs is Redis's error,
+        ``"Background save already in progress"``, and starts
+        nothing. BGSAVE takes no arguments here — Redis's
+        SCHEDULE form is not supported and is a client error,
+        not silently ignored. Nothing is appended to the log,
+        no leadership is confirmed, and no watermark moves:
+        this compacts entries already applied on this node,
+        it does not make uncommitted writes durable (the
+        fsynced log, see WAITAOF, is that story). Not a
+        pipeline op: the pipeline carries writes only."""
+        if set(msg) - {"type", "op"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "bgsave takes no arguments"}
+        with self.lock:
+            if self._bgsave_in_progress:
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "Background save already "
+                                 "in progress",
+                        "node_id": self.id,
+                        "raft_role": self.role,
+                        "term": self.current_term,
+                        "leader_id": self.leader_id or "",
+                        "removed": self._is_removed()}
+            self._bgsave_in_progress = True
+            self._bgsave_started_at = time.monotonic()
+            thread = threading.Thread(
+                target=self._run_bgsave,
+                name=f"raft-bgsave-{self.id}", daemon=True)
+            self._bgsave_thread = thread
+            reply = {"type": "client_response", "status": "ok",
+                     "bgsave": "Background saving started",
+                     "snapshot_index": self.snapshot_index,
+                     "last_applied": self.last_applied,
+                     "durable_index": self._durable_index,
+                     "node_id": self.id, "raft_role": self.role,
+                     "term": self.current_term,
+                     "leader_id": self.leader_id or "",
+                     "removed": self._is_removed()}
+            # Started under the lock: the thread blocks on it
+            # until this reply is built, so snapshot_index in
+            # the reply is honestly the pre-save coverage.
+            thread.start()
+            return reply
 
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
@@ -4313,7 +4451,7 @@ class RaftNode:
                   "promote_learner"):
             return self._on_membership_request(msg)
         if op in ("info", "role", "ping", "echo", "time",
-                  "lastsave"):
+                  "lastsave", "bgsave"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
             if op == "info":
@@ -4324,6 +4462,8 @@ class RaftNode:
                 return self._on_time(msg)
             if op == "lastsave":
                 return self._on_lastsave(msg)
+            if op == "bgsave":
+                return self._on_bgsave(msg)
             return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():

@@ -8284,3 +8284,61 @@ entries left in `log.jsonl` are dropped by their index on reload.
   thing is a new roadmap item grounded in this project's
   purpose, proposed by the next run — candidate: BGSAVE,
   forcing a snapshot compaction on demand.
+  Since v0.161.0 BGSAVE is here: `bgsave`
+  (`Session.bgsave()`, `client.bgsave(addr)`, `bgsave` on
+  the CLI) is Redis's background snapshot, forcing a
+  snapshot compaction of the answering node's applied
+  state on demand instead of waiting for the threshold.
+  Node-local like INFO, ROLE, PING / ECHO, TIME, and
+  LASTSAVE: any node snapshots its own `snapshot.json`
+  and never redirects, and even a removed or candidate
+  node answers, because each replica compacts its own
+  disk — BGSAVE on a follower says nothing about the
+  leader's snapshot. The reply is Redis's
+  `"Background saving started"` (plus the pre-save
+  `snapshot_index`, `last_applied`, `durable_index`,
+  `node_id`, `raft_role`, `term`, `leader_id`, and
+  `removed`) and returns before the write lands; a
+  background thread takes the node lock and compacts
+  whatever is applied when it gets it, which can include
+  writes applied after the request arrived. With nothing
+  new to compact it still rewrites `snapshot.json` at the
+  same index, like Redis rewriting the RDB. Completion
+  is observed through LASTSAVE — the stamp moves only
+  when the atomic replace lands — and INFO's persistence
+  section, which now carries `rdb_bgsave_in_progress`,
+  `rdb_last_bgsave_status` (`ok` / `err`, or `never`
+  before any explicit BGSAVE since start; threshold
+  compaction is not a BGSAVE and does not move it),
+  `rdb_last_bgsave_time_sec`, and
+  `rdb_current_bgsave_time_sec` (-1 when none applies).
+  One at a time: a second BGSAVE while one runs is
+  Redis's `"Background save already in progress"` error
+  and starts nothing. A failed write leaves the previous
+  snapshot, LASTSAVE, snapshot index, and log standing —
+  compaction now rolls its in-memory index back if the
+  snapshot file never lands — and reports `err` through
+  INFO. BGSAVE takes no arguments here; Redis's
+  `SCHEDULE` form is a client error, not silently
+  ignored. Nothing is appended, no leadership is
+  confirmed, no watermark moves, and it is not a
+  pipeline op, since the pipeline carries writes only.
+  `tests/test_bgsave.py` proves it: the leader compacting
+  below the threshold with INFO / LASTSAVE agreeing and
+  nothing appended, a follower compacting only itself,
+  already-in-progress and argument errors, unstarted and
+  candidate nodes answering, a failed write leaving
+  snapshot and log standing before a retry lands, and
+  session, module (against a follower), pipeline
+  rejection, and CLI end to end. The honest limit is
+  what BGSAVE compacts: entries already applied on that
+  node. It does not make uncommitted writes durable —
+  the fsynced `log.jsonl` (see WAITAOF) is that story —
+  and the write itself holds the node lock like
+  threshold compaction, so "background" means the reply
+  does not wait, not that the node never pauses. The
+  roadmap is exhausted again, so the next real thing is
+  a new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: SAVE, the
+  blocking form that replies only once the snapshot has
+  landed.

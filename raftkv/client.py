@@ -3486,6 +3486,30 @@ class Session:
                        {"type": "client", "op": "lastsave"},
                        pool=self._pooled)
 
+    def bgsave(self) -> dict:
+        """Ask the node this session was opened against to
+        snapshot its applied state in the background, Redis
+        BGSAVE: the reply carries ``bgsave`` as
+        ``"Background saving started"`` and returns before
+        the write lands, plus the pre-save
+        ``snapshot_index``, ``last_applied``,
+        ``durable_index``, ``node_id``, ``raft_role``,
+        ``term``, ``leader_id``, and ``removed``. Node-local,
+        like ``lastsave`` / ``time``: a follower snapshots
+        its own disk and never redirects, so open a session
+        per node to compact each replica. A second BGSAVE
+        while one runs is an error and starts nothing.
+        Observe completion through ``lastsave()`` (the stamp
+        moves only when the snapshot lands) and INFO's
+        ``rdb_bgsave_in_progress`` /
+        ``rdb_last_bgsave_status``. Nothing is appended, no
+        request id is spent, and the watermarks do not move.
+        Not a pipeline op: the pipeline carries writes
+        only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "bgsave"},
+                       pool=self._pooled)
+
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
               whereto: str = "LEFT") -> dict:
@@ -10259,6 +10283,25 @@ def lastsave(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def bgsave(node_addr: tuple[str, int],
+           timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` to snapshot its applied
+    state in the background, Redis BGSAVE: the reply
+    carries ``bgsave`` as ``"Background saving started"``
+    and returns before the write lands, plus the pre-save
+    ``snapshot_index``, ``last_applied``,
+    ``durable_index``, ``node_id``, ``raft_role``,
+    ``term``, ``leader_id``, and ``removed``. Node-local,
+    like ``lastsave`` / ``time``: a follower snapshots its
+    own disk instead of redirecting. A second BGSAVE while
+    one runs is an error. Observe completion through
+    ``lastsave`` and INFO's ``rdb_bgsave_in_progress`` /
+    ``rdb_last_bgsave_status``."""
+    return request(node_addr,
+                   {"type": "client", "op": "bgsave"},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13612,6 +13655,13 @@ def main(argv: list[str] | None = None) -> int:
              "or null when it never has; node-local, so a "
              "follower reports its own snapshot instead of "
              "redirecting")
+    sub.add_parser(
+        "bgsave",
+        help="snapshot the --node's applied state in the "
+             "background, Redis BGSAVE: prints Background "
+             "saving started and returns before the write "
+             "lands; node-local, so a follower snapshots "
+             "its own disk instead of redirecting")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -15638,6 +15688,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("time")))
         elif op == "lastsave":
             print(json.dumps(resp.get("lastsave")))
+        elif op == "bgsave":
+            print(resp.get("bgsave"))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None
