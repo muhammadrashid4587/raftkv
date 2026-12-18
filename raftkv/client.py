@@ -3448,6 +3448,22 @@ class Session:
                         "message": message},
                        pool=self._pooled)
 
+    def time(self) -> dict:
+        """Ask the node this session was opened against for
+        its wall clock, Redis TIME: the reply carries
+        ``time`` as ``[unix seconds, microseconds]`` (both
+        integers), plus ``node_id``, ``raft_role``, ``term``,
+        ``leader_id``, and ``removed``. Node-local, like
+        ``ping`` / ``role``: a follower answers with its own
+        clock and never redirects, so open a session per node
+        to compare clocks and spot skew between replicas.
+        Nothing is appended, no request id is spent, and the
+        watermarks do not move. Not a pipeline op: the
+        pipeline carries writes only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "time"},
+                       pool=self._pooled)
+
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
               whereto: str = "LEFT") -> dict:
@@ -10188,6 +10204,20 @@ def echo(node_addr: tuple[str, int], message,
                    timeout=timeout)
 
 
+def time(node_addr: tuple[str, int],
+         timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for its wall clock,
+    Redis TIME: the reply carries ``time`` as ``[unix
+    seconds, microseconds]`` (both integers), plus
+    ``node_id``, ``raft_role``, ``term``, ``leader_id``, and
+    ``removed``. Node-local, like ``ping`` / ``role``: a
+    follower answers with its own clock instead of
+    redirecting, so this is how clock skew between replicas
+    is spotted."""
+    return request(node_addr, {"type": "client", "op": "time"},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13528,6 +13558,12 @@ def main(argv: list[str] | None = None) -> int:
              "answers for itself instead of redirecting")
     p_echo.add_argument("message",
                         help="message to echo back")
+    sub.add_parser(
+        "time",
+        help="print the --node's own wall clock as JSON, "
+             "Redis TIME: [unix seconds, microseconds]; "
+             "node-local, so a follower reports its own "
+             "clock instead of redirecting")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -15550,6 +15586,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("role")))
         elif op in ("ping", "echo"):
             print(resp.get(op))
+        elif op == "time":
+            print(json.dumps(resp.get("time")))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

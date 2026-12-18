@@ -3795,6 +3795,41 @@ class RaftNode:
                     "leader_id": self.leader_id or "",
                     "removed": self._is_removed()}
 
+    def _on_time(self, msg: dict) -> dict:
+        """Serve TIME (v0.159.0): Redis's server-clock reply.
+        Node-local by design, like INFO, ROLE, and PING / ECHO:
+        any node answers for itself and never redirects, and
+        even a removed or candidate node answers — the point is
+        reading *that* node's wall clock, e.g. to spot clock
+        skew between replicas before trusting a wall-clock
+        deadline (EXPIREAT / SET EXAT) one of them fixed. The
+        reply carries ``time`` in Redis's shape, ``[unix
+        seconds, microseconds]``, both integers here (Redis
+        sends bulk strings; this wire is JSON), derived from a
+        single ``time.time_ns()`` snapshot so the pair can
+        never straddle a second boundary inconsistently, plus
+        ``node_id``, ``raft_role``, ``term``, ``leader_id``,
+        and ``removed`` so a caller sweeping a cluster can tell
+        whose clock each answer is. TIME takes no arguments,
+        as in Redis; an extra field is a client error. Nothing
+        is appended and no leadership is confirmed: the clock
+        read says nothing about commit or replication, and a
+        skewed node's answer is faithfully its skewed clock,
+        not a corrected one. Not a pipeline op: the pipeline
+        carries writes only."""
+        if set(msg) - {"type", "op"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "time takes no arguments"}
+        now_ns = time.time_ns()
+        with self.lock:
+            return {"type": "client_response", "status": "ok",
+                    "time": [now_ns // 1_000_000_000,
+                             (now_ns // 1_000) % 1_000_000],
+                    "node_id": self.id, "raft_role": self.role,
+                    "term": self.current_term,
+                    "leader_id": self.leader_id or "",
+                    "removed": self._is_removed()}
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -4199,13 +4234,15 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
-        if op in ("info", "role", "ping", "echo"):
+        if op in ("info", "role", "ping", "echo", "time"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
             if op == "info":
                 return self._on_info(msg)
             if op == "role":
                 return self._on_role(msg)
+            if op == "time":
+                return self._on_time(msg)
             return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():

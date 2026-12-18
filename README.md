@@ -8207,3 +8207,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   exhausted again, so the next real thing is a new roadmap
   item grounded in this project's purpose, proposed by the
   next run — candidate: TIME, Redis's server-clock reply.
+  Since v0.159.0 TIME is here: `time` (`Session.time()`,
+  `client.time(addr)`, `time` on the CLI printing the pair
+  as JSON) is Redis's server-clock reply, answered
+  node-locally like INFO, ROLE, and PING / ECHO — any node
+  answers with its own wall clock and never redirects, and
+  even a removed or candidate node answers, because the
+  point is reading that node's clock, e.g. to spot skew
+  between replicas before trusting a wall-clock deadline
+  (EXPIREAT / SET EXAT) one of them fixed. The reply
+  carries `time` in Redis's shape, `[unix seconds,
+  microseconds]`, both integers here (Redis sends bulk
+  strings; this wire is JSON), derived from a single
+  `time.time_ns()` snapshot so the pair can never straddle
+  a second boundary inconsistently, plus `node_id`,
+  `raft_role`, `term`, `leader_id`, and `removed`, so
+  sweeping a cluster tells you whose clock each answer is.
+  TIME takes no arguments, as in Redis; an extra field is
+  a client error appending nothing. Nothing is appended,
+  no leadership is confirmed, no watermark moves, and it
+  is not a pipeline op, since the pipeline carries writes
+  only. `tests/test_time.py` proves it: the leader's
+  fresh, non-decreasing clock pair with nothing logged, a
+  follower answering itself with no redirect, arguments
+  rejected, unstarted and candidate nodes answering, and
+  session, module (against a follower), pipeline
+  rejection, and CLI end to end. The honest limit is what
+  the answer is: that node's clock, faithfully reported
+  even when skewed — TIME exposes skew, it does not
+  correct it, and it says nothing about commit or
+  replication. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: LASTSAVE, Redis's last-successful-snapshot
+  timestamp.
