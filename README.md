@@ -426,6 +426,39 @@ logic and the failure handling, not the key-value API on top.
   appending nothing. The honest limit is the cap:
   timeout 0 waits at most 25s here, not forever as in
   Redis.
+- **Blocking list pops** — since v0.153.0
+  `blpop timeout key [key ...]` and
+  `brpop timeout key [key ...]`
+  (`Session.blpop(keys, timeout)` /
+  `Session.brpop(keys, timeout)`,
+  `client.blpop(addr, keys, timeout)` /
+  `client.brpop(addr, keys, timeout)`, `blpop` / `brpop`
+  on the CLI printing `[key, element]` as JSON or `(nil)`)
+  are Redis BLPOP / BRPOP: pop one element — the head for
+  BLPOP, the tail for BRPOP, the direction fixed by the
+  command — from the first non-empty list among the keys,
+  missing keys skipped, and when every key is missing/empty
+  the leader waits up to `timeout` seconds (0 waits up to
+  the server's 25s cap) for an element to land on any
+  candidate key, mirroring `blmpop`'s wait. The reply
+  carries `blpop` / `brpop` — `[key, element]`, naming the
+  key popped from — or None when the wait expired, plus
+  `timed_out` saying which. A non-list at the first
+  existing key fails at once with `blpop_failed` /
+  `brpop_failed` / `wrongtype` instead of waiting, since
+  waiting could never fix it, even when a later key holds
+  a list; a non-list after the key popped from is never
+  looked at. The timeout rides in the message, not the log
+  entry: the pop that finally logs is decided at apply
+  time like an `lmpop`, so a dedup retry returns the first
+  attempt's key and element without waiting again, popping
+  the last element deletes that key with a `del` watch
+  event, and a pop leaving elements keeps its deadline.
+  They go one-shot, not over a pooled connection, so the
+  wait never pins one, and neither is a pipeline op, like
+  `blmpop`. Bad keys or timeout are client errors
+  appending nothing. The honest limit is the cap: timeout
+  0 waits at most 25s here, not forever as in Redis.
 - **Get-and-set** — since v0.42.0 `getset key value`
   (`Session.getset(k, v)`, `client.getset(addr, k, v)`, `getset key
   value` on the CLI) atomically sets the key and answers with the
@@ -7933,3 +7966,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   proposed by the next run — candidate: BLPOP / BRPOP,
   the blocking single-list pops, mirroring `blmpop`'s
   wait on the leader.
+  Since v0.153.0 BLPOP / BRPOP are here: `blpop timeout
+  key [key ...]` and `brpop timeout key [key ...]`
+  (`Session.blpop(keys, timeout)` /
+  `Session.brpop(keys, timeout)`,
+  `client.blpop(addr, keys, timeout)` /
+  `client.brpop(addr, keys, timeout)`, `blpop` / `brpop`
+  on the CLI printing `[key, element]` as JSON or
+  `(nil)`) wait on the leader — up to `timeout` seconds,
+  0 up to the 25s cap — for an element to land on any
+  candidate key, then pop one element from the first
+  non-empty list in order, the head under BLPOP, the tail
+  under BRPOP. The reply carries `blpop` / `brpop` plus
+  `timed_out`; a non-list at the first existing key fails
+  WRONGTYPE at once instead of waiting; the timeout never
+  enters the log entry, so the pop is decided at apply
+  time and a dedup retry returns the first attempt's
+  result without waiting again. Neither is a pipeline op,
+  like `blmpop`. `tests/test_blpop.py` proves it:
+  store-level readiness (missing keys wait, a
+  first-existing non-list submits at once) and apply in
+  both directions, wrongtype, nil, delete on last
+  element, deadline kept then taken, an empty-string
+  element, and bad arguments raising; and cluster answers
+  for blocking until a push lands, timeout nil with
+  `timed_out`, immediate pop and wrongtype not waiting,
+  malformed requests appending nothing, the dedup retry
+  skipping the wait, session and module forms (the module
+  through a follower redirect), pipeline rejection, and
+  CLI end to end. The honest limit is the 25s cap on a 0
+  timeout. The roadmap is exhausted again, so the next
+  real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: WAIT, blocking until a write is acknowledged
+  by a given number of replicas.

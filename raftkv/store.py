@@ -1734,7 +1734,7 @@ class KVStore:
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
-        "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
+        "rpush", "lpop", "rpop", "lmpop", "blmpop", "blpop", "brpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -3673,6 +3673,73 @@ class KVStore:
                 self._data[key] = _list_value(remaining)
                 return {"type": "client_response", "status": "ok",
                         op: [key, popped]}
+            return {"type": "client_response", "status": "ok",
+                    op: None}
+        elif op in ("blpop", "brpop"):
+            # Pop one element from the first non-empty list
+            # among ``keys``, Redis BLPOP / BRPOP (v0.153.0):
+            # the same first-existing-key scan as an lmpop,
+            # after the leader's blocking wait (the wait is
+            # not part of the entry), but exactly one element
+            # — the head for blpop, the tail for brpop, the
+            # direction fixed by the op instead of a ``where``
+            # — and the reply carries ``blpop`` / ``brpop`` as
+            # [key, element], naming the key popped from, or
+            # None, Redis's nil, when every key is missing
+            # (the wait-expired apply). Decided here at apply
+            # time, so a dedup retry returns the first
+            # attempt's key and element instead of popping
+            # twice. The first key that exists decides the
+            # type too: a non-list there fails WRONGTYPE and
+            # writes nothing, even when a later key holds a
+            # list, while a non-list after the key popped
+            # from is never looked at. Popping the last
+            # element deletes that key outright — deadline
+            # and all, with ``deleted`` so the apply path
+            # fires ``del`` — and a pop leaving elements
+            # keeps the deadline. Keys were validated on the
+            # leader (1-1000 strings); a hand-built entry
+            # with bad ones still raises.
+            keys = command.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > 1000
+                    or any(not isinstance(k, str) for k in keys)):
+                raise ValueError(
+                    f"{op} keys must be a list of 1 to 1000 "
+                    "strings")
+            for key in keys:
+                current = self._data.get(key)
+                if current is None:
+                    continue
+                if not is_list(current):
+                    return {"type": "client_response",
+                            "status": f"{op}_failed",
+                            "reason": "wrongtype",
+                            "current": current,
+                            "error": f"{op} failed: value of "
+                                     f"{key!r} is not a list"}
+                items = _list_items(current)
+                if not items:
+                    continue
+                if op == "blpop":
+                    element, remaining = items[0], items[1:]
+                else:
+                    element, remaining = items[-1], items[:-1]
+                if not remaining:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if (idx < len(self._keys)
+                            and self._keys[idx] == key):
+                        del self._keys[idx]
+                    self._expiry.pop(key, None)
+                    self._wall_expiry.pop(key, None)
+                    return {"type": "client_response",
+                            "status": "ok",
+                            op: [key, element],
+                            "deleted": True}
+                self._data[key] = _list_value(remaining)
+                return {"type": "client_response", "status": "ok",
+                        op: [key, element]}
             return {"type": "client_response", "status": "ok",
                     op: None}
         elif op in ("lmove", "blmove"):
@@ -8228,24 +8295,25 @@ class KVStore:
         """``bzpop_ready`` under BZMPOP's name (v0.113.0)."""
         return self.bzpop_ready(keys, op="bzmpop")
 
-    def blmpop_ready(self, keys) -> bool:
-        """Whether a BLMPOP over ``keys`` should submit now
-        rather than keep waiting (v0.150.0): True when the
-        first existing key either holds elements to pop or
-        holds a non-list (the pop then fails WRONGTYPE at
-        apply time, so waiting could never help — a later key
-        becoming ready does not change that the first existing
-        key decides), False when every key is missing or an
-        empty list. Raises ValueError for bad keys. Pure read:
-        no log entry, no state change — the leader's blocking
-        wait uses it to decide whether there is anything to
-        pop yet, and the pop itself is still decided at apply
-        time, exactly as ``bzpop_ready`` serves BZMPOP."""
+    def _blistpop_ready(self, keys, op) -> bool:
+        """Whether a blocking list pop (BLMPOP / BLPOP /
+        BRPOP) over ``keys`` should submit now rather than
+        keep waiting: True when the first existing key either
+        holds elements to pop or holds a non-list (the pop
+        then fails WRONGTYPE at apply time, so waiting could
+        never help — a later key becoming ready does not
+        change that the first existing key decides), False
+        when every key is missing or an empty list. Raises
+        ValueError for bad keys. Pure read: no log entry, no
+        state change — the leader's blocking wait uses it to
+        decide whether there is anything to pop yet, and the
+        pop itself is still decided at apply time, exactly
+        as ``bzpop_ready`` serves BZMPOP."""
         if (not isinstance(keys, list) or not keys
                 or len(keys) > 1000
                 or any(not isinstance(k, str) for k in keys)):
             raise ValueError(
-                "blmpop keys must be a list of 1 to 1000 strings")
+                f"{op} keys must be a list of 1 to 1000 strings")
         for key in keys:
             current = self._data.get(key)
             if current is None:
@@ -8257,32 +8325,16 @@ class KVStore:
         return False
 
     def blmpop_ready(self, keys) -> bool:
-        """Whether a BLMPOP over ``keys`` should submit now
-        rather than keep waiting (v0.150.0): True when the
-        first existing key either holds elements to pop or
-        holds a non-list (the pop then fails WRONGTYPE at
-        apply time, so waiting could never help — a later key
-        becoming ready does not change that the first existing
-        key decides), False when every key is missing or an
-        empty list. Raises ValueError for bad keys. Pure read:
-        no log entry, no state change — the leader's blocking
-        wait uses it to decide whether there is anything to
-        pop yet, and the pop itself is still decided at apply
-        time, exactly as ``bzpop_ready`` serves BZMPOP."""
-        if (not isinstance(keys, list) or not keys
-                or len(keys) > 1000
-                or any(not isinstance(k, str) for k in keys)):
-            raise ValueError(
-                "blmpop keys must be a list of 1 to 1000 strings")
-        for key in keys:
-            current = self._data.get(key)
-            if current is None:
-                continue
-            if not is_list(current):
-                return True
-            if _list_items(current):
-                return True
-        return False
+        """``_blistpop_ready`` under BLMPOP's name (v0.150.0)."""
+        return self._blistpop_ready(keys, "blmpop")
+
+    def blpop_ready(self, keys) -> bool:
+        """``_blistpop_ready`` under BLPOP's name (v0.153.0)."""
+        return self._blistpop_ready(keys, "blpop")
+
+    def brpop_ready(self, keys) -> bool:
+        """``_blistpop_ready`` under BRPOP's name (v0.153.0)."""
+        return self._blistpop_ready(keys, "brpop")
 
     def blmove_ready(self, key) -> bool:
         """Whether a BLMOVE from ``key`` should submit now

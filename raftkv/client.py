@@ -295,7 +295,7 @@ class Session:
                     "zremrangebyrank_failed",
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
-                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "blmpop_failed", "lmove_failed", "blmove_failed", "bzmpop_failed",
+                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "blmpop_failed", "blpop_failed", "brpop_failed", "lmove_failed", "blmove_failed", "bzmpop_failed",
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
@@ -3163,6 +3163,53 @@ class Session:
                             "where": where.upper(),
                             "count": count},
                            timeout=wait + 10.0, pooled=False)
+
+    def _blocking_list_pop(self, op: str, keys: list[str],
+                           timeout: float) -> dict:
+        """Shared BLPOP / BRPOP body: validate locally, then
+        one-shot (never pooled) so the wait pins nothing."""
+        error = _validate_bzpop_args(op, keys, timeout)
+        if error is not None:
+            return error
+        wait = 25.0 if timeout == 0 else min(float(timeout), 25.0)
+        return self._write({"type": "client", "op": op,
+                            "keys": list(keys),
+                            "timeout": float(timeout)},
+                           timeout=wait + 10.0, pooled=False)
+
+    def blpop(self, keys: list[str],
+              timeout: float = 0) -> dict:
+        """Blocking head pop from the first non-empty list
+        among ``keys``, Redis BLPOP: keys tried in order,
+        missing ones skipped, and when every key is
+        missing/empty the leader waits up to ``timeout``
+        seconds (0 waits up to the server's 25s cap) for an
+        element to land on any candidate key, then pops the
+        head element of the first non-empty key. The reply
+        carries ``blpop`` — [key, element] — or None when
+        the wait expired with nothing to pop, plus
+        ``timed_out`` saying which. A non-list at the first
+        existing key fails at once with ``blpop_failed`` /
+        ``wrongtype`` instead of waiting. The pop is decided
+        at apply time, so a retry with the same session id
+        returns the first attempt's result without waiting
+        again; bad arguments are answered locally and never
+        go on the wire. Goes one-shot, not over a pooled
+        connection, so the wait never pins one — and it is
+        not a pipeline op, like ``blmpop``."""
+        return self._blocking_list_pop("blpop", keys, timeout)
+
+    def brpop(self, keys: list[str],
+              timeout: float = 0) -> dict:
+        """Blocking tail pop from the first non-empty list
+        among ``keys``, Redis BRPOP: ``blpop`` mirrored —
+        the tail element pops instead of the head, the
+        reply carries ``brpop`` — [key, element] — or None
+        on expiry, plus ``timed_out``, and a non-list at
+        the first existing key fails at once with
+        ``brpop_failed`` / ``wrongtype``. One-shot, not
+        pooled, and not a pipeline op, like ``blpop``."""
+        return self._blocking_list_pop("brpop", keys, timeout)
 
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
@@ -9715,6 +9762,57 @@ def blmpop(node_addr: tuple[str, int], keys: list[str],
                    timeout=request_timeout)
 
 
+def _blocking_list_pop(node_addr, op, keys, timeout,
+                       request_timeout):
+    """Shared BLPOP / BRPOP module body."""
+    error = _validate_bzpop_args(op, keys, timeout)
+    if error is not None:
+        return error
+    if request_timeout is None:
+        wait = 25.0 if timeout == 0 else min(float(timeout), 25.0)
+        request_timeout = wait + 10.0
+    return request(node_addr, {"type": "client", "op": op,
+                               "keys": list(keys),
+                               "timeout": float(timeout)},
+                   timeout=request_timeout)
+
+
+def blpop(node_addr: tuple[str, int], keys: list[str],
+          timeout: float = 0,
+          request_timeout: float | None = None) -> dict:
+    """Blocking head pop from the first non-empty list among
+    ``keys``, following leader redirects like ``request`` —
+    Redis BLPOP. When every key is missing/empty the leader
+    waits up to ``timeout`` seconds (0 waits up to the
+    server's 25s cap) for an element to land on any
+    candidate key. The reply carries ``blpop`` —
+    [key, element], or None when the wait expired — plus
+    ``timed_out``, or ``blpop_failed`` with reason
+    ``wrongtype`` when the first existing key is not a list
+    (answered at once, never waited on). Bad arguments are
+    answered locally and never go on the wire.
+    ``request_timeout`` defaults to the wait plus 10s
+    headroom so a blocking pop is never cut off by its own
+    client."""
+    return _blocking_list_pop(node_addr, "blpop", keys, timeout,
+                              request_timeout)
+
+
+def brpop(node_addr: tuple[str, int], keys: list[str],
+          timeout: float = 0,
+          request_timeout: float | None = None) -> dict:
+    """Blocking tail pop from the first non-empty list among
+    ``keys``, following leader redirects like ``request`` —
+    Redis BRPOP: ``blpop`` mirrored, the tail element pops
+    and the reply carries ``brpop`` — [key, element], or
+    None on expiry — plus ``timed_out``, or
+    ``brpop_failed`` / ``wrongtype`` at once. Bad arguments
+    are answered locally; ``request_timeout`` defaults to
+    the wait plus 10s headroom."""
+    return _blocking_list_pop(node_addr, "brpop", keys, timeout,
+                              request_timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -12964,6 +13062,29 @@ def main(argv: list[str] | None = None) -> int:
                                "twice")
     p_blmpop.add_argument("--request-id", default=None,
                           help="id of this write within the client session")
+    for _op, _end in (("blpop", "head"), ("brpop", "tail")):
+        _p = sub.add_parser(
+            _op,
+            help=f"blocking pop of the {_end} element from "
+                 "the first non-empty list among KEYS, "
+                 "waiting up to TIMEOUT seconds (0 waits up "
+                 "to the server cap) for an element to "
+                 "arrive; prints [key, element] as JSON, or "
+                 "(nil) when the wait expires; popping the "
+                 "last element deletes that key")
+        _p.add_argument("block_timeout", type=float,
+                        metavar="timeout",
+                        help="seconds to wait (0 = server cap)")
+        _p.add_argument("keys", nargs="+",
+                        help="candidate keys in order: k1 k2 ... "
+                             "(at most 1000 keys)")
+        _p.add_argument("--client-id", default=None,
+                        help="session id for at-most-once writes: a retry "
+                             "with the same client id + request id returns "
+                             "the first attempt's result instead of writing "
+                             "twice")
+        _p.add_argument("--request-id", default=None,
+                        help="id of this write within the client session")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -14185,7 +14306,7 @@ def main(argv: list[str] | None = None) -> int:
         msg["timeout"] = args.block_timeout
         msg["where"] = args.where
         msg["count"] = args.count
-    elif op in ("bzpopmin", "bzpopmax"):
+    elif op in ("bzpopmin", "bzpopmax", "blpop", "brpop"):
         msg["keys"] = args.keys
         msg["timeout"] = args.block_timeout
     elif op == "keys":
@@ -14729,7 +14850,7 @@ def main(argv: list[str] | None = None) -> int:
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
               "srem", "spop", "smove", "sinterstore", "sunionstore", "sdiffstore",
-              "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
+              "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "blpop", "brpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -14780,7 +14901,7 @@ def main(argv: list[str] | None = None) -> int:
             and args.block is not None:
         timeout = max(timeout, min(args.block / 1000.0, 25.0) + 10.0)
     if op in ("bzmpop", "bzpopmin", "bzpopmax", "blmpop",
-              "blmove"):
+              "blpop", "brpop", "blmove"):
         wait = (25.0 if args.block_timeout == 0
                 else min(args.block_timeout, 25.0))
         timeout = max(timeout, wait + 10.0)
@@ -14959,7 +15080,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(popped))
             else:
                 print(popped if popped is not None else "(nil)")
-        elif op in ("lmpop", "blmpop"):
+        elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None
                   else "(nil)")

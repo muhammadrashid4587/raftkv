@@ -2347,7 +2347,7 @@ class RaftNode:
                                 self.sm.get(
                                     entry["command"]["key"]),
                                 "set", index=self.last_applied)
-                elif (op in ("lmpop", "blmpop", "zmpop", "bzmpop", "bzpopmin", "bzpopmax")
+                elif (op in ("lmpop", "blmpop", "blpop", "brpop", "zmpop", "bzmpop", "bzpopmin", "bzpopmax")
                         and result is not None
                         and result.get("status") == "ok"
                         and result.get(op) is not None):
@@ -2656,7 +2656,7 @@ class RaftNode:
                            "sadd", "srem", "spop", "smove",
                            "sinterstore",
                            "sunionstore", "sdiffstore",
-                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem",
+                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "blpop", "brpop", "lmove", "blmove", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -2770,6 +2770,8 @@ class RaftNode:
         was missing, or wrongtype for a zmpop / bzmpop; the
         [key, elements] popped, None when every key was
         missing, or wrongtype for an lmpop / blmpop; the
+        [key, element] popped, None when every key was
+        missing, or wrongtype for a blpop / brpop; the
         element moved, None for a missing source, or
         wrongtype for an lmove / blmove; the
         [key, member, score] popped, None on expiry, or
@@ -4089,7 +4091,7 @@ class RaftNode:
                       "sismember", "spop", "srandmember", "smove",
                       "sinterstore", "sunionstore",
                       "sdiffstore",
-                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
+                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "blpop", "brpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -4116,7 +4118,7 @@ class RaftNode:
                       "xgroup_delconsumer", "xgroup_createconsumer",
                       "setex", "psetex") \
                 or (key is None and op not in ("xreadgroup_multi",
-                                        "lmpop", "blmpop", "zmpop", "bzmpop",
+                                        "lmpop", "blmpop", "blpop", "brpop", "zmpop", "bzmpop",
                                         "bzpopmin", "bzpopmax")):
             # A multi-stream readgroup names its streams, not one
             # key, and a zmpop names its candidate keys in
@@ -4135,7 +4137,7 @@ class RaftNode:
                              "sismember/spop/srandmember/smove/"
                              "sinterstore/sunionstore/"
                              "sdiffstore/"
-                             "lpush/rpush/lpop/rpop/lmpop/blmpop/lmove/blmove/lrem/lset/ltrim/linsert/lrange/"
+                             "lpush/rpush/lpop/rpop/lmpop/blmpop/blpop/brpop/lmove/blmove/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -5851,6 +5853,7 @@ class RaftNode:
         xreadgroup_multi_block_ms: int | None = None
         bzpop_timeout_s: float | None = None
         blmpop_timeout_s: float | None = None
+        blpop_timeout_s: float | None = None
         blmove_timeout_s: float | None = None
         if op in ("set", "setnx", "getset", "append", "setrange",
                   "setex", "psetex"):
@@ -6306,6 +6309,41 @@ class RaftNode:
                                      "non-negative number of "
                                      "seconds"}
                 blmpop_timeout_s = float(timeout)
+        if op in ("blpop", "brpop"):
+            # Blocking single-element pop from the first
+            # non-empty list among several keys, Redis BLPOP /
+            # BRPOP (v0.153.0): the blmpop shape minus where
+            # and count — the direction is fixed by the op
+            # (head for blpop, tail for brpop) and exactly one
+            # element pops. Keys are a list of 1 to
+            # ZUNIONSTORE_MAX_KEYS strings; the timeout
+            # (seconds, 0 waits up to the WATCH_MAX_TIMEOUT
+            # cap) rides in the message, not the log entry,
+            # exactly as blmpop's does. Which key pops, and
+            # whether it holds a list, is decided at apply
+            # time, like a CAS. No single "key": candidates
+            # ride in "keys", reply names it.
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"{op} takes a list of 1-"
+                                 f"{ZUNIONSTORE_MAX_KEYS} keys"}
+            timeout = msg.get("timeout", 0)
+            if (not isinstance(timeout, (int, float))
+                    or isinstance(timeout, bool)
+                    or not math.isfinite(timeout)
+                    or timeout < 0):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"{op} timeout must be a "
+                                 "non-negative number of "
+                                 "seconds"}
+            command.pop("key", None)
+            command["keys"] = list(keys)
+            blpop_timeout_s = float(timeout)
         if op in ("lmove", "blmove"):
             # Move one element between lists: ``destination``
             # must be a string and ``wherefrom`` / ``whereto``
@@ -8222,6 +8260,8 @@ class RaftNode:
                 and bzpop_timeout_s is not None)
                 or (op == "blmpop"
                     and blmpop_timeout_s is not None)
+                or (op in ("blpop", "brpop")
+                    and blpop_timeout_s is not None)
                 or (op == "blmove"
                     and blmove_timeout_s is not None)):
             # A blocking multi-key pop with nothing to pop yet
@@ -8245,8 +8285,12 @@ class RaftNode:
                     timed_out = self._wait_for_bzpop(
                         command["keys"],
                         blmpop_timeout_s if op == "blmpop"
+                        else blpop_timeout_s
+                        if op in ("blpop", "brpop")
                         else bzpop_timeout_s,
-                        list_pop=(op == "blmpop"))
+                        list_pop=(op if op in ("blmpop", "blpop",
+                                               "brpop")
+                                  else False))
                 if timed_out is None:
                     return self._redirect()
         if op in ("xreadgroup", "xreadgroup_multi", "xclaim",
@@ -8535,7 +8579,8 @@ class RaftNode:
         """Wait until a blocking pop over ``keys`` has something to pop
         (or a WRONGTYPE to answer), so a blocked pop wakes when a
         member lands on any candidate key — or, with
-        ``list_pop`` (BLMPOP, v0.150.0), when an element lands
+        ``list_pop`` naming the op (BLMPOP, v0.150.0;
+        BLPOP / BRPOP, v0.153.0), when an element lands
         on any candidate list, or, with ``list_move``
         (BLMOVE, v0.152.0, ``keys`` holding the one source),
         when an element lands on the source list.
@@ -8562,7 +8607,8 @@ class RaftNode:
             if list_move:
                 return self.sm.blmove_ready(keys[0])
             if list_pop:
-                return self.sm.blmpop_ready(keys)
+                return getattr(self.sm,
+                               f"{list_pop}_ready")(keys)
             return self.sm.bzpop_ready(keys)
 
         with self.lock:
