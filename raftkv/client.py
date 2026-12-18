@@ -3372,6 +3372,27 @@ class Session:
             msg["sections"] = normalized
         return request(self.node_addr, msg, pool=self._pooled)
 
+    def role(self) -> dict:
+        """Ask for Redis's compact ROLE reply about the node
+        this session was opened against. Node-local, like
+        ``info``: a follower reports itself and never
+        redirects, so open a session per node to compare
+        replicas. The reply carries ``role`` in Redis's
+        shape, log indexes as the offsets: a leader answers
+        ``["master", last_log_index, [[host, port,
+        match_index], ...]]`` (learners included), any
+        other node ``["slave", leader_host, leader_port,
+        state, last_log_index]`` — state ``"connected"``
+        with a known leader, else ``"connect"`` with
+        ``""`` / 0 (a candidate included: Redis has no
+        candidate, and ``raft_role`` alongside tells the
+        truth). Nothing is appended, no request id is
+        spent, and the watermarks do not move. Not a
+        pipeline op: the pipeline carries writes only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "role"},
+                       pool=self._pooled)
+
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
               whereto: str = "LEFT") -> dict:
@@ -10056,6 +10077,24 @@ def info(node_addr: tuple[str, int], sections=None,
     return request(node_addr, msg, timeout=timeout)
 
 
+def role(node_addr: tuple[str, int],
+         timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for Redis's compact ROLE
+    reply about itself. Node-local, like ``info``: a
+    follower answers for itself instead of redirecting, so
+    this is how replicas are compared. The reply carries
+    ``role`` in Redis's shape, log indexes as the offsets:
+    ``["master", last_log_index, [[host, port,
+    match_index], ...]]`` on the leader (learners
+    included), ``["slave", leader_host, leader_port,
+    state, last_log_index]`` elsewhere — state
+    ``"connected"`` with a known leader, else ``"connect"``
+    with ``""`` / 0, a candidate included, with
+    ``raft_role`` alongside telling the truth."""
+    return request(node_addr, {"type": "client", "op": "role"},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13370,6 +13409,15 @@ def main(argv: list[str] | None = None) -> int:
              "print only those")
     p_info.add_argument("sections", nargs="*",
                         help="sections to print (default: all)")
+    sub.add_parser(
+        "role",
+        help="print Redis's compact ROLE reply about the "
+             "--node itself as JSON: [\"master\", offset, "
+             "[[host, port, offset], ...]] on the leader, "
+             "[\"slave\", leader host, leader port, state, "
+             "offset] elsewhere, offsets being log indexes; "
+             "node-local, so a follower reports itself "
+             "instead of redirecting")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -15385,6 +15433,8 @@ def main(argv: list[str] | None = None) -> int:
             # The Redis text form, CRLF and all, minus the
             # trailing blank line print would double.
             print((resp.get("info") or "").rstrip("\r\n"))
+        elif op == "role":
+            print(json.dumps(resp.get("role")))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

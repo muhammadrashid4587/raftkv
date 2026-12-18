@@ -3698,6 +3698,68 @@ class RaftNode:
                     "node_id": self.id, "role": self.role,
                     "term": self.current_term}
 
+    def _on_role(self, msg: dict) -> dict:
+        """Serve ROLE (v0.157.0): Redis's compact replication
+        reply over this node's own state — the one-line
+        sibling of INFO's replication section. Node-local by
+        design, like INFO: any node answers for itself and
+        never redirects, and even a removed node answers.
+        The reply carries ``role`` in Redis's shape, with log
+        indexes as the replication offsets (entries, not
+        bytes — the honest unit here): a leader answers
+        ``["master", last_log_index, [[host, port,
+        match_index], ...]]``, one replica triple per peer
+        (learners included, as in INFO and WAIT — they hold
+        the log) in sorted peer order, the port an integer;
+        any other node answers ``["slave", leader_host,
+        leader_port, state, last_log_index]``. Redis has no
+        candidate, so a candidate — and a follower that
+        knows no leader, or a removed node — answers slave
+        with ``""`` / 0 and state ``"connect"`` (Redis's
+        needs-to-connect-to-master state); a follower with a
+        known leader answers ``"connected"`` with that
+        leader's address. ``raft_role`` alongside carries
+        the true Raft role (follower / candidate / leader)
+        so the candidate case is never hidden, plus
+        ``node_id``, ``term``, ``leader_id``,
+        ``commit_index``, ``last_applied``, and ``removed``.
+        Nothing is appended and no leadership is confirmed:
+        a local snapshot that can lag the leader, and not a
+        pipeline op (the pipeline carries writes only).
+        There is no sentinel form: nothing here monitors
+        masters the way Sentinel does."""
+        with self.lock:
+            last_index = self._last_log_index()
+            removed = self._is_removed()
+            if self.role == "leader" and not removed:
+                replicas = []
+                for peer in sorted(self.peers):
+                    addr = self.peers.get(peer)
+                    replicas.append([
+                        addr[0] if addr else "",
+                        addr[1] if addr else 0,
+                        self.match_index.get(peer, 0)])
+                role: list = ["master", last_index, replicas]
+            else:
+                leader_addr = (self.config.get(self.leader_id)
+                               if self.leader_id else None)
+                if (self.role == "follower" and not removed
+                        and leader_addr):
+                    role = ["slave", leader_addr[0],
+                            leader_addr[1], "connected",
+                            last_index]
+                else:
+                    role = ["slave", "", 0, "connect",
+                            last_index]
+            return {"type": "client_response", "status": "ok",
+                    "role": role,
+                    "node_id": self.id, "raft_role": self.role,
+                    "term": self.current_term,
+                    "leader_id": self.leader_id or "",
+                    "commit_index": self.commit_index,
+                    "last_applied": self.last_applied,
+                    "removed": removed}
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -4102,10 +4164,11 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
-        if op == "info":
+        if op in ("info", "role"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
-            return self._on_info(msg)
+            return (self._on_info(msg) if op == "info"
+                    else self._on_role(msg))
         if op in ("wait", "waitaof"):
             if self._is_removed():
                 return {"type": "client_response", "status": "error",

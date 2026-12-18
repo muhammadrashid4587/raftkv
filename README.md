@@ -8135,3 +8135,43 @@ entries left in `log.jsonl` are dropped by their index on reload.
   new roadmap item grounded in this project's purpose,
   proposed by the next run — candidate: ROLE, Redis's
   compact master/slave + replication-offset reply.
+  Since v0.157.0 ROLE is here: `role` (`Session.role()`,
+  `client.role(addr)`, `role` on the CLI printing the reply
+  as JSON) is Redis's compact replication reply, the
+  one-line sibling of INFO's replication section, answered
+  node-locally like INFO — any node reports itself and
+  never redirects, and even a removed node answers. The
+  reply carries `role` in Redis's shape with log indexes
+  as the replication offsets (entries, not bytes — the
+  honest unit here): a leader answers `["master",
+  last_log_index, [[host, port, match_index], ...]]`, one
+  replica triple per peer in sorted peer order, learners
+  included as in INFO and WAIT since they hold the log,
+  the port an integer; any other node answers `["slave",
+  leader_host, leader_port, state, last_log_index]`,
+  state `"connected"` with a known leader. Redis has no
+  candidate, so a candidate — and a follower that knows
+  no leader, or a removed node — answers slave with `""`
+  / 0 and state `"connect"`, Redis's needs-to-connect
+  state, while `raft_role` alongside carries the true
+  Raft role so the candidate case is never hidden; the
+  reply also carries `node_id`, `term`, `leader_id`,
+  `commit_index`, `last_applied`, and `removed`. There
+  is no sentinel form: nothing here monitors masters the
+  way Sentinel does. Nothing is appended, no leadership
+  is confirmed — a local snapshot that can lag the
+  leader — and it is not a pipeline op, since the
+  pipeline carries writes only. `tests/test_role.py`
+  proves it: the leader's master shape with both
+  replicas caught up to its offset and nothing logged, a
+  follower's slave shape naming the leader with no
+  redirect, the no-leader and candidate connect answers,
+  a single-node master with no replicas, and session,
+  module (against a follower), pipeline rejection, and
+  CLI end to end. The honest limits are the offsets
+  being log entries rather than Redis's byte offsets,
+  and the slave spelling covering candidates. The
+  roadmap is exhausted again, so the next real thing is
+  a new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: PING / ECHO,
+  Redis's connection-liveness replies.
