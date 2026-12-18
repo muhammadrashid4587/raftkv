@@ -109,6 +109,34 @@ def _validate_blmpop_args(keys, timeout, where, count):
     return None
 
 
+def _validate_blmove_args(source, destination, timeout,
+                          wherefrom, whereto):
+    """Validate BLMOVE arguments the way the leader does;
+    return an error response dict, or None when they are
+    well-formed. ``timeout`` is seconds (Redis's spelling),
+    0 meaning wait up to the server's cap."""
+    if not isinstance(source, str):
+        return {"type": "client_response", "status": "error",
+                "error": "blmove key must be a string"}
+    if not isinstance(destination, str):
+        return {"type": "client_response", "status": "error",
+                "error": "blmove destination must be a string"}
+    if (not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or timeout < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "blmove timeout must be a non-negative "
+                         "number of seconds"}
+    for field, where in (("wherefrom", wherefrom),
+                         ("whereto", whereto)):
+        if (not isinstance(where, str)
+                or where.upper() not in ("LEFT", "RIGHT")):
+            return {"type": "client_response", "status": "error",
+                    "error": f"blmove {field} must be "
+                             "LEFT or RIGHT"}
+    return None
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -267,7 +295,7 @@ class Session:
                     "zremrangebyrank_failed",
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
-                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "blmpop_failed", "lmove_failed", "bzmpop_failed",
+                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "blmpop_failed", "lmove_failed", "blmove_failed", "bzmpop_failed",
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
@@ -3177,6 +3205,50 @@ class Session:
                             "destination": destination,
                             "wherefrom": wherefrom.upper(),
                             "whereto": whereto.upper()})
+
+    def blmove(self, source: str, destination: str,
+               timeout: float = 0, wherefrom: str = "LEFT",
+               whereto: str = "LEFT") -> dict:
+        """Blocking move of one element from the list at
+        ``source`` to the list at ``destination``, Redis
+        BLMOVE: like ``lmove``, but when the source is
+        missing/empty the leader waits up to ``timeout``
+        seconds (0 waits up to the server's 25s cap) for an
+        element to land on it, then moves it — head
+        (``wherefrom="LEFT"``, the default) or tail
+        (``"RIGHT"``) of the source onto the head
+        (``whereto="LEFT"``, the default) or tail
+        (``"RIGHT"``) of the destination, matched
+        case-insensitively. The reply carries ``blmove`` —
+        the element moved, or None when the wait expired
+        with the source still empty (the destination is
+        not created then) — plus ``timed_out`` saying
+        which. A non-list source fails at once with
+        ``blmove_failed`` / ``wrongtype`` instead of
+        waiting; a non-list destination fails the same way
+        once there is an element to move, writing nothing.
+        Moving within one key rotates it and keeps its
+        deadline; taking the source's last element deletes
+        the source, deadline and all. The move is decided
+        at apply time, so a retry with the same session id
+        returns the first attempt's element without waiting
+        again; bad arguments are answered locally and never
+        go on the wire. Goes one-shot, not over a pooled
+        connection, so the wait never pins one — and it is
+        not a pipeline op, like ``blmpop``."""
+        error = _validate_blmove_args(source, destination,
+                                      timeout, wherefrom,
+                                      whereto)
+        if error is not None:
+            return error
+        wait = 25.0 if timeout == 0 else min(float(timeout), 25.0)
+        return self._write({"type": "client", "op": "blmove",
+                            "key": source,
+                            "destination": destination,
+                            "timeout": float(timeout),
+                            "wherefrom": wherefrom.upper(),
+                            "whereto": whereto.upper()},
+                           timeout=wait + 10.0, pooled=False)
 
     def llen(self, key: str) -> dict:
         """Ask for the number of elements in the list at ``key``,
@@ -9677,6 +9749,42 @@ def lmove(node_addr: tuple[str, int], source: str,
                    timeout=timeout)
 
 
+def blmove(node_addr: tuple[str, int], source: str,
+           destination: str, timeout: float = 0,
+           wherefrom: str = "LEFT", whereto: str = "LEFT",
+           request_timeout: float | None = None) -> dict:
+    """Blocking move of one element from the list at
+    ``source`` to the list at ``destination``, following
+    leader redirects like ``request`` — Redis BLMOVE.
+    Like ``lmove``, but when the source is missing/empty
+    the leader waits up to ``timeout`` seconds (0 waits
+    up to the server's 25s cap) for an element to land on
+    it. The reply carries ``blmove`` — the element moved,
+    or None when the wait expired — plus ``timed_out``,
+    or ``blmove_failed`` / ``wrongtype`` when the source
+    (answered at once, never waited on), or with an
+    element to move the destination, is not a list.
+    Moving within one key rotates it and keeps its
+    deadline. Bad arguments are answered locally and
+    never go on the wire. ``request_timeout`` defaults to
+    the wait plus 10s headroom so a blocking move is
+    never cut off by its own client."""
+    error = _validate_blmove_args(source, destination,
+                                  timeout, wherefrom, whereto)
+    if error is not None:
+        return error
+    if request_timeout is None:
+        wait = 25.0 if timeout == 0 else min(float(timeout), 25.0)
+        request_timeout = wait + 10.0
+    return request(node_addr, {"type": "client", "op": "blmove",
+                               "key": source,
+                               "destination": destination,
+                               "timeout": float(timeout),
+                               "wherefrom": wherefrom.upper(),
+                               "whereto": whereto.upper()},
+                   timeout=request_timeout)
+
+
 def llen(node_addr: tuple[str, int], key: str,
          timeout: float = 12.0) -> dict:
     """Ask for the number of elements in the list at ``key``,
@@ -12883,6 +12991,39 @@ def main(argv: list[str] | None = None) -> int:
                               "twice")
     p_lmove.add_argument("--request-id", default=None,
                          help="id of this write within the client session")
+    p_blmove = sub.add_parser(
+        "blmove",
+        help="blocking move of one element from the list "
+             "at source to the list at destination, waiting "
+             "up to TIMEOUT seconds (0 waits up to the "
+             "server cap) for an element to arrive on the "
+             "source; prints the element, or (nil) when "
+             "the wait expires; WHEREFROM and WHERETO are "
+             "LEFT or RIGHT (default LEFT); taking the "
+             "source's last element deletes the source")
+    p_blmove.add_argument("block_timeout", type=float,
+                          metavar="timeout",
+                          help="seconds to wait (0 = server cap)")
+    p_blmove.add_argument("key", help="source key")
+    p_blmove.add_argument("destination",
+                          help="destination key")
+    p_blmove.add_argument("wherefrom", nargs="?",
+                          choices=["LEFT", "RIGHT"],
+                          default="LEFT",
+                          help="pop from the head (LEFT, the "
+                               "default) or the tail (RIGHT)")
+    p_blmove.add_argument("whereto", nargs="?",
+                          choices=["LEFT", "RIGHT"],
+                          default="LEFT",
+                          help="push onto the head (LEFT, the "
+                               "default) or the tail (RIGHT)")
+    p_blmove.add_argument("--client-id", default=None,
+                          help="session id for at-most-once writes: a retry "
+                               "with the same client id + request id returns "
+                               "the first attempt's result instead of writing "
+                               "twice")
+    p_blmove.add_argument("--request-id", default=None,
+                          help="id of this write within the client session")
     p_llen = sub.add_parser(
         "llen",
         help="print the number of elements in the list at key "
@@ -13988,7 +14129,7 @@ def main(argv: list[str] | None = None) -> int:
               "sismember", "spop", "srandmember", "smove",
               "sinterstore", "sunionstore",
               "sdiffstore",
-              "lpush", "rpush", "lpop", "rpop", "lmove", "lrem", "lset", "ltrim", "linsert",
+              "lpush", "rpush", "lpop", "rpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
               "lrange", "llen", "lindex", "lpos",
               "hlen", "hexists", "hkeys", "hvals", "hmget", "hscan",
               "geoadd", "geodist",
@@ -14386,10 +14527,12 @@ def main(argv: list[str] | None = None) -> int:
     if op == "smove":
         msg["destination"] = args.destination
         msg["member"] = args.member
-    if op == "lmove":
+    if op in ("lmove", "blmove"):
         msg["destination"] = args.destination
         msg["wherefrom"] = args.wherefrom
         msg["whereto"] = args.whereto
+        if op == "blmove":
+            msg["timeout"] = args.block_timeout
     if op in ("lpop", "rpop", "spop",
               "srandmember") and args.count is not None:
         msg["count"] = args.count
@@ -14586,7 +14729,7 @@ def main(argv: list[str] | None = None) -> int:
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
               "srem", "spop", "smove", "sinterstore", "sunionstore", "sdiffstore",
-              "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem", "lset", "ltrim", "linsert",
+              "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -14636,7 +14779,8 @@ def main(argv: list[str] | None = None) -> int:
     if op in ("xread", "xreadgroup", "xreadgroup_multi") \
             and args.block is not None:
         timeout = max(timeout, min(args.block / 1000.0, 25.0) + 10.0)
-    if op in ("bzmpop", "bzpopmin", "bzpopmax", "blmpop"):
+    if op in ("bzmpop", "bzpopmin", "bzpopmax", "blmpop",
+              "blmove"):
         wait = (25.0 if args.block_timeout == 0
                 else min(args.block_timeout, 25.0))
         timeout = max(timeout, wait + 10.0)
@@ -14819,8 +14963,8 @@ def main(argv: list[str] | None = None) -> int:
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None
                   else "(nil)")
-        elif op == "lmove":
-            moved = resp.get("lmove")
+        elif op in ("lmove", "blmove"):
+            moved = resp.get(op)
             print(moved if moved is not None else "(nil)")
         elif op == "llen":
             print(resp.get("llen"))

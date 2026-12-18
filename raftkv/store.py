@@ -1593,7 +1593,7 @@ class KVStore:
         """Note one applied command's accesses (see
         ``apply``). Candidate keys come from the fields
         commands name keys in: ``key`` / ``newkey`` /
-        ``destination`` (smove / lmove) / ``src`` (copy) / ``store``
+        ``destination`` (smove / lmove / blmove) / ``src`` (copy) / ``store``
         (sort ... STORE), the ``keys`` list (bitop and the
         store forms), an mset's / msetnx's ``pairs`` (only
         theirs — an hset's pairs are fields, a zadd's
@@ -1734,7 +1734,7 @@ class KVStore:
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
-        "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem", "lset", "ltrim", "linsert",
+        "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -3675,10 +3675,13 @@ class KVStore:
                         op: [key, popped]}
             return {"type": "client_response", "status": "ok",
                     op: None}
-        elif op == "lmove":
+        elif op in ("lmove", "blmove"):
             # Atomically move one element from the list at
             # ``key`` to the list at ``destination``, Redis
-            # LMOVE: pop from the head (``wherefrom`` LEFT, the
+            # LMOVE (BLMOVE, since v0.152.0, is the same move
+            # after the leader's blocking wait — the wait is
+            # not part of the entry): pop from the head
+            # (``wherefrom`` LEFT, the
             # default) or tail (RIGHT) of the source and push
             # onto the head (``whereto`` LEFT, the default) or
             # tail (RIGHT) of the destination, answering the
@@ -3717,28 +3720,28 @@ class KVStore:
             whereto = command.get("whereto", "LEFT")
             if not isinstance(destination, str):
                 raise ValueError(
-                    "lmove destination must be a string")
+                    f"{op} destination must be a string")
             for field, where in (("wherefrom", wherefrom),
                                  ("whereto", whereto)):
                 if (not isinstance(where, str)
                         or where.upper() not in ("LEFT", "RIGHT")):
                     raise ValueError(
-                        f"lmove {field} must be LEFT or RIGHT")
+                        f"{op} {field} must be LEFT or RIGHT")
             current = self._data.get(key)
             if current is None:
                 return {"type": "client_response", "status": "ok",
-                        "lmove": None}
+                        op: None}
             if not is_list(current):
                 return {"type": "client_response",
-                        "status": "lmove_failed",
+                        "status": f"{op}_failed",
                         "reason": "wrongtype",
                         "current": current,
-                        "error": "lmove failed: value of "
+                        "error": f"{op} failed: value of "
                                  f"{key!r} is not a list"}
             items = _list_items(current)
             if not items:
                 return {"type": "client_response", "status": "ok",
-                        "lmove": None}
+                        op: None}
             if wherefrom.upper() == "LEFT":
                 element, remaining = items[0], items[1:]
             else:
@@ -3751,16 +3754,16 @@ class KVStore:
                 if changed:
                     self._data[key] = _list_value(rotated)
                 return {"type": "client_response", "status": "ok",
-                        "lmove": element, "deleted": False,
+                        op: element, "deleted": False,
                         "changed": changed}
             dest_current = self._data.get(destination)
             if (dest_current is not None
                     and not is_list(dest_current)):
                 return {"type": "client_response",
-                        "status": "lmove_failed",
+                        "status": f"{op}_failed",
                         "reason": "wrongtype",
                         "current": dest_current,
-                        "error": "lmove failed: value of "
+                        "error": f"{op} failed: value of "
                                  f"{destination!r} is not a list"}
             dest_items = (_list_items(dest_current)
                           if dest_current is not None else [])
@@ -3781,7 +3784,7 @@ class KVStore:
             else:
                 self._data[key] = _list_value(remaining)
             return {"type": "client_response", "status": "ok",
-                    "lmove": element, "deleted": deleted,
+                    op: element, "deleted": deleted,
                     "changed": True}
         elif op == "lrem":
             # Remove occurrences of an element, Redis LREM:
@@ -8280,6 +8283,31 @@ class KVStore:
             if _list_items(current):
                 return True
         return False
+
+    def blmove_ready(self, key) -> bool:
+        """Whether a BLMOVE from ``key`` should submit now
+        rather than keep waiting (v0.152.0): True when the
+        source holds elements to move, or holds a non-list
+        (the move then fails WRONGTYPE at apply time, so
+        waiting could never help), False when the source is
+        missing or an empty list. The destination is never
+        looked at here, exactly as an lmove from a missing
+        source never looks at it: a non-list destination
+        only fails once there is an element to move, at
+        apply time. Raises ValueError for a bad key. Pure
+        read: no log entry, no state change — the leader's
+        blocking wait uses it to decide whether there is
+        anything to move yet, and the move itself is still
+        decided at apply time, exactly as ``blmpop_ready``
+        serves BLMPOP."""
+        if not isinstance(key, str):
+            raise ValueError("blmove key must be a string")
+        current = self._data.get(key)
+        if current is None:
+            return False
+        if not is_list(current):
+            return True
+        return bool(_list_items(current))
 
     def xreadgroup_peek(self, key: str, group: str,
                         count: int | None = None,

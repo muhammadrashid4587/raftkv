@@ -391,8 +391,41 @@ logic and the failure handling, not the key-value API on top.
   "destination": dst, "wherefrom": "LEFT", "whereto":
   "RIGHT"}` is a pipeline op too. Bad destination or
   directions are client errors appending nothing. The
-  honest limit is that it never waits — no blocking form
-  yet.
+  blocking form is `blmove`, below.
+- **Blocking list-to-list move** — since v0.152.0
+  `blmove timeout source destination [LEFT|RIGHT] [LEFT|RIGHT]`
+  (`Session.blmove(source, destination, timeout, wherefrom,
+  whereto)`, `client.blmove(addr, source, destination,
+  timeout, wherefrom, whereto)`, `blmove` on the CLI
+  printing the element or `(nil)`) is Redis BLMOVE, the
+  blocking form of `lmove`, mirroring `blmpop`'s wait on
+  the leader: when the source is missing/empty the leader
+  waits up to `timeout` seconds (0 waits up to the
+  server's 25s cap) for an element to land on it, then
+  moves it — head (WHEREFROM LEFT, the default) or tail
+  (RIGHT) of the source onto the head (WHERETO LEFT, the
+  default) or tail (RIGHT) of the destination. The reply
+  carries `blmove` — the element moved, or None when the
+  wait expired, in which case the destination is not even
+  created — plus `timed_out` saying which. A non-list
+  source fails at once with `blmove_failed` / `wrongtype`
+  instead of waiting, since waiting could never fix it;
+  the destination is only examined once there is an
+  element to move, so a non-list destination fails the
+  same way then, writing nothing. The timeout rides in
+  the message, not the log entry: the move that finally
+  logs is decided at apply time like an `lmove`, so a
+  dedup retry returns the first attempt's element without
+  waiting again, moving within one key rotates it and
+  keeps its deadline, and taking the source's last
+  element deletes it with a `del` watch event after the
+  destination's `set`. It goes one-shot, not over a
+  pooled connection, so the wait never pins one, and it
+  is not a pipeline op, like `blmpop`. Bad source,
+  destination, timeout, or directions are client errors
+  appending nothing. The honest limit is the cap:
+  timeout 0 waits at most 25s here, not forever as in
+  Redis.
 - **Get-and-set** — since v0.42.0 `getset key value`
   (`Session.getset(k, v)`, `client.getset(addr, k, v)`, `getset key
   value` on the CLI) atomically sets the key and answers with the
@@ -7860,3 +7893,43 @@ entries left in `log.jsonl` are dropped by their index on reload.
   this project's purpose, proposed by the next run —
   candidate: BLMOVE, the blocking list-to-list move,
   mirroring `blmpop`'s wait on the leader.
+  Since v0.152.0 BLMOVE is here: `blmove timeout source
+  destination [LEFT|RIGHT] [LEFT|RIGHT]`
+  (`Session.blmove(source, destination, timeout,
+  wherefrom, whereto)`, `client.blmove(addr, source,
+  destination, timeout, wherefrom, whereto)`, `blmove`
+  on the CLI printing the element or `(nil)`) waits on
+  the leader — up to `timeout` seconds, 0 up to the 25s
+  cap — for an element to land on a missing/empty
+  source, then moves it like an `lmove`: head or tail of
+  the source onto head or tail of the destination,
+  answering the element moved, or None when the wait
+  expired, in which case the destination is not even
+  created. The reply carries `blmove` plus `timed_out`;
+  a non-list source fails WRONGTYPE at once instead of
+  waiting, the destination is only examined once there
+  is an element to move, and the timeout never enters
+  the log entry, so the move is decided at apply time
+  and a dedup retry returns the first attempt's element
+  without waiting again. It is not a pipeline op, like
+  `blmpop`. `tests/test_blmove.py` proves it:
+  store-level readiness (missing source waits, a
+  non-list source submits at once) and apply in both
+  directions with defaults, missing-source nil with the
+  destination uncreated and unexamined, wrongtype on
+  both sides, same-key rotation and deadline keeping,
+  delete on last element, an empty-string element, and
+  bad arguments raising; and cluster answers for
+  blocking until a push lands (watch destination-first
+  then source), timeout nil with `timed_out` and no
+  destination created, immediate move and wrongtype not
+  waiting, malformed requests appending nothing, the
+  dedup retry skipping the wait, session and module
+  forms (the module through a follower redirect),
+  pipeline rejection, and CLI end to end. The honest
+  limit is the 25s cap on a 0 timeout. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: BLPOP / BRPOP,
+  the blocking single-list pops, mirroring `blmpop`'s
+  wait on the leader.

@@ -2302,10 +2302,12 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
-                elif (op == "lmove" and result is not None
+                elif (op in ("lmove", "blmove")
+                        and result is not None
                         and result.get("status") == "ok"
-                        and result.get("lmove") is not None):
-                    # An lmove that moved an element fires both
+                        and result.get(op) is not None):
+                    # An lmove / blmove that moved an element
+                    # fires both
                     # halves at this entry's index, destination
                     # first — a ``set`` with the new blob — then
                     # the source: a ``del`` when its last
@@ -2319,8 +2321,8 @@ class RaftNode:
                     # LEFT-to-LEFT rotation, a missing source
                     # (its reply field is None — an empty-string
                     # element is a real move and fires, since
-                    # "" is not None), and a failed lmove
-                    # changed nothing and fire nothing.
+                    # "" is not None), and a failed lmove /
+                    # blmove changed nothing and fire nothing.
                     if (entry["command"]["destination"]
                             == entry["command"]["key"]):
                         if result.get("changed"):
@@ -2654,7 +2656,7 @@ class RaftNode:
                            "sadd", "srem", "spop", "smove",
                            "sinterstore",
                            "sunionstore", "sdiffstore",
-                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem",
+                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -2769,7 +2771,7 @@ class RaftNode:
         [key, elements] popped, None when every key was
         missing, or wrongtype for an lmpop / blmpop; the
         element moved, None for a missing source, or
-        wrongtype for an lmove; the
+        wrongtype for an lmove / blmove; the
         [key, member, score] popped, None on expiry, or
         wrongtype for a bzpopmin / bzpopmax; the count of
         members in the stored set, or
@@ -4087,7 +4089,7 @@ class RaftNode:
                       "sismember", "spop", "srandmember", "smove",
                       "sinterstore", "sunionstore",
                       "sdiffstore",
-                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "lrem", "lset", "ltrim", "linsert",
+                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lmove", "blmove", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -4133,7 +4135,7 @@ class RaftNode:
                              "sismember/spop/srandmember/smove/"
                              "sinterstore/sunionstore/"
                              "sdiffstore/"
-                             "lpush/rpush/lpop/rpop/lmpop/blmpop/lmove/lrem/lset/ltrim/linsert/lrange/"
+                             "lpush/rpush/lpop/rpop/lmpop/blmpop/lmove/blmove/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -5849,6 +5851,7 @@ class RaftNode:
         xreadgroup_multi_block_ms: int | None = None
         bzpop_timeout_s: float | None = None
         blmpop_timeout_s: float | None = None
+        blmove_timeout_s: float | None = None
         if op in ("set", "setnx", "getset", "append", "setrange",
                   "setex", "psetex"):
             command["value"] = msg.get("value")
@@ -6303,7 +6306,7 @@ class RaftNode:
                                      "non-negative number of "
                                      "seconds"}
                 blmpop_timeout_s = float(timeout)
-        if op == "lmove":
+        if op in ("lmove", "blmove"):
             # Move one element between lists: ``destination``
             # must be a string and ``wherefrom`` / ``whereto``
             # LEFT or RIGHT — matched case-insensitively and
@@ -6311,12 +6314,23 @@ class RaftNode:
             # LEFT. Naming the source itself is allowed — a
             # rotation, unlike a rename. Whether either key
             # holds a list, and which element moves, is decided
-            # at apply time, like a CAS.
+            # at apply time, like a CAS. BLMOVE is the blocking
+            # form (v0.152.0): its timeout rides in the
+            # message, not the log entry, exactly as blmpop's
+            # does.
+            if op == "blmove" and not isinstance(key, str):
+                # The blocking wait peeks at the source by
+                # name, so it must be a string before the
+                # wait — a non-string source is a client
+                # error here, appending nothing.
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "blmove key must be a string"}
             destination = msg.get("destination")
             if not isinstance(destination, str):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "lmove destination must be a "
+                        "error": f"{op} destination must be a "
                                  "string"}
             command["destination"] = destination
             for field in ("wherefrom", "whereto"):
@@ -6325,9 +6339,27 @@ class RaftNode:
                         or where.upper() not in ("LEFT", "RIGHT")):
                     return {"type": "client_response",
                             "status": "error",
-                            "error": f"lmove {field} must be "
+                            "error": f"{op} {field} must be "
                                      "LEFT or RIGHT"}
                 command[field] = where.upper()
+            if op == "blmove":
+                # The blocking move's timeout (seconds,
+                # Redis's spelling; 0 waits up to the
+                # WATCH_MAX_TIMEOUT cap) rides in the message,
+                # not the log entry: it is a wait instruction
+                # for this leader, not part of the
+                # deterministic apply. Default 0 when omitted.
+                timeout = msg.get("timeout", 0)
+                if (not isinstance(timeout, (int, float))
+                        or isinstance(timeout, bool)
+                        or not math.isfinite(timeout)
+                        or timeout < 0):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "blmove timeout must be a "
+                                     "non-negative number of "
+                                     "seconds"}
+                blmove_timeout_s = float(timeout)
         if op == "lrem":
             # Remove occurrences of an element: count is a
             # required integer of any sign (positive scans
@@ -8189,23 +8221,32 @@ class RaftNode:
         if ((op in ("bzmpop", "bzpopmin", "bzpopmax")
                 and bzpop_timeout_s is not None)
                 or (op == "blmpop"
-                    and blmpop_timeout_s is not None)):
+                    and blmpop_timeout_s is not None)
+                or (op == "blmove"
+                    and blmove_timeout_s is not None)):
             # A blocking multi-key pop with nothing to pop yet
             # waits on the leader before the pop is logged; the
-            # pop itself is still decided at apply time. A retry
-            # whose first attempt already applied (or is in
-            # flight) skips the wait, like a blocking readgroup.
+            # pop itself is still decided at apply time. A
+            # blocking move (BLMOVE) waits the same way, on its
+            # one source key. A retry whose first attempt
+            # already applied (or is in flight) skips the wait,
+            # like a blocking readgroup.
             dedup_key = _dedup_key(command)
             with self.lock:
                 already = (dedup_key is not None
                            and (dedup_key in self._dedup
                                 or dedup_key in self._dedup_inflight))
             if not already:
-                timed_out = self._wait_for_bzpop(
-                    command["keys"],
-                    blmpop_timeout_s if op == "blmpop"
-                    else bzpop_timeout_s,
-                    list_pop=(op == "blmpop"))
+                if op == "blmove":
+                    timed_out = self._wait_for_bzpop(
+                        [command["key"]], blmove_timeout_s,
+                        list_move=True)
+                else:
+                    timed_out = self._wait_for_bzpop(
+                        command["keys"],
+                        blmpop_timeout_s if op == "blmpop"
+                        else bzpop_timeout_s,
+                        list_pop=(op == "blmpop"))
                 if timed_out is None:
                     return self._redirect()
         if op in ("xreadgroup", "xreadgroup_multi", "xclaim",
@@ -8489,12 +8530,15 @@ class RaftNode:
 
     def _wait_for_bzpop(self, keys: list,
                          timeout_s: float,
-                         list_pop: bool = False) -> bool | None:
+                         list_pop: bool = False,
+                         list_move: bool = False) -> bool | None:
         """Wait until a blocking pop over ``keys`` has something to pop
         (or a WRONGTYPE to answer), so a blocked pop wakes when a
         member lands on any candidate key — or, with
         ``list_pop`` (BLMPOP, v0.150.0), when an element lands
-        on any candidate list.
+        on any candidate list, or, with ``list_move``
+        (BLMOVE, v0.152.0, ``keys`` holding the one source),
+        when an element lands on the source list.
 
         Returns True when the wait expired with every key still
         missing/empty (the caller still submits, which answers
@@ -8513,12 +8557,19 @@ class RaftNode:
         watch."""
         wait_s = (WATCH_MAX_TIMEOUT if timeout_s == 0
                   else min(timeout_s, WATCH_MAX_TIMEOUT))
+
+        def _ready() -> bool:
+            if list_move:
+                return self.sm.blmove_ready(keys[0])
+            if list_pop:
+                return self.sm.blmpop_ready(keys)
+            return self.sm.bzpop_ready(keys)
+
         with self.lock:
             term = self.current_term
             if self.role != "leader":
                 return None
-            if (self.sm.blmpop_ready(keys) if list_pop
-                    else self.sm.bzpop_ready(keys)):
+            if _ready():
                 return False
         cond = threading.Condition()
         arrived: list[dict] = []
@@ -8535,8 +8586,7 @@ class RaftNode:
                 with self.lock:
                     if self.role != "leader" or self.current_term != term:
                         return None
-                    if (self.sm.blmpop_ready(keys) if list_pop
-                            else self.sm.bzpop_ready(keys)):
+                    if _ready():
                         return False
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
