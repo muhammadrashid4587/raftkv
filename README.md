@@ -330,10 +330,34 @@ logic and the failure handling, not the key-value API on top.
   session's watermark — and `{"op": "lmpop", "keys": [...],
   "where": "LEFT", "count": n}` is a pipeline op too. At
   most 1000 candidate keys, the `zmpop` cap; bad keys, where,
-  or count are client errors appending nothing. The honest
-  limit is that it never waits: every key missing answers
-  None at once — there is no blocking form yet, unlike
-  `bzmpop` for sorted sets.
+  or count are client errors appending nothing.
+- **Blocking multi-key list pop** — since v0.150.0
+  `blmpop timeout k1 k2 ... [--where LEFT|RIGHT] [--count n]`
+  (`Session.blmpop(keys, timeout, where, count)`,
+  `client.blmpop(addr, keys, timeout, where, count)`,
+  `blmpop` on the CLI) is Redis BLMPOP, the blocking form
+  of `lmpop`, mirroring `bzmpop`'s wait on the leader: when
+  every key is missing/empty the leader waits up to
+  `timeout` seconds (0 waits up to the server's 25s cap)
+  for an element to land on any candidate key, then pops
+  from the first non-empty key in order. The reply carries
+  `blmpop` — `[key, [element, ...]]`, or None when the
+  wait expired — plus `timed_out` saying which. A non-list
+  at the first existing key fails at once with
+  `blmpop_failed` / `wrongtype` instead of waiting, since
+  waiting could never change that the first existing key
+  decides. The timeout rides in the message, not the log
+  entry: the pop that finally logs is decided at apply
+  time like an `lmpop`, so a dedup retry returns the first
+  attempt's key and elements without waiting again, and
+  popping the last element deletes that key with a `del`
+  watch event while a pop leaving elements keeps its
+  deadline. It goes one-shot, not over a pooled
+  connection, so the wait never pins one, and it is not a
+  pipeline op, like `bzmpop`. Bad keys, timeout, where, or
+  count are client errors appending nothing. The honest
+  limit is the cap: timeout 0 waits at most 25s here, not
+  forever as in Redis.
 - **Get-and-set** — since v0.42.0 `getset key value`
   (`Session.getset(k, v)`, `client.getset(addr, k, v)`, `getset key
   value` on the CLI) atomically sets the key and answers with the
@@ -7733,3 +7757,33 @@ entries left in `log.jsonl` are dropped by their index on reload.
   project's purpose, proposed by the next run — candidate:
   BLMPOP, the blocking multi-key list pop, mirroring
   `bzmpop`'s wait on the leader.
+  Since v0.150.0 BLMPOP is here: `blmpop timeout k1 k2 ...
+  [--where LEFT|RIGHT] [--count n]`
+  (`Session.blmpop(keys, timeout, where, count)`,
+  `client.blmpop(addr, keys, timeout, where, count)`,
+  `blmpop` on the CLI printing `[key, [element, ...]]` as
+  JSON or `(nil)`) waits on the leader — up to `timeout`
+  seconds, 0 up to the 25s cap — for an element to land on
+  any candidate key, then pops from the first non-empty
+  list in order, head first under LEFT, tail first under
+  RIGHT, at most `count` elements. The reply carries
+  `blmpop` plus `timed_out`; a non-list at the first
+  existing key fails WRONGTYPE at once instead of waiting;
+  the timeout never enters the log entry, so the pop is
+  decided at apply time and a dedup retry returns the
+  first attempt's result without waiting again. It is not
+  a pipeline op, like `bzmpop`. `tests/test_blmpop.py`
+  proves it: store-level readiness (missing keys wait, a
+  first-existing non-list submits at once) and apply in
+  both directions with defaults, wrongtype, nil, delete
+  on last element, and bad arguments raising; and cluster
+  answers for blocking until a push lands, timeout nil
+  with `timed_out`, immediate pop and wrongtype not
+  waiting, malformed requests appending nothing, the
+  dedup retry skipping the wait, session and module forms
+  (the module through a follower redirect), pipeline
+  rejection, and CLI end to end. The honest limit is the
+  25s cap on a 0 timeout. The roadmap is exhausted again,
+  so the next real thing is a new roadmap item grounded
+  in this project's purpose, proposed by the next run —
+  candidate: LMOVE, the atomic list-to-list move.

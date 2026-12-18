@@ -2302,7 +2302,7 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
-                elif (op in ("lmpop", "zmpop", "bzmpop", "bzpopmin", "bzpopmax")
+                elif (op in ("lmpop", "blmpop", "zmpop", "bzmpop", "bzpopmin", "bzpopmax")
                         and result is not None
                         and result.get("status") == "ok"
                         and result.get(op) is not None):
@@ -2611,7 +2611,7 @@ class RaftNode:
                            "sadd", "srem", "spop", "smove",
                            "sinterstore",
                            "sunionstore", "sdiffstore",
-                           "lpush", "rpush", "lpop", "rpop", "lmpop", "lrem",
+                           "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -2724,7 +2724,7 @@ class RaftNode:
         zpopmax; the [key, pairs] popped, None when every key
         was missing, or wrongtype for a zmpop / bzmpop; the
         [key, elements] popped, None when every key was
-        missing, or wrongtype for an lmpop; the
+        missing, or wrongtype for an lmpop / blmpop; the
         [key, member, score] popped, None on expiry, or
         wrongtype for a bzpopmin / bzpopmax; the count of
         members in the stored set, or
@@ -4042,7 +4042,7 @@ class RaftNode:
                       "sismember", "spop", "srandmember", "smove",
                       "sinterstore", "sunionstore",
                       "sdiffstore",
-                      "lpush", "rpush", "lpop", "rpop", "lmpop", "lrem", "lset", "ltrim", "linsert",
+                      "lpush", "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -4069,7 +4069,7 @@ class RaftNode:
                       "xgroup_delconsumer", "xgroup_createconsumer",
                       "setex", "psetex") \
                 or (key is None and op not in ("xreadgroup_multi",
-                                        "lmpop", "zmpop", "bzmpop",
+                                        "lmpop", "blmpop", "zmpop", "bzmpop",
                                         "bzpopmin", "bzpopmax")):
             # A multi-stream readgroup names its streams, not one
             # key, and a zmpop names its candidate keys in
@@ -4088,7 +4088,7 @@ class RaftNode:
                              "sismember/spop/srandmember/smove/"
                              "sinterstore/sunionstore/"
                              "sdiffstore/"
-                             "lpush/rpush/lpop/rpop/lmpop/lrem/lset/ltrim/linsert/lrange/"
+                             "lpush/rpush/lpop/rpop/lmpop/blmpop/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -5803,6 +5803,7 @@ class RaftNode:
         xreadgroup_id = ">"
         xreadgroup_multi_block_ms: int | None = None
         bzpop_timeout_s: float | None = None
+        blmpop_timeout_s: float | None = None
         if op in ("set", "setnx", "getset", "append", "setrange",
                   "setex", "psetex"):
             command["value"] = msg.get("value")
@@ -6202,9 +6203,10 @@ class RaftNode:
                                      "non-negative integer"}
                 command["count"] = count
 
-        if op == "lmpop":
+        if op in ("lmpop", "blmpop"):
             # Pop from the first non-empty list among several
-            # keys, Redis LMPOP: the keys must be a list of 1 to
+            # keys, Redis LMPOP (BLMPOP is its blocking form,
+            # v0.150.0): the keys must be a list of 1 to
             # ZUNIONSTORE_MAX_KEYS strings (the zmpop cap, so one
             # frame and one log entry stay bounded), ``where``
             # LEFT or RIGHT — matched case-insensitively and
@@ -6219,25 +6221,43 @@ class RaftNode:
                     or any(not isinstance(k, str) for k in keys)):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "lmpop takes a list of 1-"
+                        "error": f"{op} takes a list of 1-"
                                  f"{ZUNIONSTORE_MAX_KEYS} keys"}
             where = msg.get("where", "LEFT")
             if (not isinstance(where, str)
                     or where.upper() not in ("LEFT", "RIGHT")):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "lmpop where must be LEFT or RIGHT"}
+                        "error": f"{op} where must be LEFT or RIGHT"}
             count = msg.get("count", 1)
             if (not isinstance(count, int)
                     or isinstance(count, bool) or count < 1):
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "lmpop count must be a positive "
+                        "error": f"{op} count must be a positive "
                                  "integer"}
             command.pop("key", None)
             command["keys"] = list(keys)
             command["where"] = where.upper()
             command["count"] = count
+            if op == "blmpop":
+                # The blocking pop's timeout (seconds, Redis's
+                # spelling; 0 waits up to the WATCH_MAX_TIMEOUT
+                # cap) rides in the message, not the log entry:
+                # it is a wait instruction for this leader, not
+                # part of the deterministic apply, exactly as
+                # bzmpop's does. Default 0 when omitted.
+                timeout = msg.get("timeout", 0)
+                if (not isinstance(timeout, (int, float))
+                        or isinstance(timeout, bool)
+                        or not math.isfinite(timeout)
+                        or timeout < 0):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": "blmpop timeout must be a "
+                                     "non-negative number of "
+                                     "seconds"}
+                blmpop_timeout_s = float(timeout)
         if op == "lrem":
             # Remove occurrences of an element: count is a
             # required integer of any sign (positive scans
@@ -8096,8 +8116,10 @@ class RaftNode:
                     command.get("claim_min_idle_ms"))
                 if timed_out is None:
                     return self._redirect()
-        if (op in ("bzmpop", "bzpopmin", "bzpopmax")
-                and bzpop_timeout_s is not None):
+        if ((op in ("bzmpop", "bzpopmin", "bzpopmax")
+                and bzpop_timeout_s is not None)
+                or (op == "blmpop"
+                    and blmpop_timeout_s is not None)):
             # A blocking multi-key pop with nothing to pop yet
             # waits on the leader before the pop is logged; the
             # pop itself is still decided at apply time. A retry
@@ -8110,7 +8132,10 @@ class RaftNode:
                                 or dedup_key in self._dedup_inflight))
             if not already:
                 timed_out = self._wait_for_bzpop(
-                    command["keys"], bzpop_timeout_s)
+                    command["keys"],
+                    blmpop_timeout_s if op == "blmpop"
+                    else bzpop_timeout_s,
+                    list_pop=(op == "blmpop"))
                 if timed_out is None:
                     return self._redirect()
         if op in ("xreadgroup", "xreadgroup_multi", "xclaim",
@@ -8393,10 +8418,13 @@ class RaftNode:
                 self.watch.cancel(watch_id)
 
     def _wait_for_bzpop(self, keys: list,
-                         timeout_s: float) -> bool | None:
+                         timeout_s: float,
+                         list_pop: bool = False) -> bool | None:
         """Wait until a blocking pop over ``keys`` has something to pop
         (or a WRONGTYPE to answer), so a blocked pop wakes when a
-        member lands on any candidate key.
+        member lands on any candidate key — or, with
+        ``list_pop`` (BLMPOP, v0.150.0), when an element lands
+        on any candidate list.
 
         Returns True when the wait expired with every key still
         missing/empty (the caller still submits, which answers
@@ -8419,7 +8447,8 @@ class RaftNode:
             term = self.current_term
             if self.role != "leader":
                 return None
-            if self.sm.bzpop_ready(keys):
+            if (self.sm.blmpop_ready(keys) if list_pop
+                    else self.sm.bzpop_ready(keys)):
                 return False
         cond = threading.Condition()
         arrived: list[dict] = []
@@ -8436,7 +8465,8 @@ class RaftNode:
                 with self.lock:
                     if self.role != "leader" or self.current_term != term:
                         return None
-                    if self.sm.bzpop_ready(keys):
+                    if (self.sm.blmpop_ready(keys) if list_pop
+                            else self.sm.bzpop_ready(keys)):
                         return False
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

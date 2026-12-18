@@ -1734,7 +1734,7 @@ class KVStore:
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
-        "rpush", "lpop", "rpop", "lmpop", "lrem", "lset", "ltrim", "linsert",
+        "rpush", "lpop", "rpop", "lmpop", "blmpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -3593,9 +3593,12 @@ class KVStore:
             self._data[key] = _list_value(remaining)
             return result
 
-        elif op == "lmpop":
+        elif op in ("lmpop", "blmpop"):
             # Pop from the first non-empty list among ``keys``,
-            # Redis LMPOP: keys are tried in order, missing ones
+            # Redis LMPOP (BLMPOP, since v0.150.0, is the same
+            # pop after the leader's blocking wait — the wait
+            # is not part of the entry): keys are tried in
+            # order, missing ones
             # skipped, and the first key holding elements pops up
             # to ``count`` of them (default 1) — head first under
             # LEFT (the default), tail first under RIGHT, the
@@ -3625,25 +3628,25 @@ class KVStore:
                     or len(keys) > 1000
                     or any(not isinstance(k, str) for k in keys)):
                 raise ValueError(
-                    "lmpop keys must be a list of 1 to 1000 "
+                    f"{op} keys must be a list of 1 to 1000 "
                     "strings")
             if (not isinstance(where, str)
                     or where.upper() not in ("LEFT", "RIGHT")):
-                raise ValueError("lmpop where must be LEFT or RIGHT")
+                raise ValueError(f"{op} where must be LEFT or RIGHT")
             if (not isinstance(count, int)
                     or isinstance(count, bool) or count < 1):
                 raise ValueError(
-                    "lmpop count must be a positive integer")
+                    f"{op} count must be a positive integer")
             for key in keys:
                 current = self._data.get(key)
                 if current is None:
                     continue
                 if not is_list(current):
                     return {"type": "client_response",
-                            "status": "lmpop_failed",
+                            "status": f"{op}_failed",
                             "reason": "wrongtype",
                             "current": current,
-                            "error": "lmpop failed: value of "
+                            "error": f"{op} failed: value of "
                                      f"{key!r} is not a list"}
                 items = _list_items(current)
                 if not items:
@@ -3665,13 +3668,13 @@ class KVStore:
                     self._wall_expiry.pop(key, None)
                     return {"type": "client_response",
                             "status": "ok",
-                            "lmpop": [key, popped],
+                            op: [key, popped],
                             "deleted": True}
                 self._data[key] = _list_value(remaining)
                 return {"type": "client_response", "status": "ok",
-                        "lmpop": [key, popped]}
+                        op: [key, popped]}
             return {"type": "client_response", "status": "ok",
-                    "lmpop": None}
+                    op: None}
         elif op == "lrem":
             # Remove occurrences of an element, Redis LREM:
             # ``count`` > 0 removes up to that many scanning
@@ -8113,6 +8116,62 @@ class KVStore:
     def bzmpop_ready(self, keys) -> bool:
         """``bzpop_ready`` under BZMPOP's name (v0.113.0)."""
         return self.bzpop_ready(keys, op="bzmpop")
+
+    def blmpop_ready(self, keys) -> bool:
+        """Whether a BLMPOP over ``keys`` should submit now
+        rather than keep waiting (v0.150.0): True when the
+        first existing key either holds elements to pop or
+        holds a non-list (the pop then fails WRONGTYPE at
+        apply time, so waiting could never help — a later key
+        becoming ready does not change that the first existing
+        key decides), False when every key is missing or an
+        empty list. Raises ValueError for bad keys. Pure read:
+        no log entry, no state change — the leader's blocking
+        wait uses it to decide whether there is anything to
+        pop yet, and the pop itself is still decided at apply
+        time, exactly as ``bzpop_ready`` serves BZMPOP."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                "blmpop keys must be a list of 1 to 1000 strings")
+        for key in keys:
+            current = self._data.get(key)
+            if current is None:
+                continue
+            if not is_list(current):
+                return True
+            if _list_items(current):
+                return True
+        return False
+
+    def blmpop_ready(self, keys) -> bool:
+        """Whether a BLMPOP over ``keys`` should submit now
+        rather than keep waiting (v0.150.0): True when the
+        first existing key either holds elements to pop or
+        holds a non-list (the pop then fails WRONGTYPE at
+        apply time, so waiting could never help — a later key
+        becoming ready does not change that the first existing
+        key decides), False when every key is missing or an
+        empty list. Raises ValueError for bad keys. Pure read:
+        no log entry, no state change — the leader's blocking
+        wait uses it to decide whether there is anything to
+        pop yet, and the pop itself is still decided at apply
+        time, exactly as ``bzpop_ready`` serves BZMPOP."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError(
+                "blmpop keys must be a list of 1 to 1000 strings")
+        for key in keys:
+            current = self._data.get(key)
+            if current is None:
+                continue
+            if not is_list(current):
+                return True
+            if _list_items(current):
+                return True
+        return False
 
     def xreadgroup_peek(self, key: str, group: str,
                         count: int | None = None,
