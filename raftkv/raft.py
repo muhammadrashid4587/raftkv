@@ -7587,6 +7587,42 @@ class RaftNode:
             elif op == "expire":
                 return {"type": "client_response", "status": "error",
                         "error": "expire requires ttl_entries"}
+        if op in ("expire", "expireat", "pexpireat"):
+            # Redis 7's expiry condition flags (v0.145.0),
+            # decided at apply time like a CAS, not here: NX
+            # sets only when the key has no deadline, XX only
+            # when it has one, GT / LT only when the new
+            # deadline is strictly greater / less than the
+            # recorded one of the same kind. Validated here, on
+            # the leader, before the command is ever logged —
+            # each flag is a bare boolean, NX never rides with
+            # XX, GT, or LT, and GT and LT never together
+            # (Redis rejects both combinations; XX may combine
+            # with GT or LT) — so a malformed combination is a
+            # client error, not a log entry. Whether the
+            # condition holds is the entry's result.
+            for field in ("nx", "xx", "gt", "lt"):
+                if (msg.get(field) is not None
+                        and msg[field] is not True):
+                    return {"type": "client_response",
+                            "status": "error",
+                            "error": f"{op} {field.upper()} takes "
+                                     "no argument"}
+            if msg.get("nx") and (msg.get("xx") or msg.get("gt")
+                                  or msg.get("lt")):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"{op} NX and XX, GT or LT "
+                                 "options at the same time are "
+                                 "not compatible"}
+            if msg.get("gt") and msg.get("lt"):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"{op} GT and LT options at the "
+                                 "same time are not compatible"}
+            for field in ("nx", "xx", "gt", "lt"):
+                if msg.get(field):
+                    command[field] = True
         if op == "set":
             # Redis SET options, decided at apply time like a
             # CAS, not here: NX sets only when the key does not

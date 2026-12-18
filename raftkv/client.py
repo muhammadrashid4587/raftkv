@@ -342,7 +342,9 @@ class Session:
                             "key": key, "value": value,
                             "seconds": seconds})
 
-    def expire(self, key: str, entries: int) -> dict:
+    def expire(self, key: str, entries: int, nx: bool = False,
+               xx: bool = False, gt: bool = False,
+               lt: bool = False) -> dict:
         """Set a deadline on a key that already exists: the key is
         purged when the log reaches this entry's index + ``entries``
         — the same log-index units as a ``set`` with ``ttl_entries``,
@@ -353,11 +355,32 @@ class Session:
         write like ``set``: it appends a log entry, carries a session
         request id (a retry returns the first attempt's result
         instead of setting the deadline twice), and advances the
-        write watermark from the reply's index."""
-        return self._write({"type": "client", "op": "expire",
-                            "key": key, "ttl_entries": entries})
+        write watermark from the reply's index.
+        The condition flags are Redis 7's (v0.145.0), decided
+        at apply time against the deadline recorded at that
+        point in the log: ``nx`` sets only when the key has no
+        deadline of either kind, ``xx`` only when it has one,
+        ``gt`` / ``lt`` only when the new deadline is strictly
+        greater / less than the recorded one of the same kind
+        (a key with none counts as infinite, so ``gt`` never
+        sets on it and ``lt`` always does; ``xx`` may combine
+        with ``gt`` / ``lt``, ``nx`` with nothing, ``gt`` and
+        ``lt`` never together). A condition not met answers 0
+        and leaves the deadline untouched, naming it in
+        ``deadline`` / ``wall_deadline``; a ``gt`` / ``lt``
+        against the other deadline kind is never met, since a
+        log index and a Unix time name no order."""
+        msg = {"type": "client", "op": "expire", "key": key,
+               "ttl_entries": entries}
+        for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                            ("lt", lt)):
+            if flag:
+                msg[field] = True
+        return self._write(msg)
 
-    def expireat(self, key: str, timestamp: int) -> dict:
+    def expireat(self, key: str, timestamp: int,
+                 nx: bool = False, xx: bool = False,
+                 gt: bool = False, lt: bool = False) -> dict:
         """Set an absolute wall-clock deadline on a key that
         already exists, Redis EXPIREAT: the key dies when the wall
         clock reaches ``timestamp`` — Unix seconds, fixed by the
@@ -373,11 +396,32 @@ class Session:
         set. A write like ``expire``: it appends a log entry,
         carries a session request id (a retry returns the first
         attempt's result instead of setting the deadline twice),
-        and advances the write watermark from the reply's index."""
-        return self._write({"type": "client", "op": "expireat",
-                            "key": key, "timestamp": timestamp})
+        and advances the write watermark from the reply's index.
+        The condition flags are Redis 7's (v0.145.0), decided
+        at apply time against the deadline recorded at that
+        point in the log: ``nx`` sets only when the key has no
+        deadline of either kind, ``xx`` only when it has one,
+        ``gt`` / ``lt`` only when the new deadline is strictly
+        greater / less than the recorded one of the same kind
+        (a key with none counts as infinite, so ``gt`` never
+        sets on it and ``lt`` always does; ``xx`` may combine
+        with ``gt`` / ``lt``, ``nx`` with nothing, ``gt`` and
+        ``lt`` never together). A condition not met answers 0
+        and leaves the deadline untouched, naming it in
+        ``deadline`` / ``wall_deadline``; a ``gt`` / ``lt``
+        against the other deadline kind is never met, since a
+        log index and a Unix time name no order."""
+        msg = {"type": "client", "op": "expireat", "key": key,
+               "timestamp": timestamp}
+        for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                            ("lt", lt)):
+            if flag:
+                msg[field] = True
+        return self._write(msg)
 
-    def pexpireat(self, key: str, timestamp_ms: int) -> dict:
+    def pexpireat(self, key: str, timestamp_ms: int,
+                  nx: bool = False, xx: bool = False,
+                  gt: bool = False, lt: bool = False) -> dict:
         """Set an absolute wall-clock deadline on a key that
         already exists, Redis PEXPIREAT: the same as
         ``expireat``, but ``timestamp_ms`` names the deadline in
@@ -390,9 +434,28 @@ class Session:
         outright and still answers 1, with ``deleted`` set. A
         write like ``expireat``: it appends a log entry, carries
         a session request id, and advances the write watermark
-        from the reply's index."""
-        return self._write({"type": "client", "op": "pexpireat",
-                            "key": key, "timestamp_ms": timestamp_ms})
+        from the reply's index.
+        The condition flags are Redis 7's (v0.145.0), decided
+        at apply time against the deadline recorded at that
+        point in the log: ``nx`` sets only when the key has no
+        deadline of either kind, ``xx`` only when it has one,
+        ``gt`` / ``lt`` only when the new deadline is strictly
+        greater / less than the recorded one of the same kind
+        (a key with none counts as infinite, so ``gt`` never
+        sets on it and ``lt`` always does; ``xx`` may combine
+        with ``gt`` / ``lt``, ``nx`` with nothing, ``gt`` and
+        ``lt`` never together). A condition not met answers 0
+        and leaves the deadline untouched, naming it in
+        ``deadline`` / ``wall_deadline``; a ``gt`` / ``lt``
+        against the other deadline kind is never met, since a
+        log index and a Unix time name no order."""
+        msg = {"type": "client", "op": "pexpireat", "key": key,
+               "timestamp_ms": timestamp_ms}
+        for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                            ("lt", lt)):
+            if flag:
+                msg[field] = True
+        return self._write(msg)
 
     def persist(self, key: str) -> dict:
         """Remove a key's deadline, Redis PERSIST: whichever
@@ -481,6 +544,7 @@ class Session:
             {"op": "hset", "key": k, "pairs": [[f1, v1], [f2, v2]]}
             {"op": "setex", "key": k, "value": v, "seconds": n}
             {"op": "expireat", "key": k, "timestamp": t}
+            {"op": "expireat", "key": k, "timestamp": t, "gt": True}
             {"op": "pexpireat", "key": k, "timestamp_ms": t}
             {"op": "persist", "key": k}
 
@@ -5296,6 +5360,10 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     log time — ``expireat`` a string key and a positive integer
     ``timestamp`` (Unix seconds), ``pexpireat`` a string key and
     a positive integer ``timestamp_ms`` (Unix milliseconds),
+    ``expireat`` / ``pexpireat`` also take the optional bare
+    condition flags ``nx`` / ``xx`` / ``gt`` / ``lt`` (v0.145.0,
+    Redis 7: NX never with XX, GT, or LT; GT and LT never
+    together; XX may combine with GT or LT),
     ``persist`` a string key and nothing else,
     ``zunionstore`` / ``zinterstore`` a string destination key
     and a non-empty list of at most 1000 string source keys,
@@ -6832,6 +6900,37 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline pexpireat timestamp_ms "
                                    "must be a positive integer"}
         msg["timestamp_ms"] = ts
+    if name in ("expireat", "pexpireat"):
+        # The NX / XX / GT / LT condition flags ride along with
+        # a pipelined expireat / pexpireat, validated here so a
+        # malformed one never goes on the wire: bare booleans,
+        # NX never with XX, GT, or LT, GT and LT never
+        # together — the same shapes the server enforces.
+        for field in ("nx", "xx", "gt", "lt"):
+            if (op.get(field) is not None
+                    and op[field] is not True):
+                return None, {"type": "client_response",
+                              "status": "error",
+                              "error": f"pipeline {name} "
+                                       f"{field.upper()} takes "
+                                       "no argument"}
+        if op.get("nx") and (op.get("xx") or op.get("gt")
+                             or op.get("lt")):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": f"pipeline {name} NX and XX, "
+                                   "GT or LT options at the "
+                                   "same time are not "
+                                   "compatible"}
+        if op.get("gt") and op.get("lt"):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": f"pipeline {name} GT and LT "
+                                   "options at the same time "
+                                   "are not compatible"}
+        for field in ("nx", "xx", "gt", "lt"):
+            if op.get(field):
+                msg[field] = True
     if name == "getex":
         # At most one expiry option rides along with a pipelined
         # getex, validated here so a malformed one never goes on
@@ -7095,7 +7194,8 @@ def pttl(node_addr: tuple[str, int], key: str,
 
 
 def expire(node_addr: tuple[str, int], key: str, entries: int,
-           timeout: float = 12.0) -> dict:
+           nx: bool = False, xx: bool = False, gt: bool = False,
+           lt: bool = False, timeout: float = 12.0) -> dict:
     """Set a deadline on an existing key, following leader redirects
     like ``request``.
 
@@ -7104,10 +7204,18 @@ def expire(node_addr: tuple[str, int], key: str, entries: int,
     ``set`` with ``ttl_entries``. The reply is the plain expire
     response (``status`` ``ok`` with ``expire`` 1 when the key
     exists — plus ``deadline``, the absolute log index at which the
-    key is purged — and 0 when it does not, like Redis's EXPIRE)."""
-    return request(node_addr, {"type": "client", "op": "expire",
-                               "key": key, "ttl_entries": entries},
-                   timeout=timeout)
+    key is purged — and 0 when it does not, like Redis's EXPIRE).
+    The ``nx`` / ``xx`` / ``gt`` / ``lt`` condition flags
+    (v0.145.0) are decided at apply time exactly as
+    ``Session.expire`` documents them; a condition not met
+    answers 0 with the recorded deadline named."""
+    msg = {"type": "client", "op": "expire", "key": key,
+           "ttl_entries": entries}
+    for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                        ("lt", lt)):
+        if flag:
+            msg[field] = True
+    return request(node_addr, msg, timeout=timeout)
 
 
 def setex(node_addr: tuple[str, int], key: str, value: str,
@@ -7127,7 +7235,8 @@ def setex(node_addr: tuple[str, int], key: str, value: str,
 
 
 def expireat(node_addr: tuple[str, int], key: str, timestamp: int,
-             timeout: float = 12.0) -> dict:
+             nx: bool = False, xx: bool = False, gt: bool = False,
+             lt: bool = False, timeout: float = 12.0) -> dict:
     """Set an absolute wall-clock deadline on an existing key,
     following leader redirects like ``request``.
 
@@ -7139,14 +7248,24 @@ def expireat(node_addr: tuple[str, int], key: str, timestamp: int,
     ``wall_deadline``, the absolute Unix time at which the key is
     purged — and 0 when it does not, like Redis's EXPIREAT). A
     timestamp already past deletes the key outright and still
-    answers 1, with ``deleted`` set."""
-    return request(node_addr, {"type": "client", "op": "expireat",
-                               "key": key, "timestamp": timestamp},
-                   timeout=timeout)
+    answers 1, with ``deleted`` set. The ``nx`` / ``xx`` /
+    ``gt`` / ``lt`` condition flags (v0.145.0) are decided at
+    apply time exactly as ``Session.expireat`` documents them;
+    a condition not met answers 0, deletes nothing, and names
+    the recorded deadline."""
+    msg = {"type": "client", "op": "expireat", "key": key,
+           "timestamp": timestamp}
+    for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                        ("lt", lt)):
+        if flag:
+            msg[field] = True
+    return request(node_addr, msg, timeout=timeout)
 
 
 def pexpireat(node_addr: tuple[str, int], key: str,
-              timestamp_ms: int, timeout: float = 12.0) -> dict:
+              timestamp_ms: int, nx: bool = False,
+              xx: bool = False, gt: bool = False,
+              lt: bool = False, timeout: float = 12.0) -> dict:
     """Set an absolute wall-clock deadline on an existing key,
     following leader redirects like ``request``.
 
@@ -7159,11 +7278,16 @@ def pexpireat(node_addr: tuple[str, int], key: str,
     ``wall_deadline``, the deadline in seconds — and 0 when it
     does not, like Redis's PEXPIREAT). A timestamp already past
     deletes the key outright and still answers 1, with ``deleted``
-    set."""
-    return request(node_addr, {"type": "client", "op": "pexpireat",
-                               "key": key,
-                               "timestamp_ms": timestamp_ms},
-                   timeout=timeout)
+    set. The ``nx`` / ``xx`` / ``gt`` / ``lt`` condition flags
+    (v0.145.0) are decided at apply time exactly as
+    ``Session.pexpireat`` documents them."""
+    msg = {"type": "client", "op": "pexpireat", "key": key,
+           "timestamp_ms": timestamp_ms}
+    for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                        ("lt", lt)):
+        if flag:
+            msg[field] = True
+    return request(node_addr, msg, timeout=timeout)
 
 
 def persist(node_addr: tuple[str, int], key: str,
@@ -10884,6 +11008,22 @@ def main(argv: list[str] | None = None) -> int:
                           help="log entries until the key is purged: "
                                "the deadline is this entry's log "
                                "index + entries (1-1000000)")
+    p_expire.add_argument("--nx", action="store_true",
+                        help="set the deadline only when the key "
+                             "has none, Redis NX")
+    p_expire.add_argument("--xx", action="store_true",
+                        help="set the deadline only when the key "
+                             "already has one, Redis XX (may "
+                             "combine with --gt / --lt)")
+    p_expire.add_argument("--gt", action="store_true",
+                        help="set the deadline only when it is "
+                             "greater than the recorded one of "
+                             "the same kind, Redis GT")
+    p_expire.add_argument("--lt", action="store_true",
+                        help="set the deadline only when it is "
+                             "less than the recorded one of the "
+                             "same kind, Redis LT (a key with no "
+                             "deadline counts as infinite)")
     p_expire.add_argument("--client-id", default=None,
                           help="session id for at-most-once writes: a "
                                "retry with the same client id + request "
@@ -10923,6 +11063,22 @@ def main(argv: list[str] | None = None) -> int:
     p_expireat.add_argument("timestamp", type=int,
                             help="absolute Unix time in seconds at "
                                  "which the key is purged")
+    p_expireat.add_argument("--nx", action="store_true",
+                        help="set the deadline only when the key "
+                             "has none, Redis NX")
+    p_expireat.add_argument("--xx", action="store_true",
+                        help="set the deadline only when the key "
+                             "already has one, Redis XX (may "
+                             "combine with --gt / --lt)")
+    p_expireat.add_argument("--gt", action="store_true",
+                        help="set the deadline only when it is "
+                             "greater than the recorded one of "
+                             "the same kind, Redis GT")
+    p_expireat.add_argument("--lt", action="store_true",
+                        help="set the deadline only when it is "
+                             "less than the recorded one of the "
+                             "same kind, Redis LT (a key with no "
+                             "deadline counts as infinite)")
     p_expireat.add_argument("--client-id", default=None,
                             help="session id for at-most-once writes: a "
                                  "retry with the same client id + request "
@@ -10943,6 +11099,22 @@ def main(argv: list[str] | None = None) -> int:
     p_pexpireat.add_argument("timestamp_ms", type=int,
                              help="absolute Unix time in milliseconds "
                                   "at which the key is purged")
+    p_pexpireat.add_argument("--nx", action="store_true",
+                        help="set the deadline only when the key "
+                             "has none, Redis NX")
+    p_pexpireat.add_argument("--xx", action="store_true",
+                        help="set the deadline only when the key "
+                             "already has one, Redis XX (may "
+                             "combine with --gt / --lt)")
+    p_pexpireat.add_argument("--gt", action="store_true",
+                        help="set the deadline only when it is "
+                             "greater than the recorded one of "
+                             "the same kind, Redis GT")
+    p_pexpireat.add_argument("--lt", action="store_true",
+                        help="set the deadline only when it is "
+                             "less than the recorded one of the "
+                             "same kind, Redis LT (a key with no "
+                             "deadline counts as infinite)")
     p_pexpireat.add_argument("--client-id", default=None,
                              help="session id for at-most-once writes: a "
                                   "retry with the same client id + request "
@@ -13219,13 +13391,22 @@ def main(argv: list[str] | None = None) -> int:
         msg["value"] = args.value
     if op == "expire":
         msg["ttl_entries"] = args.entries
+        for field in ("nx", "xx", "gt", "lt"):
+            if getattr(args, field):
+                msg[field] = True
     if op == "setex":
         msg["value"] = args.value
         msg["seconds"] = args.seconds
     if op == "expireat":
         msg["timestamp"] = args.timestamp
+        for field in ("nx", "xx", "gt", "lt"):
+            if getattr(args, field):
+                msg[field] = True
     if op == "pexpireat":
         msg["timestamp_ms"] = args.timestamp_ms
+        for field in ("nx", "xx", "gt", "lt"):
+            if getattr(args, field):
+                msg[field] = True
     if op == "incr":
         msg["by"] = args.by
     if op == "incrbyfloat":

@@ -490,6 +490,36 @@ logic and the failure handling, not the key-value API on top.
   would have lived beyond naming the deadline it removed —
   for a log-entry key that index is exact, but how much
   wall-clock time it stood for was never knowable.
+- **Conditional expiry** — since v0.145.0 `expire`,
+  `expireat`, and `pexpireat` carry Redis 7's condition flags
+  (`Session.expire(k, N, nx=True)`, `client.expireat(addr, k,
+  ts, gt=True)`, `expire key N --xx --gt` on the CLI, and the
+  flags on pipelined `expireat` / `pexpireat` ops): NX sets
+  the deadline only when the key has none, XX only when it
+  has one, GT / LT only when the new deadline is strictly
+  greater / less than the recorded one. A key with no
+  deadline counts as an infinite TTL for GT / LT, exactly as
+  Redis has it, so GT never sets on a persistent key and LT
+  always does; XX may combine with GT or LT, NX with
+  nothing, and GT and LT never together — the invalid
+  combinations are client errors that append no log entry.
+  The condition is decided at apply time, at the entry's
+  exact position in the log, against whichever deadline kind
+  is recorded, so every replica and a dedup retry decide
+  identically: a condition not met answers 0, leaves value
+  and deadline untouched, and names the recorded deadline in
+  `deadline` / `wall_deadline`, the dual reporting the TTL
+  queries do. NX / XX are kind-blind — a key holds at most
+  one kind, so either kind counts as having a deadline, and
+  a winning conditional expire switches kind like an
+  unconditional one. The honest limit is GT / LT across
+  kinds: a new log-entry index against a recorded Unix time
+  (or the reverse) names no order, since how much wall-clock
+  time a log distance stands for is unknowable, so a
+  cross-kind GT / LT is never met and the recorded deadline
+  stands, rather than inventing a conversion. A deadline
+  already past still deletes outright, but only when its
+  condition is met.
 - **SET NX / XX / KEEPTTL** — since v0.50.0 `set key value
   [--nx | --xx] [--keepttl]` (`Session.set(k, v, nx=True, ...)`,
   `set key value --nx` on the CLI) carries Redis's SET options:
@@ -7438,3 +7468,39 @@ entries left in `log.jsonl` are dropped by their index on reload.
   proposed by the next run — candidate: EXPIRE with the NX /
   XX / GT / LT condition flags Redis 7 added, decided at
   apply time against whichever deadline kind is recorded.
+  Since v0.145.0 conditional expiry is here: `expire` /
+  `expireat` / `pexpireat` take Redis 7's NX / XX / GT / LT
+  flags (`nx=` / `xx=` / `gt=` / `lt=` on the session and
+  module forms, `--nx` / `--xx` / `--gt` / `--lt` on the
+  CLI, the bare flags on pipelined `expireat` / `pexpireat`
+  ops), decided at apply time against whichever deadline
+  kind is recorded at that point in the log: NX only with
+  no deadline, XX only with one, GT / LT only strictly
+  greater / less than the recorded one, a persistent key
+  counting as infinite so GT never sets on it and LT always
+  does, XX allowed with GT / LT, NX with nothing, GT and LT
+  never together — invalid combinations are client errors
+  appending nothing. A condition not met answers 0, deletes
+  nothing even when the new deadline is already past, and
+  names the recorded deadline in `deadline` /
+  `wall_deadline`; a winning one switches deadline kind
+  like an unconditional expire, and a past deadline deletes
+  outright only when its condition is met.
+  `tests/test_expire_flags.py` proves it: store-level NX / XX
+  kind-blindness in both directions, strict GT / LT in both
+  kinds (equal is neither), the infinite-TTL rule with XX
+  combined, cross-kind GT / LT refusing both ways with the
+  recorded deadline named, conditional past-deadline
+  deletion, and cluster answers for session, pipeline,
+  module, follower-redirect, dedup-retry, and CLI forms,
+  invalid combinations appending nothing, and no watch
+  event for a pure deadline change. The honest limit is the
+  cross-kind comparison itself: a log index and a Unix time
+  name no order, so GT / LT across kinds is never met
+  rather than converted — a caller who wants to extend a
+  wall deadline must say so in wall time. The roadmap is
+  exhausted again, so the next real thing is a new roadmap
+  item grounded in this project's purpose, proposed by the
+  next run — candidate: PEXPIRE, the relative wall-clock
+  millisecond expiry, leader-fixed like `setex` and carrying
+  the same NX / XX / GT / LT conditions.

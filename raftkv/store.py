@@ -1962,6 +1962,19 @@ class KVStore:
                 return {"type": "client_response", "status": "ok",
                         "expire": 0}
             deadline = index + ttl
+            if not self._expire_condition_met(key, command,
+                                              deadline, "log"):
+                # NX / XX / GT / LT not met (v0.145.0): answer
+                # 0 and leave value and deadline exactly as
+                # they were, naming the recorded deadline on
+                # both sides — the dual reporting the TTL
+                # queries do — so a cross-kind GT / LT refusal
+                # still tells the caller what is recorded.
+                return {"type": "client_response", "status": "ok",
+                        "expire": 0,
+                        "deadline": self._expiry.get(key),
+                        "wall_deadline":
+                            self._wall_expiry.get(key)}
             self._expiry[key] = deadline
             # Like a set with a TTL, this drops any wall-clock
             # deadline the key had (v0.142.0): a key holds at
@@ -2007,6 +2020,17 @@ class KVStore:
             if key not in self._data:
                 return {"type": "client_response", "status": "ok",
                         op: 0}
+            if not self._expire_condition_met(
+                    key, command, float(deadline), "wall"):
+                # NX / XX / GT / LT not met (v0.145.0): answer
+                # 0, delete nothing even when the new deadline
+                # is already past, and name the recorded
+                # deadline on both sides, like ``expire``.
+                return {"type": "client_response", "status": "ok",
+                        op: 0,
+                        "deadline": self._expiry.get(key),
+                        "wall_deadline":
+                            self._wall_expiry.get(key)}
             if command.get("delete_now"):
                 del self._data[key]
                 idx = bisect.bisect_left(self._keys, key)
@@ -6657,6 +6681,48 @@ class KVStore:
                     "value": new, "length": len(new)}
         else:
             raise ValueError(f"unknown command op: {op!r}")
+
+    def _expire_condition_met(self, key: str, command: dict,
+                              new_deadline, kind: str) -> bool:
+        """Decide an expire family's NX / XX / GT / LT condition
+        (v0.145.0, Redis 7) against the deadline recorded at
+        this exact point in the log. NX sets only when the key
+        has no deadline of either kind, XX only when it has
+        one — existence is kind-blind, since a key holds at
+        most one kind. GT / LT compare strictly against the
+        current deadline, and a key with none counts as an
+        infinite TTL, exactly as Redis has it: GT never sets
+        on a persistent key, LT always does (XX combined with
+        either still requires an existing deadline first).
+        The honest dual-deadline limit: GT / LT can only
+        compare like with like — a new log-entry index against
+        a recorded wall-clock time (or the reverse) names no
+        order anyone could agree on, since how much wall time
+        a log distance stands for is unknowable — so a
+        cross-kind GT / LT is not met and the recorded
+        deadline is left untouched, rather than inventing a
+        conversion. Pure function of (state, command), like
+        every apply result, so dedup retries and replicas all
+        decide identically."""
+        log_deadline = self._expiry.get(key)
+        wall_deadline = self._wall_expiry.get(key)
+        has = log_deadline is not None or wall_deadline is not None
+        if command.get("nx") and has:
+            return False
+        if command.get("xx") and not has:
+            return False
+        if command.get("gt") or command.get("lt"):
+            if not has:
+                return bool(command.get("lt"))
+            current = (log_deadline if kind == "log"
+                       else wall_deadline)
+            if current is None:
+                return False
+            if command.get("gt") and not new_deadline > current:
+                return False
+            if command.get("lt") and not new_deadline < current:
+                return False
+        return True
 
     def expire_up_to(self, index: int) -> list[str]:
         """Drop every key whose deadline is at or before ``index``
