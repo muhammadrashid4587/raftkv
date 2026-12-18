@@ -137,6 +137,27 @@ def _validate_blmove_args(source, destination, timeout,
     return None
 
 
+def _validate_wait_args(numreplicas, timeout_ms):
+    """Validate WAIT arguments the way the leader does; return
+    an error response dict, or None when they are well-formed.
+    ``timeout_ms`` is milliseconds (Redis's spelling), 0
+    meaning wait up to the server's cap."""
+    if (not isinstance(numreplicas, int)
+            or isinstance(numreplicas, bool)
+            or numreplicas < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "wait numreplicas must be a "
+                         "non-negative integer"}
+    if (not isinstance(timeout_ms, int)
+            or isinstance(timeout_ms, bool)
+            or timeout_ms < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "wait timeout_ms must be a "
+                         "non-negative integer number of "
+                         "milliseconds"}
+    return None
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -3210,6 +3231,41 @@ class Session:
         ``brpop_failed`` / ``wrongtype``. One-shot, not
         pooled, and not a pipeline op, like ``blpop``."""
         return self._blocking_list_pop("brpop", keys, timeout)
+
+    def wait(self, numreplicas: int,
+             timeout_ms: int = 0) -> dict:
+        """Block until at least ``numreplicas`` followers have
+        acknowledged this session's last write, or
+        ``timeout_ms`` expires (0 waits up to the server's
+        25s cap) — Redis WAIT. The target is the session's
+        write watermark, so the wait covers exactly the
+        writes this session saw acknowledged (with no write
+        yet, the leader's commit index at arrival). The reply
+        carries ``wait`` — followers at the target when it
+        answered, the leader never counting — plus
+        ``timed_out`` and the ``index`` / ``term`` waited on.
+        A committed write already has a majority, so WAIT
+        only blocks for the followers past that majority —
+        WAIT naming every follower is the "on every replica"
+        guarantee commit alone does not give. Nothing is
+        appended and no request id is spent: it is a wait,
+        not a write, and the watermark does not move. Bad
+        arguments are answered locally; goes one-shot, not
+        pooled, so the wait pins nothing — and it is not a
+        pipeline op, like ``blpop``."""
+        error = _validate_wait_args(numreplicas, timeout_ms)
+        if error is not None:
+            return error
+        wait_s = (25.0 if timeout_ms == 0
+                  else min(timeout_ms / 1000.0, 25.0))
+        msg = {"type": "client", "op": "wait",
+               "numreplicas": numreplicas,
+               "timeout_ms": timeout_ms,
+               "client_id": self.client_id,
+               "min_commit_index": self.last_write_index,
+               "session_term": self.last_write_term}
+        return request(self.node_addr, msg,
+                       timeout=wait_s + 10.0, pool=None)
 
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
@@ -9813,6 +9869,34 @@ def brpop(node_addr: tuple[str, int], keys: list[str],
                               request_timeout)
 
 
+def wait(node_addr: tuple[str, int], numreplicas: int,
+         timeout_ms: int = 0,
+         request_timeout: float | None = None) -> dict:
+    """Block until at least ``numreplicas`` followers have
+    acknowledged every write committed before the call, or
+    ``timeout_ms`` expires (0 waits up to the server's 25s
+    cap), following leader redirects like ``request`` —
+    Redis WAIT. With no session watermark to name, the
+    target is the leader's commit index at arrival. The
+    reply carries ``wait`` (followers at the target, the
+    leader never counting), ``timed_out``, and the
+    ``index`` / ``term`` waited on. Bad arguments are
+    answered locally and never go on the wire;
+    ``request_timeout`` defaults to the wait plus 10s
+    headroom so a WAIT is never cut off by its own client."""
+    error = _validate_wait_args(numreplicas, timeout_ms)
+    if error is not None:
+        return error
+    if request_timeout is None:
+        wait_s = (25.0 if timeout_ms == 0
+                  else min(timeout_ms / 1000.0, 25.0))
+        request_timeout = wait_s + 10.0
+    return request(node_addr, {"type": "client", "op": "wait",
+                               "numreplicas": numreplicas,
+                               "timeout_ms": timeout_ms},
+                   timeout=request_timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13085,6 +13169,20 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
         _p.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_wait = sub.add_parser(
+        "wait",
+        help="block until NUMREPLICAS followers have "
+             "acknowledged every write committed before the "
+             "call, or TIMEOUT milliseconds expire (0 waits "
+             "up to the server cap); prints how many "
+             "followers had acknowledged when it answered")
+    p_wait.add_argument("numreplicas", type=int,
+                        help="followers that must acknowledge "
+                             "(0 answers at once)")
+    p_wait.add_argument("timeout_ms", type=int,
+                        metavar="timeout",
+                        help="milliseconds to wait "
+                             "(0 = server cap)")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -14309,6 +14407,9 @@ def main(argv: list[str] | None = None) -> int:
     elif op in ("bzpopmin", "bzpopmax", "blpop", "brpop"):
         msg["keys"] = args.keys
         msg["timeout"] = args.block_timeout
+    elif op == "wait":
+        msg["numreplicas"] = args.numreplicas
+        msg["timeout_ms"] = args.timeout_ms
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -14905,6 +15006,10 @@ def main(argv: list[str] | None = None) -> int:
         wait = (25.0 if args.block_timeout == 0
                 else min(args.block_timeout, 25.0))
         timeout = max(timeout, wait + 10.0)
+    if op == "wait":
+        wait_s = (25.0 if args.timeout_ms == 0
+                  else min(args.timeout_ms / 1000.0, 25.0))
+        timeout = max(timeout, wait_s + 10.0)
     resp = request((host, int(port)), msg, timeout=timeout)
     status = resp.get("status")
     if status == "ok":
@@ -15080,6 +15185,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(popped))
             else:
                 print(popped if popped is not None else "(nil)")
+        elif op == "wait":
+            print(resp.get("wait"))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

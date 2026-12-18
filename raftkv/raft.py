@@ -3370,6 +3370,83 @@ class RaftNode:
                      "error": "min_commit_index must be >= 0"})
         return (min_index, session_term, None)
 
+    def _on_wait(self, msg: dict) -> dict:
+        """Serve WAIT (v0.154.0): block on the leader until at
+        least ``numreplicas`` followers have acknowledged the
+        target log index, or ``timeout_ms`` expires (0 waits up
+        to the WATCH_MAX_TIMEOUT cap, like the other blocking
+        ops) — Redis WAIT, with Raft's match_index as the
+        acknowledgement: a follower counts once the leader
+        knows it holds every entry up to the target, which is
+        strictly stronger than commit (a majority) when
+        numreplicas names every follower. The target is the
+        session's last acknowledged write (``min_commit_index``)
+        when the client names one — Redis's "previous writes on
+        this connection" — else the leader's commit index at
+        arrival, so a bare WAIT covers every write committed
+        before it. Nothing is appended: WAIT is a wait
+        instruction for this leader, not a log entry, so it
+        cannot move its own target. The reply carries ``wait``
+        (followers at the target when it answered — the leader
+        itself never counts, like Redis's master), ``timed_out``,
+        and the ``index`` / ``term`` waited on. A follower
+        redirects, like every leader-only op; losing leadership
+        mid-wait redirects too, and the client re-sends to the
+        new leader (a session's target rides along, a bare
+        WAIT re-reads the new leader's commit index).
+        Learners count: they are replicas holding the log,
+        even though they never vote. ``numreplicas`` 0 answers
+        at once with the current count."""
+        numreplicas = msg.get("numreplicas")
+        if (not isinstance(numreplicas, int)
+                or isinstance(numreplicas, bool)
+                or numreplicas < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "wait numreplicas must be a "
+                             "non-negative integer"}
+        timeout_ms = msg.get("timeout_ms", 0)
+        if (not isinstance(timeout_ms, int)
+                or isinstance(timeout_ms, bool)
+                or timeout_ms < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "wait timeout_ms must be a "
+                             "non-negative integer number of "
+                             "milliseconds"}
+        min_index, _session_term, error = \
+            self._parse_read_params(msg)
+        if error is not None:
+            return error
+        wait_s = (WATCH_MAX_TIMEOUT if timeout_ms == 0
+                  else min(timeout_ms / 1000.0,
+                           WATCH_MAX_TIMEOUT))
+        deadline = time.monotonic() + wait_s
+        with self.lock:
+            term = self.current_term
+            target = min_index if min_index > 0 \
+                else self.commit_index
+            while True:
+                if (self.role != "leader"
+                        or self.current_term != term):
+                    return self._redirect()
+                count = sum(
+                    1 for peer in self.peers
+                    if self.match_index.get(peer, 0) >= target)
+                if numreplicas == 0 or count >= numreplicas:
+                    return {"type": "client_response",
+                            "status": "ok", "wait": count,
+                            "timed_out": False,
+                            "index": target, "term": term}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"type": "client_response",
+                            "status": "ok", "wait": count,
+                            "timed_out": True,
+                            "index": target, "term": term}
+                # Woken by an ack advancing match_index (see
+                # _apply_append_reply); the slice cap also
+                # re-checks leadership if no ack ever comes.
+                self.commit_cond.wait(min(remaining, 0.05))
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -3774,6 +3851,11 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
+        if op == "wait":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_wait(msg)
         if op == "mget":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -11444,6 +11526,10 @@ class RaftNode:
             self._pipeline_acks[peer] = self._pipeline_acks.get(peer, 0) + 1
             self._pipeline_failures[peer] = 0
             self._advance_commit()
+            # match_index moved even when commit did not (the
+            # second follower acking an already-committed entry):
+            # a WAIT counting replicas must wake for it.
+            self.commit_cond.notify_all()
             # A removed peer just reported a commit index at or past
             # its removal entry: it has applied the removal, so it
             # knows it is out. Stop replicating to it now — keeping it
@@ -11776,6 +11862,7 @@ class RaftNode:
                 self._pipeline_acks[peer] = self._pipeline_acks.get(peer, 0) + 1
                 self._pipeline_failures[peer] = 0
                 self._advance_commit()
+                self.commit_cond.notify_all()
                 return True
         return False
 

@@ -8000,3 +8000,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   project's purpose, proposed by the next run —
   candidate: WAIT, blocking until a write is acknowledged
   by a given number of replicas.
+  Since v0.154.0 WAIT is here: `wait numreplicas timeout`
+  (`Session.wait(numreplicas, timeout_ms)`,
+  `client.wait(addr, numreplicas, timeout_ms)`, `wait` on
+  the CLI printing the count) blocks on the leader — up to
+  `timeout` milliseconds, 0 up to the 25s cap — until that
+  many followers have acknowledged the target log index,
+  Redis WAIT with Raft's `match_index` as the
+  acknowledgement. The target is the session's last
+  acknowledged write when a session names one (Redis's
+  previous writes on this connection), else the leader's
+  commit index at arrival, so a bare WAIT covers every
+  write committed before it. The reply carries `wait`
+  (followers at the target when it answered; the leader
+  itself never counts, like Redis's master), `timed_out`,
+  and the `index` / `term` waited on; `numreplicas` 0
+  answers at once with the current count, and learners
+  count, being replicas that hold the log even though
+  they never vote. Nothing is appended — WAIT is a wait
+  instruction for this leader, not a log entry, so it
+  cannot move its own target — and it is not a pipeline
+  op, like `blpop`. A committed write already has a
+  majority, so WAIT only ever blocks for the followers
+  past that majority: naming every follower is the "on
+  every replica" guarantee commit alone does not give.
+  `tests/test_wait.py` proves it: both followers acking
+  with nothing logged, `numreplicas` 0 answering at
+  once, a stopped follower timing out at count 1 and a
+  blocked WAIT waking when it returns and acks,
+  malformed requests appending nothing, and session,
+  module (through a follower redirect), pipeline
+  rejection, and CLI end to end — including asking for
+  more replicas than exist, which times out answering
+  the count there is. The honest limits are the 25s cap
+  on a 0 timeout and the acknowledgement itself: a
+  follower counts when the leader knows it holds the
+  entry, which is what `match_index` proves — there is
+  no separate fsync acknowledgement to wait on. The
+  roadmap is exhausted again, so the next real thing is
+  a new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: WAITAOF, WAIT's
+  fsync sibling.
