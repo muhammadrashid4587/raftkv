@@ -306,6 +306,34 @@ logic and the failure handling, not the key-value API on top.
   error appending nothing, and there is no TTL, as in
   Redis — a `ttl_entries` field is refused rather than
   silently ignored, unlike this repo's `mset` extension.
+- **Multi-key list pop** — since v0.149.0
+  `lmpop k1 k2 ... [--where LEFT|RIGHT] [--count n]`
+  (`Session.lmpop(keys, where, count)`,
+  `client.lmpop(addr, keys, where, count)`, `lmpop` on the
+  CLI) is Redis LMPOP: keys are tried in order, missing ones
+  skipped, and the first key holding elements pops up to
+  `count` of them (default 1) — head first under LEFT (the
+  default), tail first under RIGHT, the order an `lpop` /
+  `rpop` count answers in. The reply carries `lmpop` —
+  `[key, [element, ...]]`, naming the key popped from — or
+  None when every key is missing. The outcome is decided at
+  apply time, like a CAS, so a retry with the same session
+  id returns the first attempt's key and elements instead of
+  popping twice. A non-list at the first existing key fails
+  `lmpop_failed` / `wrongtype` and writes nothing, even when
+  a later key holds a list; a non-list after the key popped
+  from is never looked at. Popping the last element deletes
+  that key, deadline and all, firing a `del` watch event; a
+  pop leaving elements keeps the deadline and fires `set`.
+  It rides the same write path as an `lpop` — group-commit
+  batching, dedup, the response's log index advancing a
+  session's watermark — and `{"op": "lmpop", "keys": [...],
+  "where": "LEFT", "count": n}` is a pipeline op too. At
+  most 1000 candidate keys, the `zmpop` cap; bad keys, where,
+  or count are client errors appending nothing. The honest
+  limit is that it never waits: every key missing answers
+  None at once — there is no blocking form yet, unlike
+  `bzmpop` for sorted sets.
 - **Get-and-set** — since v0.42.0 `getset key value`
   (`Session.getset(k, v)`, `client.getset(addr, k, v)`, `getset key
   value` on the CLI) atomically sets the key and answers with the
@@ -7678,3 +7706,30 @@ entries left in `log.jsonl` are dropped by their index on reload.
   new roadmap item grounded in this project's purpose,
   proposed by the next run — candidate: LMPOP, the
   multi-key list pop, decided at apply time like a CAS.
+  Since v0.149.0 LMPOP is here: `lmpop k1 k2 ...
+  [--where LEFT|RIGHT] [--count n]`
+  (`Session.lmpop(keys, where, count)`,
+  `client.lmpop(addr, keys, where, count)`, `lmpop` on the
+  CLI printing `[key, [element, ...]]` as JSON or `(nil)`)
+  pops from the first non-empty list among the keys —
+  missing keys skipped, head first under LEFT, tail first
+  under RIGHT, at most `count` elements — decided at apply
+  time like a CAS, so a dedup retry returns the first
+  attempt's key and elements. A non-list at the first
+  existing key fails WRONGTYPE writing nothing; popping the
+  last element deletes that key with a `del` watch event, a
+  pop leaving elements keeps its deadline and fires `set`.
+  `tests/test_lmpop.py` proves it: store-level first-key
+  selection in both directions, defaults, all-missing nil,
+  wrongtype ordering, bad arguments raising, and deadline
+  kept then taken on delete; and cluster answers for
+  one-entry replication, watch events, malformed requests
+  appending nothing, session and pipeline forms with
+  malformed ops refused in position, the module form
+  through a follower redirect, the dedup retry, and CLI end
+  to end. The honest limit is that it never waits — no
+  blocking form yet. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run — candidate:
+  BLMPOP, the blocking multi-key list pop, mirroring
+  `bzmpop`'s wait on the leader.

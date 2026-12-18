@@ -2302,11 +2302,11 @@ class RaftNode:
                             self.sm.get(entry["command"]["key"]),
                             "set",
                             index=self.last_applied)
-                elif (op in ("zmpop", "bzmpop", "bzpopmin", "bzpopmax")
+                elif (op in ("lmpop", "zmpop", "bzmpop", "bzpopmin", "bzpopmax")
                         and result is not None
                         and result.get("status") == "ok"
                         and result.get(op) is not None):
-                    # A zmpop that popped members fires on the
+                    # An lmpop / zmpop that popped fires on the
                     # key it popped from — named in the reply,
                     # since the command offered several — like
                     # the change it made: a ``del`` when the
@@ -2611,7 +2611,7 @@ class RaftNode:
                            "sadd", "srem", "spop", "smove",
                            "sinterstore",
                            "sunionstore", "sdiffstore",
-                           "lpush", "rpush", "lpop", "rpop", "lrem",
+                           "lpush", "rpush", "lpop", "rpop", "lmpop", "lrem",
                            "lset", "ltrim", "linsert", "geoadd", "zadd", "zrem",
                            "zremrangebyscore", "zremrangebyrank",
                            "zremrangebylex",
@@ -2723,6 +2723,8 @@ class RaftNode:
         [member, score] pairs, or wrongtype for a zpopmin /
         zpopmax; the [key, pairs] popped, None when every key
         was missing, or wrongtype for a zmpop / bzmpop; the
+        [key, elements] popped, None when every key was
+        missing, or wrongtype for an lmpop; the
         [key, member, score] popped, None on expiry, or
         wrongtype for a bzpopmin / bzpopmax; the count of
         members in the stored set, or
@@ -4040,7 +4042,7 @@ class RaftNode:
                       "sismember", "spop", "srandmember", "smove",
                       "sinterstore", "sunionstore",
                       "sdiffstore",
-                      "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
+                      "lpush", "rpush", "lpop", "rpop", "lmpop", "lrem", "lset", "ltrim", "linsert",
                       "lrange", "llen", "lindex", "lpos",
                       "hlen", "hexists", "hkeys", "hvals", "hmget",
                       "hscan",
@@ -4067,7 +4069,7 @@ class RaftNode:
                       "xgroup_delconsumer", "xgroup_createconsumer",
                       "setex", "psetex") \
                 or (key is None and op not in ("xreadgroup_multi",
-                                        "zmpop", "bzmpop",
+                                        "lmpop", "zmpop", "bzmpop",
                                         "bzpopmin", "bzpopmax")):
             # A multi-stream readgroup names its streams, not one
             # key, and a zmpop names its candidate keys in
@@ -4086,7 +4088,7 @@ class RaftNode:
                              "sismember/spop/srandmember/smove/"
                              "sinterstore/sunionstore/"
                              "sdiffstore/"
-                             "lpush/rpush/lpop/rpop/lrem/lset/ltrim/linsert/lrange/"
+                             "lpush/rpush/lpop/rpop/lmpop/lrem/lset/ltrim/linsert/lrange/"
                              "llen/lindex/lpos/"
                              "hlen/hexists/hkeys/hvals/hmget/hscan/"
                              "geoadd/geodist/"
@@ -6200,6 +6202,42 @@ class RaftNode:
                                      "non-negative integer"}
                 command["count"] = count
 
+        if op == "lmpop":
+            # Pop from the first non-empty list among several
+            # keys, Redis LMPOP: the keys must be a list of 1 to
+            # ZUNIONSTORE_MAX_KEYS strings (the zmpop cap, so one
+            # frame and one log entry stay bounded), ``where``
+            # LEFT or RIGHT — matched case-insensitively and
+            # normalized before logging — and the count a
+            # positive integer (a bool is not one), default 1.
+            # Which key pops, and whether it holds a list, is
+            # decided at apply time, like a CAS. No single
+            # "key": candidates ride in "keys", reply names it.
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > ZUNIONSTORE_MAX_KEYS
+                    or any(not isinstance(k, str) for k in keys)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lmpop takes a list of 1-"
+                                 f"{ZUNIONSTORE_MAX_KEYS} keys"}
+            where = msg.get("where", "LEFT")
+            if (not isinstance(where, str)
+                    or where.upper() not in ("LEFT", "RIGHT")):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lmpop where must be LEFT or RIGHT"}
+            count = msg.get("count", 1)
+            if (not isinstance(count, int)
+                    or isinstance(count, bool) or count < 1):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "lmpop count must be a positive "
+                                 "integer"}
+            command.pop("key", None)
+            command["keys"] = list(keys)
+            command["where"] = where.upper()
+            command["count"] = count
         if op == "lrem":
             # Remove occurrences of an element: count is a
             # required integer of any sign (positive scans

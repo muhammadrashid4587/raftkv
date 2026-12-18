@@ -240,7 +240,7 @@ class Session:
                     "zremrangebyrank_failed",
                     "zremrangebylex_failed",
                     "zincrby_failed", "zpopmin_failed",
-                    "zpopmax_failed", "zmpop_failed", "bzmpop_failed",
+                    "zpopmax_failed", "zmpop_failed", "lmpop_failed", "bzmpop_failed",
                     "bzpopmin_failed", "bzpopmax_failed",
                     "zunionstore_failed", "zinterstore_failed",
                     "zrangestore_failed", "zdiffstore_failed",
@@ -734,7 +734,7 @@ class Session:
                             "zremrangebyrank_failed",
                             "zremrangebylex_failed",
                             "zincrby_failed", "zpopmin_failed",
-                            "zpopmax_failed", "zmpop_failed",
+                            "zpopmax_failed", "zmpop_failed", "lmpop_failed",
                             "zunionstore_failed", "zinterstore_failed",
                             "zrangestore_failed", "zdiffstore_failed",
                             "sinterstore_failed", "sunionstore_failed",
@@ -3037,6 +3037,44 @@ class Session:
         if count is not None:
             msg["count"] = count
         return self._write(msg)
+
+    def lmpop(self, keys: list[str], where: str = "LEFT",
+              count: int = 1) -> dict:
+        """Pop from the first non-empty list among ``keys``,
+        Redis LMPOP: keys tried in order, missing ones skipped,
+        first key holding elements pops up to ``count``
+        (default 1) — head first under ``where="LEFT"`` (the
+        default), tail first under ``"RIGHT"``, matched
+        case-insensitively. Reply carries ``lmpop`` —
+        [key, [element, ...]] — or None when every key is
+        missing. Decided at apply time, so a dedup retry
+        returns the first attempt's key and elements instead
+        of popping twice; a pop leaving elements keeps that
+        key's TTL deadline. A non-list at the first existing
+        key fails ``lmpop_failed`` / ``wrongtype``, even when
+        a later key holds a list. Bad keys, where, or count
+        are answered locally and never go on the wire. The
+        write watermark advances from the reply's index, like
+        any other write — a failed one too, since it still
+        committed its entry."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "lmpop takes a list of 1-1000 keys"}
+        if (not isinstance(where, str)
+                or where.upper() not in ("LEFT", "RIGHT")):
+            return {"type": "client_response", "status": "error",
+                    "error": "lmpop where must be LEFT or RIGHT"}
+        if (not isinstance(count, int)
+                or isinstance(count, bool) or count < 1):
+            return {"type": "client_response", "status": "error",
+                    "error": "lmpop count must be a positive "
+                             "integer"}
+        return self._write({"type": "client", "op": "lmpop",
+                            "keys": list(keys),
+                            "where": where.upper(),
+                            "count": count})
 
     def llen(self, key: str) -> dict:
         """Ask for the number of elements in the list at ``key``,
@@ -5492,7 +5530,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     list of at most 1000 string keys plus an optional ``where``
     of MIN / MAX and an optional positive integer ``count``
     (it names its candidate keys, not one key, so it carries
-    no ``key``)."""
+    no ``key``), ``lmpop`` the same shape over lists with
+    ``where`` LEFT / RIGHT."""
     if not isinstance(op, dict):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be an object with "
@@ -5524,7 +5563,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "hset", "hdel", "sadd", "srem", "spop", "smove",
                     "sinterstore",
                     "sunionstore", "sdiffstore",
-                    "lpush", "rpush", "lpop", "rpop",
+                    "lpush", "rpush", "lpop", "rpop", "lmpop",
                     "lrem", "lset", "ltrim", "linsert",
                     "zadd", "zrem", "zremrangebyscore",
                     "zremrangebyrank", "zremrangebylex", "zincrby", "zpopmin",
@@ -5546,20 +5585,20 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "xgroup_setid, "
                                "xgroup_destroy, xgroup_delconsumer, "
                                "xgroup_createconsumer, hset, "
-                               "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
+                               "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lmpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, psetex, expireat, "
                                "pexpireat, pexpire, or persist"}
     key = op.get("key")
-    if name not in ("zmpop", "msetnx") \
+    if name not in ("zmpop", "msetnx", "lmpop") \
             and not isinstance(key, str):
         return None, {"type": "client_response", "status": "error",
                       "error": f"pipeline {name} needs a string key"}
-    # A zmpop names its candidate keys in "keys" and an
-    # msetnx names its keys in "pairs", not one key, so
-    # their messages carry no "key" — every other op's does.
+    # A zmpop / lmpop names its candidate keys in "keys"
+    # and an msetnx names its keys in "pairs", not one key,
+    # so their messages carry no "key" — every other op's does.
     msg: dict = {"type": "client", "op": name}
-    if name not in ("zmpop", "msetnx"):
+    if name not in ("zmpop", "msetnx", "lmpop"):
         msg["key"] = key
     if name == "msetnx":
         # ``pairs`` rides along with a pipelined msetnx,
@@ -6810,6 +6849,38 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
             return None, {"type": "client_response", "status": "error",
                           "error": f"pipeline {name} count must be a "
                                    "positive integer"}
+        msg["count"] = count
+    if name == "lmpop":
+        # ``keys`` / ``where`` / ``count`` ride along with a
+        # pipelined lmpop, validated here so a malformed one
+        # never goes on the wire: a non-empty list of at most
+        # 1000 string keys, LEFT / RIGHT matched
+        # case-insensitively, a positive integer count
+        # (a bool is not one), default 1 — the server's shapes.
+        keys = op.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lmpop keys must be a "
+                                   "list of 1 to 1000 strings"}
+        where = op.get("where", "LEFT")
+        if (not isinstance(where, str)
+                or where.upper() not in ("LEFT", "RIGHT")):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lmpop where must be "
+                                   "LEFT or RIGHT"}
+        count = op.get("count", 1)
+        if (not isinstance(count, int)
+                or isinstance(count, bool) or count < 1):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline lmpop count must be a "
+                                   "positive integer"}
+        msg["keys"] = list(keys)
+        msg["where"] = where.upper()
         msg["count"] = count
     if name == "zmpop":
         # ``keys`` / ``where`` / ``count`` ride along with a
@@ -9370,6 +9441,43 @@ def lpop(node_addr: tuple[str, int], key: str,
     if count is not None:
         msg["count"] = count
     return request(node_addr, msg, timeout=timeout)
+
+
+def lmpop(node_addr: tuple[str, int], keys: list[str],
+          where: str = "LEFT", count: int = 1,
+          timeout: float = 12.0) -> dict:
+    """Pop from the first non-empty list among ``keys``,
+    following leader redirects like ``request`` — Redis LMPOP.
+
+    Keys are tried in order, missing ones skipped, and the
+    first key holding elements pops up to ``count`` (default
+    1) — head first under ``where="LEFT"`` (the default), tail
+    first under ``"RIGHT"``. One request appends the lmpop
+    entry, so which key pops is decided at its log position:
+    reply ``lmpop`` is [key, [element, ...]], or None when
+    every key is missing, plus ``deleted`` when the last
+    element took that key with it — or ``lmpop_failed`` /
+    ``wrongtype`` when the first existing key is not a list.
+    Bad keys, where, or count are answered locally and never
+    go on the wire. A pop leaving elements keeps the deadline."""
+    if (not isinstance(keys, list) or not keys
+            or len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "lmpop takes a list of 1-1000 keys"}
+    if (not isinstance(where, str)
+            or where.upper() not in ("LEFT", "RIGHT")):
+        return {"type": "client_response", "status": "error",
+                "error": "lmpop where must be LEFT or RIGHT"}
+    if (not isinstance(count, int) or isinstance(count, bool)
+            or count < 1):
+        return {"type": "client_response", "status": "error",
+                "error": "lmpop count must be a positive integer"}
+    return request(node_addr, {"type": "client", "op": "lmpop",
+                               "keys": list(keys),
+                               "where": where.upper(),
+                               "count": count},
+                   timeout=timeout)
 
 
 def llen(node_addr: tuple[str, int], key: str,
@@ -12499,6 +12607,30 @@ def main(argv: list[str] | None = None) -> int:
                              "twice")
     p_lpop.add_argument("--request-id", default=None,
                         help="id of this write within the client session")
+    p_lmpop = sub.add_parser(
+        "lmpop",
+        help="pop elements from the first non-empty list among "
+             "KEYS (missing keys are skipped) and print "
+             "[key, [element, ...]] as JSON, or (nil) when "
+             "every key is missing; popping the last element "
+             "deletes that key")
+    p_lmpop.add_argument("keys", nargs="+",
+                         help="candidate keys in order: k1 k2 ... "
+                              "(at most 1000 keys)")
+    p_lmpop.add_argument("--where", choices=["LEFT", "RIGHT"],
+                         default="LEFT",
+                         help="pop from the head (LEFT, the "
+                              "default) or the tail (RIGHT)")
+    p_lmpop.add_argument("--count", type=int, default=1,
+                         help="how many elements to pop "
+                              "(default 1)")
+    p_lmpop.add_argument("--client-id", default=None,
+                         help="session id for at-most-once writes: a retry "
+                              "with the same client id + request id returns "
+                              "the first attempt's result instead of writing "
+                              "twice")
+    p_lmpop.add_argument("--request-id", default=None,
+                         help="id of this write within the client session")
     p_llen = sub.add_parser(
         "llen",
         help="print the number of elements in the list at key "
@@ -13651,7 +13783,7 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "zintercard":
         msg["keys"] = args.keys
         msg["limit"] = args.limit
-    elif op == "zmpop":
+    elif op in ("zmpop", "lmpop"):
         msg["keys"] = args.keys
         msg["where"] = args.where
         msg["count"] = args.count
@@ -14198,7 +14330,7 @@ def main(argv: list[str] | None = None) -> int:
               "copy", "sort", "restore", "getex", "setrange",
               "setbit", "bitop", "pfadd", "geoadd", "hset", "hdel", "sadd",
               "srem", "spop", "smove", "sinterstore", "sunionstore", "sdiffstore",
-              "lpush", "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
+              "lpush", "rpush", "lpop", "rpop", "lmpop", "lrem", "lset", "ltrim", "linsert",
               "zadd", "zrem", "zremrangebyscore", "zremrangebyrank",
               "zremrangebylex",
               "zincrby", "zpopmin", "zpopmax", "zmpop", "bzmpop",
@@ -14427,6 +14559,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(popped))
             else:
                 print(popped if popped is not None else "(nil)")
+        elif op == "lmpop":
+            popped = resp.get("lmpop")
+            print(json.dumps(popped) if popped is not None
+                  else "(nil)")
         elif op == "llen":
             print(resp.get("llen"))
         elif op == "sadd":

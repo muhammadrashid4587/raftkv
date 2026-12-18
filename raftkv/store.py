@@ -1734,7 +1734,7 @@ class KVStore:
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
-        "rpush", "lpop", "rpop", "lrem", "lset", "ltrim", "linsert",
+        "rpush", "lpop", "rpop", "lmpop", "lrem", "lset", "ltrim", "linsert",
         "rename", "renamenx", "copy", "sort", "restore",
         "geoadd", "zadd", "zrem", "zremrangebyscore",
         "zremrangebyrank", "zremrangebylex", "zunionstore",
@@ -3593,6 +3593,85 @@ class KVStore:
             self._data[key] = _list_value(remaining)
             return result
 
+        elif op == "lmpop":
+            # Pop from the first non-empty list among ``keys``,
+            # Redis LMPOP: keys are tried in order, missing ones
+            # skipped, and the first key holding elements pops up
+            # to ``count`` of them (default 1) — head first under
+            # LEFT (the default), tail first under RIGHT, the
+            # order an lpop / rpop count answers in. The reply
+            # carries ``lmpop`` — [key, [element, ...]], naming
+            # the key popped from, since the caller offered
+            # several — or None, Redis's nil, when every key is
+            # missing. Decided here at apply time, so a dedup
+            # retry returns the first attempt's key and elements
+            # instead of popping twice. The first key that exists
+            # decides the type too: a non-list there fails
+            # WRONGTYPE and writes nothing, even when a later key
+            # holds a list, while a non-list after the key popped
+            # from is never looked at. Popping the last element
+            # deletes that key outright — deadline and all, with
+            # ``deleted`` so the apply path fires ``del`` — and a
+            # pop leaving elements keeps the deadline. Keys,
+            # where, and count were validated on the leader
+            # (1-1000 string keys, LEFT or RIGHT, a positive
+            # integer count); a hand-built entry with bad ones
+            # still raises. ``where`` matches case-insensitively
+            # here too.
+            keys = command.get("keys")
+            where = command.get("where", "LEFT")
+            count = command.get("count", 1)
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > 1000
+                    or any(not isinstance(k, str) for k in keys)):
+                raise ValueError(
+                    "lmpop keys must be a list of 1 to 1000 "
+                    "strings")
+            if (not isinstance(where, str)
+                    or where.upper() not in ("LEFT", "RIGHT")):
+                raise ValueError("lmpop where must be LEFT or RIGHT")
+            if (not isinstance(count, int)
+                    or isinstance(count, bool) or count < 1):
+                raise ValueError(
+                    "lmpop count must be a positive integer")
+            for key in keys:
+                current = self._data.get(key)
+                if current is None:
+                    continue
+                if not is_list(current):
+                    return {"type": "client_response",
+                            "status": "lmpop_failed",
+                            "reason": "wrongtype",
+                            "current": current,
+                            "error": "lmpop failed: value of "
+                                     f"{key!r} is not a list"}
+                items = _list_items(current)
+                if not items:
+                    continue
+                if where.upper() == "LEFT":
+                    popped = items[:count]
+                    remaining = items[len(popped):]
+                else:
+                    popped = list(reversed(
+                        items[max(len(items) - count, 0):]))
+                    remaining = items[:len(items) - len(popped)]
+                if not remaining:
+                    del self._data[key]
+                    idx = bisect.bisect_left(self._keys, key)
+                    if (idx < len(self._keys)
+                            and self._keys[idx] == key):
+                        del self._keys[idx]
+                    self._expiry.pop(key, None)
+                    self._wall_expiry.pop(key, None)
+                    return {"type": "client_response",
+                            "status": "ok",
+                            "lmpop": [key, popped],
+                            "deleted": True}
+                self._data[key] = _list_value(remaining)
+                return {"type": "client_response", "status": "ok",
+                        "lmpop": [key, popped]}
+            return {"type": "client_response", "status": "ok",
+                    "lmpop": None}
         elif op == "lrem":
             # Remove occurrences of an element, Redis LREM:
             # ``count`` > 0 removes up to that many scanning
