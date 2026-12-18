@@ -573,6 +573,13 @@ class RaftNode:
         self.log: list[dict] = []  # {"term": int, "index": int, "command": dict}
         self.snapshot_index = 0
         self.snapshot_term = 0
+        # Highest log index known fsynced on this node (the
+        # snapshot file covers up to snapshot_index, log.jsonl
+        # the rest): WAITAOF's local leg. Every append fsyncs
+        # before it returns and a rewrite fsyncs the whole
+        # file, so this only ever moves in _append_entries /
+        # _rewrite_log / load — never ahead of the disk.
+        self._durable_index = 0
 
         # Volatile state.
         self.commit_index = 0
@@ -852,6 +859,9 @@ class RaftNode:
         # are deterministic, so replaying the committed suffix is safe.
         self.last_applied = self.snapshot_index
         self._apply_committed()
+        # Everything just loaded came off disk (snapshot +
+        # log.jsonl), so the whole loaded log is durable.
+        self._durable_index = self._last_log_index()
 
     def _save_meta(self) -> None:
         """Persist term/vote/commit/config atomically. Call with the lock
@@ -916,6 +926,10 @@ class RaftNode:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self._log_path)
+        # The rewritten file (plus the fsynced snapshot under
+        # it) is exactly the in-memory log: durable up to its
+        # end — which a truncation may have just lowered.
+        self._durable_index = self._last_log_index()
 
     def _append_entry(self, entry: dict) -> int:
         """Append one entry to the in-memory log and log.jsonl, stamping
@@ -934,6 +948,11 @@ class RaftNode:
             entry["index"] = index
             self.log.append(entry)
         self._append_log_entries(entries)
+        # The batch fsynced before returning (see
+        # _append_log_entries), so the log is durable to its
+        # end; wake a WAITAOF waiting on the local leg.
+        self._durable_index = index
+        self.commit_cond.notify_all()
         return index
 
     def _write_snapshot_file(self) -> None:
@@ -2914,6 +2933,7 @@ class RaftNode:
                     "term": self.current_term,
                     "leader_id": self.leader_id,
                     "commit_index": self.commit_index,
+                    "durable_index": self._durable_index,
                     "last_applied": self.last_applied,
                     "log_length": len(self.log),
                     "snapshot_index": self.snapshot_index,
@@ -3447,6 +3467,96 @@ class RaftNode:
                 # re-checks leadership if no ack ever comes.
                 self.commit_cond.wait(min(remaining, 0.05))
 
+    def _on_waitaof(self, msg: dict) -> dict:
+        """Serve WAITAOF (v0.155.0): WAIT's fsync sibling —
+        block on the leader until the target log index is
+        fsynced locally (``numlocal`` 1) and on at least
+        ``numreplicas`` followers, or ``timeout_ms`` expires
+        (0 waits up to the WATCH_MAX_TIMEOUT cap) — Redis
+        WAITAOF, with log.jsonl as the AOF: there is no
+        appendonly-off mode here, the log is always fsynced
+        before an append returns, so numlocal is never
+        refused the way Redis refuses it without AOF. The
+        local leg reads ``_durable_index``, advanced only
+        after an append's / rewrite's fsync (or by loading
+        from disk); the replica leg counts followers whose
+        match_index reaches the target, which proves their
+        fsync too — a follower appends (and fsyncs) before
+        it acks AppendEntries, and a snapshot install fsyncs
+        snapshot.json before acking. Target, redirect, and
+        learners-count rules match WAIT exactly (session
+        watermark, else commit index at arrival). The reply
+        carries ``waitaof`` — [local, replicas], Redis's
+        pair, local 1/0 — plus ``local`` / ``replicas``,
+        ``timed_out``, the ``index`` / ``term`` waited on,
+        and the leader's ``durable_index``. Because appends
+        fsync synchronously, a target at or below the
+        leader's log end is already local-durable and the
+        local leg answers at once; it only blocks for a
+        target past the log end (a watermark from a previous
+        leader this one has not caught up to), and times
+        out answering local 0 if it never arrives. Nothing
+        is appended, like WAIT."""
+        numlocal = msg.get("numlocal")
+        if (not isinstance(numlocal, int)
+                or isinstance(numlocal, bool)
+                or numlocal not in (0, 1)):
+            return {"type": "client_response", "status": "error",
+                    "error": "waitaof numlocal must be 0 or 1"}
+        numreplicas = msg.get("numreplicas")
+        if (not isinstance(numreplicas, int)
+                or isinstance(numreplicas, bool)
+                or numreplicas < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "waitaof numreplicas must be a "
+                             "non-negative integer"}
+        timeout_ms = msg.get("timeout_ms", 0)
+        if (not isinstance(timeout_ms, int)
+                or isinstance(timeout_ms, bool)
+                or timeout_ms < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "waitaof timeout_ms must be a "
+                             "non-negative integer number of "
+                             "milliseconds"}
+        min_index, _session_term, error = \
+            self._parse_read_params(msg)
+        if error is not None:
+            return error
+        wait_s = (WATCH_MAX_TIMEOUT if timeout_ms == 0
+                  else min(timeout_ms / 1000.0,
+                           WATCH_MAX_TIMEOUT))
+        deadline = time.monotonic() + wait_s
+        with self.lock:
+            term = self.current_term
+            target = min_index if min_index > 0 \
+                else self.commit_index
+            while True:
+                if (self.role != "leader"
+                        or self.current_term != term):
+                    return self._redirect()
+                local = 1 if self._durable_index >= target \
+                    else 0
+                count = sum(
+                    1 for peer in self.peers
+                    if self.match_index.get(peer, 0) >= target)
+                reply = {"type": "client_response",
+                         "status": "ok",
+                         "waitaof": [local, count],
+                         "local": local, "replicas": count,
+                         "index": target, "term": term,
+                         "durable_index": self._durable_index}
+                if local >= numlocal and count >= numreplicas:
+                    reply["timed_out"] = False
+                    return reply
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reply["timed_out"] = True
+                    return reply
+                # Woken by an ack advancing match_index or an
+                # append advancing _durable_index; the slice
+                # cap also re-checks leadership.
+                self.commit_cond.wait(min(remaining, 0.05))
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -3851,11 +3961,12 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
-        if op == "wait":
+        if op in ("wait", "waitaof"):
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
-            return self._on_wait(msg)
+            return (self._on_wait(msg) if op == "wait"
+                    else self._on_waitaof(msg))
         if op == "mget":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",

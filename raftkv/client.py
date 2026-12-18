@@ -158,6 +158,33 @@ def _validate_wait_args(numreplicas, timeout_ms):
     return None
 
 
+def _validate_waitaof_args(numlocal, numreplicas, timeout_ms):
+    """Validate WAITAOF arguments the way the leader does;
+    return an error response dict, or None when they are
+    well-formed. ``numlocal`` is 0 or 1 (Redis's spelling),
+    ``timeout_ms`` milliseconds, 0 meaning wait up to the
+    server's cap."""
+    if (not isinstance(numlocal, int)
+            or isinstance(numlocal, bool)
+            or numlocal not in (0, 1)):
+        return {"type": "client_response", "status": "error",
+                "error": "waitaof numlocal must be 0 or 1"}
+    if (not isinstance(numreplicas, int)
+            or isinstance(numreplicas, bool)
+            or numreplicas < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "waitaof numreplicas must be a "
+                         "non-negative integer"}
+    if (not isinstance(timeout_ms, int)
+            or isinstance(timeout_ms, bool)
+            or timeout_ms < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "waitaof timeout_ms must be a "
+                         "non-negative integer number of "
+                         "milliseconds"}
+    return None
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -3259,6 +3286,41 @@ class Session:
         wait_s = (25.0 if timeout_ms == 0
                   else min(timeout_ms / 1000.0, 25.0))
         msg = {"type": "client", "op": "wait",
+               "numreplicas": numreplicas,
+               "timeout_ms": timeout_ms,
+               "client_id": self.client_id,
+               "min_commit_index": self.last_write_index,
+               "session_term": self.last_write_term}
+        return request(self.node_addr, msg,
+                       timeout=wait_s + 10.0, pool=None)
+
+    def waitaof(self, numlocal: int, numreplicas: int,
+                timeout_ms: int = 0) -> dict:
+        """Block until this session's last write is fsynced
+        on the leader (``numlocal`` 1) and on at least
+        ``numreplicas`` followers, or ``timeout_ms``
+        expires (0 waits up to the server's 25s cap) —
+        Redis WAITAOF, with log.jsonl as the AOF. Target
+        and reply follow ``wait``: the session's write
+        watermark (else the leader's commit index at
+        arrival), and ``waitaof`` — [local, replicas] —
+        plus ``timed_out``, ``index`` / ``term``, and the
+        leader's ``durable_index``. Appends fsync before
+        they return here, so the local leg normally answers
+        at once; the wait is for the followers past the
+        commit majority. Nothing is appended and no request
+        id is spent, the watermark does not move, bad
+        arguments are answered locally, and it goes
+        one-shot, not pooled — not a pipeline op, like
+        ``wait``."""
+        error = _validate_waitaof_args(numlocal, numreplicas,
+                                       timeout_ms)
+        if error is not None:
+            return error
+        wait_s = (25.0 if timeout_ms == 0
+                  else min(timeout_ms / 1000.0, 25.0))
+        msg = {"type": "client", "op": "waitaof",
+               "numlocal": numlocal,
                "numreplicas": numreplicas,
                "timeout_ms": timeout_ms,
                "client_id": self.client_id,
@@ -9897,6 +9959,38 @@ def wait(node_addr: tuple[str, int], numreplicas: int,
                    timeout=request_timeout)
 
 
+def waitaof(node_addr: tuple[str, int], numlocal: int,
+            numreplicas: int, timeout_ms: int = 0,
+            request_timeout: float | None = None) -> dict:
+    """Block until every write committed before the call is
+    fsynced on the leader (``numlocal`` 1) and on at least
+    ``numreplicas`` followers, or ``timeout_ms`` expires
+    (0 waits up to the server's 25s cap), following leader
+    redirects like ``request`` — Redis WAITAOF. With no
+    session watermark to name, the target is the leader's
+    commit index at arrival. The reply carries ``waitaof``
+    ([local, replicas]), ``timed_out``, ``index`` /
+    ``term``, and the leader's ``durable_index``. Bad
+    arguments are answered locally and never go on the
+    wire; ``request_timeout`` defaults to the wait plus
+    10s headroom so a WAITAOF is never cut off by its own
+    client."""
+    error = _validate_waitaof_args(numlocal, numreplicas,
+                                   timeout_ms)
+    if error is not None:
+        return error
+    if request_timeout is None:
+        wait_s = (25.0 if timeout_ms == 0
+                  else min(timeout_ms / 1000.0, 25.0))
+        request_timeout = wait_s + 10.0
+    return request(node_addr,
+                   {"type": "client", "op": "waitaof",
+                    "numlocal": numlocal,
+                    "numreplicas": numreplicas,
+                    "timeout_ms": timeout_ms},
+                   timeout=request_timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13183,6 +13277,24 @@ def main(argv: list[str] | None = None) -> int:
                         metavar="timeout",
                         help="milliseconds to wait "
                              "(0 = server cap)")
+    p_waitaof = sub.add_parser(
+        "waitaof",
+        help="block until every write committed before the "
+             "call is fsynced on the leader (NUMLOCAL 1) "
+             "and on NUMREPLICAS followers, or TIMEOUT "
+             "milliseconds expire (0 waits up to the server "
+             "cap); prints [local, replicas] as JSON")
+    p_waitaof.add_argument("numlocal", type=int,
+                           help="1 to require the leader's "
+                                "own fsync, 0 not to")
+    p_waitaof.add_argument("numreplicas", type=int,
+                           help="followers that must have "
+                                "fsynced (0 answers at once "
+                                "for the replica leg)")
+    p_waitaof.add_argument("timeout_ms", type=int,
+                           metavar="timeout",
+                           help="milliseconds to wait "
+                                "(0 = server cap)")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -14407,7 +14519,9 @@ def main(argv: list[str] | None = None) -> int:
     elif op in ("bzpopmin", "bzpopmax", "blpop", "brpop"):
         msg["keys"] = args.keys
         msg["timeout"] = args.block_timeout
-    elif op == "wait":
+    elif op in ("wait", "waitaof"):
+        if op == "waitaof":
+            msg["numlocal"] = args.numlocal
         msg["numreplicas"] = args.numreplicas
         msg["timeout_ms"] = args.timeout_ms
     elif op == "keys":
@@ -15006,7 +15120,7 @@ def main(argv: list[str] | None = None) -> int:
         wait = (25.0 if args.block_timeout == 0
                 else min(args.block_timeout, 25.0))
         timeout = max(timeout, wait + 10.0)
-    if op == "wait":
+    if op in ("wait", "waitaof"):
         wait_s = (25.0 if args.timeout_ms == 0
                   else min(args.timeout_ms / 1000.0, 25.0))
         timeout = max(timeout, wait_s + 10.0)
@@ -15187,6 +15301,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(popped if popped is not None else "(nil)")
         elif op == "wait":
             print(resp.get("wait"))
+        elif op == "waitaof":
+            print(json.dumps(resp.get("waitaof")))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

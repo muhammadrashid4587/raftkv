@@ -8041,3 +8041,55 @@ entries left in `log.jsonl` are dropped by their index on reload.
   a new roadmap item grounded in this project's purpose,
   proposed by the next run — candidate: WAITAOF, WAIT's
   fsync sibling.
+  Since v0.155.0 WAITAOF is here: `waitaof numlocal
+  numreplicas timeout` (`Session.waitaof(numlocal,
+  numreplicas, timeout_ms)`, `client.waitaof(addr,
+  numlocal, numreplicas, timeout_ms)`, `waitaof` on the
+  CLI printing `[local, replicas]` as JSON) blocks on the
+  leader — up to `timeout` milliseconds, 0 up to the 25s
+  cap — until the target log index is fsynced on the
+  leader (`numlocal` 1) and on that many followers, Redis
+  WAITAOF with `log.jsonl` as the AOF. There is no
+  appendonly-off mode to refuse `numlocal` for: the log is
+  always fsynced before an append returns. The local leg
+  reads a tracked `durable_index` (also in the status
+  RPC), advanced only after an append's or a log
+  rewrite's fsync, or by loading snapshot + log from disk
+  at restart — never ahead of the disk; the replica leg
+  counts followers whose `match_index` reaches the
+  target, which proves their fsync too, since a follower
+  appends and fsyncs before acking AppendEntries and
+  fsyncs `snapshot.json` before acking an install.
+  Target, redirect, and learners-count rules match WAIT:
+  the session's last acknowledged write when a session
+  names one, else the leader's commit index at arrival.
+  The reply carries `waitaof` ([local, replicas],
+  Redis's pair), `local` / `replicas`, `timed_out`, the
+  `index` / `term` waited on, and the leader's
+  `durable_index`; nothing is appended and it is not a
+  pipeline op, like `wait`. Since appends fsync
+  synchronously, a target at or below the leader's log
+  end is already local-durable, so the local leg only
+  ever blocks for a target past the log end — a watermark
+  from a previous leader this one has not caught up to —
+  and the real wait remains the followers past the commit
+  majority, now with the fsync guarantee named.
+  `tests/test_waitaof.py` proves it: [1, 2] with nothing
+  logged and `durable_index` at the log end in the reply
+  and status, 0 0 answering at once, a stopped follower
+  timing out at [1, 1] and a blocked WAITAOF waking when
+  it returns and fsyncs, the local leg timing out [0, 0]
+  on a future target, answering at once under numlocal
+  0, and waking when the next append fsyncs past it,
+  malformed requests appending nothing, and session,
+  module (through a follower redirect), pipeline
+  rejection, and CLI end to end — including asking for
+  more replicas than exist. The honest limits are the
+  25s cap on a 0 timeout and the synchronous fsync
+  itself: WAITAOF can never observe a local write that
+  is appended but not yet fsynced, because no such state
+  is ever exposed. The roadmap is exhausted again, so
+  the next real thing is a new roadmap item grounded in
+  this project's purpose, proposed by the next run —
+  candidate: INFO, a Redis-shaped server/cluster info
+  reply over the status fields.
