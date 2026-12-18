@@ -3773,7 +3773,7 @@ class RaftNode:
                         group_commit["largest_batch"],
                 },
                 "keyspace": {
-                    "db0": f"keys={len(self.sm)},"
+                    "db0": f"keys={self.sm.dbsize()},"
                            f"expires={expires}",
                 },
                 "cluster": {
@@ -4349,6 +4349,39 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_dbsize(self, msg: dict) -> dict:
+        """Serve a key count: how many keys the applied state
+        machine holds — Redis DBSIZE (v0.164.0). This is a
+        data read, not node-local introspection like INFO /
+        TIME / LASTSAVE: the count is a fact about the
+        replicated keyspace, so it rides the same
+        ReadIndex/lease path as ``exists`` / ``keys`` — one
+        leadership confirmation and one apply wait, the count
+        reflecting the committed state as of the read index it
+        names, exactly as linearizable, a session read
+        carrying the same watermark a get would, and a stale
+        read served from a follower lease. (INFO's keyspace
+        ``keys=`` stays the node-local, possibly-lagging
+        operator view; DBSIZE is the linearizable one.) The
+        reply carries ``dbsize`` plus the same ``read_index``
+        / ``read_term`` a single read carries. DBSIZE takes
+        no arguments, as in Redis; an extra field beyond the
+        read's own session fields is a client error, not a
+        count of a database this store does not have. Not a
+        pipeline op: the pipeline carries writes only."""
+        if set(msg) - {"type", "op", "client_id",
+                       "min_commit_index", "session_term",
+                       "stale_ok"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "dbsize takes no arguments"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(dbsize=True,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_touch(self, msg: dict) -> dict:
         """Serve a touch count: how many of the named keys
         exist — Redis TOUCH, a key named twice counting twice
@@ -4735,6 +4768,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_exists(msg)
+        if op == "dbsize":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_dbsize(msg)
         if op == "touch":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -10339,6 +10377,7 @@ class RaftNode:
                     expiretime_ms: bool = False,
                     strlen_key: str | None = None,
                     exists_keys: list[str] | None = None,
+                    dbsize: bool = False,
                     touch_keys: list[str] | None = None,
                     type_key: str | None = None,
                     object_key: str | None = None,
@@ -10530,6 +10569,11 @@ class RaftNode:
         many of those keys exist, a key named twice counting
         twice, Redis EXISTS — read off the applied state
         machine the same way, so it is exactly as
+        linearizable as a ``get``. ``dbsize`` serves a key
+        count instead — how many keys
+        the applied state machine holds, Redis DBSIZE — read
+        off the applied state machine the same way, so it is
+        exactly as linearizable as a ``get``.
         ``touch_keys`` serves a touch count instead — how
         many of those keys exist, a key named twice counting
         twice, Redis TOUCH — read off the applied state
@@ -11034,6 +11078,13 @@ class RaftNode:
             sweep retires the key when nobody is reading it, the
             read retires it when somebody is."""
             self._purge_wall_expired()
+            if dbsize:
+                # A key count: every key in the applied state
+                # machine, every value kind counting once —
+                # Redis DBSIZE. Wall-expired keys were purged
+                # above, so the count never includes a key a
+                # get would call missing.
+                return {"dbsize": self.sm.dbsize()}
             if scan_prefix is not None:
                 # One page off the state machine's sorted index:
                 # bisect to the cursor, then walk at most the page

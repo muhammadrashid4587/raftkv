@@ -1048,6 +1048,36 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def dbsize(self) -> dict:
+        """Ask how many keys the store holds: the reply carries
+        ``dbsize`` — Redis DBSIZE, every value kind counting
+        once. It rides the same ReadIndex path as ``get`` /
+        ``exists``, so it carries the same session watermark
+        and advances the read watermark from the reply's
+        ``read_index`` exactly the same way: a count after
+        your own write includes the key that write created,
+        and a later read never goes backwards past it. That
+        is the difference from INFO's keyspace ``keys=``,
+        which is one node's possibly-lagging local view."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "dbsize",
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def touch(self, keys: list[str]) -> dict:
         """Touch ``keys``: the reply carries ``touch`` — how
         many of them exist, a key named twice counting twice
@@ -8330,6 +8360,22 @@ def exists(node_addr: tuple[str, int], keys: list[str],
                    timeout=timeout)
 
 
+def dbsize(node_addr: tuple[str, int],
+           timeout: float = 12.0) -> dict:
+    """Ask how many keys the store holds, following leader
+    redirects like ``request`` — Redis DBSIZE.
+
+    One request serves the count through the leader's
+    ReadIndex path, so it reflects the committed state as of
+    one read index, exactly as linearizable as a ``get``;
+    every value kind counts once. The reply is the plain
+    dbsize response (``status`` ``ok`` with ``dbsize`` plus
+    the ``read_index`` / ``read_term`` the count was measured
+    at)."""
+    return request(node_addr, {"type": "client", "op": "dbsize"},
+                   timeout=timeout)
+
+
 def touch(node_addr: tuple[str, int], keys: list[str],
           timeout: float = 12.0) -> dict:
     """Touch ``keys``, following leader redirects like
@@ -12675,6 +12721,12 @@ def main(argv: list[str] | None = None) -> int:
              "named twice counts twice)")
     p_exists.add_argument("keys", nargs="+",
                           help="keys to check, in order")
+    sub.add_parser(
+        "dbsize",
+        help="print how many keys the store holds, Redis "
+             "DBSIZE; a linearizable read like exists, so a "
+             "follower redirects to the leader instead of "
+             "reporting its own possibly-lagging count")
     p_touch = sub.add_parser(
         "touch",
         help="touch the named keys and print how many exist "
@@ -15642,6 +15694,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("length"))
         elif op == "exists":
             print(resp.get("exists"))
+        elif op == "dbsize":
+            print(resp.get("dbsize"))
         elif op == "touch":
             print(resp.get("touch"))
         elif op == "type":

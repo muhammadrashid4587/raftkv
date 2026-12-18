@@ -9850,6 +9850,25 @@ class KVStore:
             raise ValueError("exists takes a list of 1-1000 keys")
         return sum(1 for k in keys if k in self._data)
 
+    def dbsize(self) -> int:
+        """How many keys the store holds — Redis DBSIZE. Every
+        value kind counts the same (string, hash, list, sorted
+        set, stream, geo set, HyperLogLog) and an empty string
+        value counts, like ``exists``: this is the size of the
+        keyspace, not a sum over value sizes, so a hash with a
+        hundred fields is still one key. O(1) — the dict's own
+        length, no scan of the keyspace the way a ``keys``
+        enumeration walks it, and the same number INFO's
+        keyspace section reports as ``keys=``. Pure read: no
+        log entry, no state change, and no access noted on any
+        key (counting the keyspace touches none of it). Keys
+        whose deadline has passed are not special-cased here:
+        log-entry expiry removes them at apply time and the
+        read path purges wall-expired keys before counting
+        (see ``_serve_read``), so the count a client sees
+        never includes a key a ``get`` would call missing."""
+        return len(self._data)
+
     def touch(self, keys: list[str],
               now: float | None = None) -> int:
         """How many of ``keys`` exist and were touched — Redis

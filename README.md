@@ -8469,3 +8469,54 @@ entries left in `log.jsonl` are dropped by their index on reload.
   project's purpose, proposed by the next run —
   candidate: DBSIZE, Redis's key count for the answering
   node's state machine.
+  Since v0.164.0 DBSIZE is here: `dbsize`
+  (`Session.dbsize()`, `client.dbsize(addr)`, `dbsize` on
+  the CLI) is Redis's key count — how many keys the store
+  holds, every value kind counting once (a hash with a
+  hundred fields is still one key) and an empty string
+  value counting as present. It is a data read, not
+  node-local introspection like INFO, ROLE, PING / ECHO,
+  TIME, LASTSAVE, BGSAVE, SAVE, and BGREWRITEAOF: the count
+  is a fact about the replicated keyspace, so it rides the
+  same ReadIndex/lease path as `exists` and `keys` — one
+  leadership confirmation and one apply wait, the count
+  reflecting the committed state as of the `read_index` /
+  `read_term` the reply names, exactly as linearizable, a
+  session count carrying the same watermark a get would
+  (a count after your own write includes the key it
+  created), and a stale count served from a follower
+  lease. A plain count asked of a follower redirects to
+  the leader rather than reporting that follower's
+  possibly-lagging local number — INFO's keyspace `keys=`
+  remains that node-local operator view, now read through
+  the same `KVStore.dbsize()` so the two can never count
+  differently, only at different applied indexes. The
+  count itself is O(1), the state machine dict's own
+  length, not a `keys` scan of the keyspace, and it notes
+  no access on any key. Wall-expired keys are purged
+  before counting, like every read, so the count never
+  includes a key a `get` would call missing, and
+  log-entry expiry has already removed its keys at apply
+  time. DBSIZE takes no arguments, as in Redis; an extra
+  field beyond the read's own session fields is a client
+  error. Nothing is appended, and it is not a pipeline
+  op, since the pipeline carries writes only.
+  `tests/test_dbsize.py` proves it: every value kind
+  counting once at the store level with overwrites,
+  deletes, last-field removal, log-TTL expiry, and no
+  access noted, the cluster count through writes with
+  INFO agreeing, argument and bad-read-param errors, the
+  follower redirect, a wall-expired key dropping out of
+  the count, a stale count served from a follower lease,
+  and session, module (against a follower), pipeline
+  rejection, and CLI end to end. The honest limit is
+  what a count cannot say: it is one number at one read
+  index, with no breakdown by type or expiry (INFO's
+  keyspace `expires=` is the closest companion) and no
+  snapshot held open — a count and a following `keys`
+  scan are each linearizable, but writes between them
+  can make the pair disagree. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: FLUSHDB, clearing the keyspace
+  as one replicated log entry.
