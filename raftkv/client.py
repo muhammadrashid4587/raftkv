@@ -204,6 +204,20 @@ def _validate_info_args(sections):
     return None, list(sections)
 
 
+def _validate_ping_echo_args(op, message):
+    """Validate PING / ECHO arguments the way the node does;
+    return an error response dict, or None when well-formed.
+    PING's message is optional (None answers PONG); ECHO's is
+    required. An empty string is a real message either way."""
+    if op == "echo" and message is None:
+        return {"type": "client_response", "status": "error",
+                "error": "echo takes a message"}
+    if message is not None and not isinstance(message, str):
+        return {"type": "client_response", "status": "error",
+                "error": f"{op} message must be a string"}
+    return None
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -3391,6 +3405,47 @@ class Session:
         pipeline op: the pipeline carries writes only."""
         return request(self.node_addr,
                        {"type": "client", "op": "role"},
+                       pool=self._pooled)
+
+    def ping(self, message=None) -> dict:
+        """Ping the node this session was opened against,
+        Redis PING: no message answers ``"PONG"`` under
+        ``ping``, a message answers the message back
+        verbatim. Node-local, like ``info`` / ``role``: a
+        follower answers for itself and never redirects,
+        so this proves that node is up, not that it leads
+        or can commit. The reply also carries ``node_id``,
+        ``raft_role``, ``term``, ``leader_id``, and
+        ``removed``. Nothing is appended, no request id is
+        spent, and the watermarks do not move; a non-string
+        message is answered locally. Not a pipeline op:
+        the pipeline carries writes only."""
+        error = _validate_ping_echo_args("ping", message)
+        if error is not None:
+            return error
+        msg: dict = {"type": "client", "op": "ping"}
+        if message is not None:
+            msg["message"] = message
+        return request(self.node_addr, msg, pool=self._pooled)
+
+    def echo(self, message) -> dict:
+        """Echo ``message`` back from the node this session
+        was opened against, Redis ECHO: the reply carries
+        it verbatim under ``echo``, plus ``node_id``,
+        ``raft_role``, ``term``, ``leader_id``, and
+        ``removed``. Node-local like ``ping`` — a follower
+        answers for itself, proving liveness only, not
+        leadership. The message is required (an empty
+        string counts); a missing or non-string one is
+        answered locally. Nothing is appended, no request
+        id is spent, and the watermarks do not move. Not a
+        pipeline op: the pipeline carries writes only."""
+        error = _validate_ping_echo_args("echo", message)
+        if error is not None:
+            return error
+        return request(self.node_addr,
+                       {"type": "client", "op": "echo",
+                        "message": message},
                        pool=self._pooled)
 
     def lmove(self, source: str, destination: str,
@@ -10095,6 +10150,44 @@ def role(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def ping(node_addr: tuple[str, int], message=None,
+         timeout: float = 12.0) -> dict:
+    """Ping the node at ``node_addr``, Redis PING: no message
+    answers ``"PONG"`` under ``ping``, a message answers it
+    back verbatim. Node-local, like ``info`` / ``role``: a
+    follower answers for itself instead of redirecting, so
+    a PONG proves that node is up, not that it leads. The
+    reply also carries ``node_id``, ``raft_role``, ``term``,
+    ``leader_id``, and ``removed``. A non-string message is
+    answered locally and never goes on the wire."""
+    error = _validate_ping_echo_args("ping", message)
+    if error is not None:
+        return error
+    msg: dict = {"type": "client", "op": "ping"}
+    if message is not None:
+        msg["message"] = message
+    return request(node_addr, msg, timeout=timeout)
+
+
+def echo(node_addr: tuple[str, int], message,
+         timeout: float = 12.0) -> dict:
+    """Echo ``message`` back from the node at ``node_addr``,
+    Redis ECHO: the reply carries it verbatim under
+    ``echo``, plus ``node_id``, ``raft_role``, ``term``,
+    ``leader_id``, and ``removed``. Node-local like
+    ``ping``: a follower answers for itself, proving
+    liveness only. The message is required (an empty
+    string counts); a missing or non-string one is
+    answered locally and never goes on the wire."""
+    error = _validate_ping_echo_args("echo", message)
+    if error is not None:
+        return error
+    return request(node_addr,
+                   {"type": "client", "op": "echo",
+                    "message": message},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13418,6 +13511,23 @@ def main(argv: list[str] | None = None) -> int:
              "offset] elsewhere, offsets being log indexes; "
              "node-local, so a follower reports itself "
              "instead of redirecting")
+    p_ping = sub.add_parser(
+        "ping",
+        help="ping the --node itself, Redis PING: prints "
+             "PONG, or the message back when one is given; "
+             "node-local, so a follower answers for itself "
+             "instead of redirecting — liveness only, not "
+             "leadership")
+    p_ping.add_argument("message", nargs="?",
+                        help="message to echo back instead "
+                             "of PONG")
+    p_echo = sub.add_parser(
+        "echo",
+        help="echo a message back from the --node itself, "
+             "Redis ECHO; node-local, so a follower "
+             "answers for itself instead of redirecting")
+    p_echo.add_argument("message",
+                        help="message to echo back")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -14650,6 +14760,9 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "info":
         if args.sections:
             msg["sections"] = args.sections
+    elif op in ("ping", "echo"):
+        if args.message is not None:
+            msg["message"] = args.message
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -15435,6 +15548,8 @@ def main(argv: list[str] | None = None) -> int:
             print((resp.get("info") or "").rstrip("\r\n"))
         elif op == "role":
             print(json.dumps(resp.get("role")))
+        elif op in ("ping", "echo"):
+            print(resp.get(op))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

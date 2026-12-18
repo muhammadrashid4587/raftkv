@@ -3760,6 +3760,41 @@ class RaftNode:
                     "last_applied": self.last_applied,
                     "removed": removed}
 
+    def _on_ping_echo(self, msg: dict, op: str) -> dict:
+        """Serve PING / ECHO (v0.158.0): Redis's connection-
+        liveness replies. Node-local by design, like INFO and
+        ROLE: any node answers for itself and never redirects,
+        and even a removed node answers — the point is proving
+        this node's process is up and answering, nothing more.
+        ``ping`` with no message answers ``"PONG"``; ``ping
+        message`` and ``echo message`` answer the message back
+        verbatim (an empty string is a real message). ECHO
+        requires its message, as in Redis; a non-string message
+        is a client error. The reply carries the answer under
+        ``ping`` / ``echo`` plus ``node_id``, ``raft_role``,
+        ``term``, ``leader_id``, and ``removed``, so a caller
+        pinging around a cluster can tell who answered.
+        Nothing is appended and no leadership is confirmed:
+        a PONG says nothing about commit, replication, or
+        whether this node can serve a write — use ROLE / INFO
+        for state and WAIT for durability. Not pipeline ops:
+        the pipeline carries writes only."""
+        message = msg.get("message")
+        if op == "echo" and message is None:
+            return {"type": "client_response", "status": "error",
+                    "error": "echo takes a message"}
+        if message is not None and not isinstance(message, str):
+            return {"type": "client_response", "status": "error",
+                    "error": f"{op} message must be a string"}
+        answer = message if message is not None else "PONG"
+        with self.lock:
+            return {"type": "client_response", "status": "ok",
+                    op: answer,
+                    "node_id": self.id, "raft_role": self.role,
+                    "term": self.current_term,
+                    "leader_id": self.leader_id or "",
+                    "removed": self._is_removed()}
+
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
         the same ReadIndex/lease path as a single ``get`` — one
@@ -4164,11 +4199,14 @@ class RaftNode:
                   "add_learner", "remove_learner",
                   "promote_learner"):
             return self._on_membership_request(msg)
-        if op in ("info", "role"):
+        if op in ("info", "role", "ping", "echo"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
-            return (self._on_info(msg) if op == "info"
-                    else self._on_role(msg))
+            if op == "info":
+                return self._on_info(msg)
+            if op == "role":
+                return self._on_role(msg)
+            return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():
                 return {"type": "client_response", "status": "error",

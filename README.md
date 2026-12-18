@@ -8175,3 +8175,35 @@ entries left in `log.jsonl` are dropped by their index on reload.
   a new roadmap item grounded in this project's purpose,
   proposed by the next run — candidate: PING / ECHO,
   Redis's connection-liveness replies.
+  Since v0.158.0 PING / ECHO are here: `ping [message]`
+  and `echo message` (`Session.ping(message=None)` /
+  `Session.echo(message)`, `client.ping(addr, message)` /
+  `client.echo(addr, message)`, `ping [message]` /
+  `echo message` on the CLI) are Redis's
+  connection-liveness replies, answered node-locally like
+  INFO and ROLE — any node answers for itself and never
+  redirects, and even a removed or candidate node answers,
+  because the point is proving that node's process is up.
+  `ping` with no message answers `"PONG"`; `ping message`
+  and `echo message` answer the message back verbatim, an
+  empty string included. ECHO requires its message, as in
+  Redis, and a non-string message is a client error,
+  answered locally by the client forms and appending
+  nothing either way. The reply carries the answer under
+  `ping` / `echo` plus `node_id`, `raft_role`, `term`,
+  `leader_id`, and `removed`, so pinging around a cluster
+  tells you who answered. Nothing is appended, no
+  leadership is confirmed, no watermark moves, and neither
+  is a pipeline op, since the pipeline carries writes
+  only. `tests/test_ping_echo.py` proves it: the leader's
+  PONG / message / echo answers with nothing logged, a
+  follower answering itself with no redirect, malformed
+  requests appending nothing, unstarted and candidate
+  nodes answering, and session, module (against a
+  follower), pipeline rejection, and CLI end to end. The
+  honest limit is what a PONG means: that node is up, not
+  that it leads, can commit, or is caught up — ROLE / INFO
+  report state and WAIT reports durability. The roadmap is
+  exhausted again, so the next real thing is a new roadmap
+  item grounded in this project's purpose, proposed by the
+  next run — candidate: TIME, Redis's server-clock reply.
