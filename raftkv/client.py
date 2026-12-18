@@ -457,6 +457,54 @@ class Session:
                 msg[field] = True
         return self._write(msg)
 
+    def pexpire(self, key: str, milliseconds: int,
+                nx: bool = False, xx: bool = False,
+                gt: bool = False, lt: bool = False) -> dict:
+        """Set a relative wall-clock deadline on a key that
+        already exists, Redis PEXPIRE (v0.146.0): the key dies
+        ``milliseconds`` wall-clock milliseconds after the
+        leader logs the entry — an absolute deadline fixed by
+        the leader at log time, so every replica applies the
+        same deadline. The relative analogue of
+        ``pexpireat``, for a caller who wants a duration, not
+        a timestamp; the value is untouched, only the
+        deadline changes, and a log-entry deadline the key
+        had is dropped, so a key holds at most one kind of
+        TTL. Returns ``pexpire`` 1 when the key exists (the
+        reply also carries ``wall_deadline``, the deadline in
+        seconds) and 0 when it does not — like Redis, a
+        missing key is a no-op, not an error.
+        ``milliseconds`` must be an integer from 1 to
+        1,000,000,000, the same cap SET ... PX carries; a bad
+        value is a client error and appends no log entry. A
+        write like ``pexpireat``: it appends a log entry,
+        carries a session request id (a retry returns the
+        first attempt's result — and its deadline — instead
+        of re-fixing a later one), and advances the write
+        watermark from the reply's index.
+        The condition flags are Redis 7's (v0.145.0), decided
+        at apply time against the deadline recorded at that
+        point in the log: ``nx`` sets only when the key has
+        no deadline of either kind, ``xx`` only when it has
+        one, ``gt`` / ``lt`` only when the new deadline is
+        strictly greater / less than the recorded one of the
+        same kind (a key with none counts as infinite, so
+        ``gt`` never sets on it and ``lt`` always does;
+        ``xx`` may combine with ``gt`` / ``lt``, ``nx`` with
+        nothing, ``gt`` and ``lt`` never together). A
+        condition not met answers 0 and leaves the deadline
+        untouched, naming it in ``deadline`` /
+        ``wall_deadline``; a ``gt`` / ``lt`` against the
+        other deadline kind is never met, since a log index
+        and a Unix time name no order."""
+        msg = {"type": "client", "op": "pexpire", "key": key,
+               "milliseconds": milliseconds}
+        for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                            ("lt", lt)):
+            if flag:
+                msg[field] = True
+        return self._write(msg)
+
     def persist(self, key: str) -> dict:
         """Remove a key's deadline, Redis PERSIST: whichever
         kind is recorded — log-entry or wall-clock — is
@@ -546,6 +594,8 @@ class Session:
             {"op": "expireat", "key": k, "timestamp": t}
             {"op": "expireat", "key": k, "timestamp": t, "gt": True}
             {"op": "pexpireat", "key": k, "timestamp_ms": t}
+            {"op": "pexpire", "key": k, "milliseconds": n}
+            {"op": "pexpire", "key": k, "milliseconds": n, "lt": True}
             {"op": "persist", "key": k}
 
         The whole list goes out in batches of ``depth`` on a single
@@ -5360,7 +5410,11 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     log time — ``expireat`` a string key and a positive integer
     ``timestamp`` (Unix seconds), ``pexpireat`` a string key and
     a positive integer ``timestamp_ms`` (Unix milliseconds),
-    ``expireat`` / ``pexpireat`` also take the optional bare
+    ``pexpire`` a string key and an integer ``milliseconds``
+    from 1 to 1000000000 (a relative wall-clock count the
+    leader fixes into an absolute deadline at log time),
+    ``expireat`` / ``pexpireat`` / ``pexpire`` also take the
+    optional bare
     condition flags ``nx`` / ``xx`` / ``gt`` / ``lt`` (v0.145.0,
     Redis 7: NX never with XX, GT, or LT; GT and LT never
     together; XX may combine with GT or LT),
@@ -5421,7 +5475,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "zrangestore", "zdiffstore",
                     "setex",
                     "expireat",
-                    "pexpireat", "persist"):
+                    "pexpireat", "pexpire", "persist"):
         return None, {"type": "client_response", "status": "error",
                       "error": "pipeline op must be set, del, cas, "
                                "incr, incrbyfloat, setnx, getset, append, "
@@ -5438,7 +5492,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "hdel, sadd, srem, spop, smove, sinterstore, sunionstore, sdiffstore, lpush, rpush, lpop, rpop, lrem, lset, ltrim, linsert, zadd, zrem, zremrangebyscore, "
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, expireat, "
-                               "pexpireat, or persist"}
+                               "pexpireat, pexpire, or persist"}
     key = op.get("key")
     if name != "zmpop" and not isinstance(key, str):
         return None, {"type": "client_response", "status": "error",
@@ -6900,9 +6954,25 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                           "error": "pipeline pexpireat timestamp_ms "
                                    "must be a positive integer"}
         msg["timestamp_ms"] = ts
-    if name in ("expireat", "pexpireat"):
+    if name == "pexpire":
+        # ``milliseconds`` rides along with a pipelined
+        # pexpire, validated here so a malformed one never
+        # goes on the wire: an integer number of wall-clock
+        # milliseconds, 1..1,000,000,000 — the same bounds
+        # the server enforces.
+        ms = op.get("milliseconds")
+        if (not isinstance(ms, int) or isinstance(ms, bool)
+                or ms < 1 or ms > 1_000_000_000):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline pexpire milliseconds "
+                                   "must be an integer between "
+                                   "1 and 1000000000"}
+        msg["milliseconds"] = ms
+    if name in ("expireat", "pexpireat", "pexpire"):
         # The NX / XX / GT / LT condition flags ride along with
-        # a pipelined expireat / pexpireat, validated here so a
+        # a pipelined expireat / pexpireat / pexpire, validated
+        # here so a
         # malformed one never goes on the wire: bare booleans,
         # NX never with XX, GT, or LT, GT and LT never
         # together — the same shapes the server enforces.
@@ -6992,7 +7062,7 @@ def pipeline(node_addr: tuple[str, int], ops: list,
     ``getset`` / ``append`` / ``getdel`` / ``rename`` / ``renamenx`` /
     ``copy`` / ``getex`` / ``setrange`` /
     ``setbit`` / ``bitop`` / ``pfadd`` / ``setex`` / ``expireat`` /
-    ``pexpireat`` / ``persist``
+    ``pexpireat`` / ``pexpire`` / ``persist``
     op per
     dict (see
     ``Session.pipeline`` for the shapes): the ops go out in
@@ -7283,6 +7353,35 @@ def pexpireat(node_addr: tuple[str, int], key: str,
     ``Session.pexpireat`` documents them."""
     msg = {"type": "client", "op": "pexpireat", "key": key,
            "timestamp_ms": timestamp_ms}
+    for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
+                        ("lt", lt)):
+        if flag:
+            msg[field] = True
+    return request(node_addr, msg, timeout=timeout)
+
+
+def pexpire(node_addr: tuple[str, int], key: str,
+            milliseconds: int, nx: bool = False,
+            xx: bool = False, gt: bool = False,
+            lt: bool = False, timeout: float = 12.0) -> dict:
+    """Set a relative wall-clock deadline on an existing key,
+    following leader redirects like ``request``.
+
+    One request appends the pexpire entry, so the deadline is
+    the leader's wall clock at log time + ``milliseconds`` —
+    an absolute Unix time every replica applies, so the key
+    dies everywhere at the same wall-clock moment (up to
+    clock skew between nodes), Redis PEXPIRE. The reply is
+    the plain pexpire response (``status`` ``ok`` with
+    ``pexpire`` 1 when the key exists — plus
+    ``wall_deadline``, the deadline in seconds — and 0 when
+    it does not, like Redis's PEXPIRE). The ``nx`` / ``xx`` /
+    ``gt`` / ``lt`` condition flags (v0.145.0) are decided at
+    apply time exactly as ``Session.pexpire`` documents
+    them; a condition not met answers 0 and names the
+    recorded deadline."""
+    msg = {"type": "client", "op": "pexpire", "key": key,
+           "milliseconds": milliseconds}
     for field, flag in (("nx", nx), ("xx", xx), ("gt", gt),
                         ("lt", lt)):
         if flag:
@@ -11123,6 +11222,43 @@ def main(argv: list[str] | None = None) -> int:
     p_pexpireat.add_argument("--request-id", default=None,
                              help="id of this write within the client "
                                   "session")
+    p_pexpire = sub.add_parser(
+        "pexpire",
+        help="set a relative wall-clock deadline on an existing "
+             "key, Redis PEXPIRE: prints 1 when the key exists "
+             "(it dies MILLISECONDS wall-clock milliseconds "
+             "after the leader logs the entry, at the same "
+             "absolute deadline on every replica) and 0 when "
+             "it does not")
+    p_pexpire.add_argument("key")
+    p_pexpire.add_argument("milliseconds", type=int,
+                           help="wall-clock milliseconds until "
+                                "the key is purged "
+                                "(1-1000000000)")
+    p_pexpire.add_argument("--nx", action="store_true",
+                        help="set the deadline only when the key "
+                             "has none, Redis NX")
+    p_pexpire.add_argument("--xx", action="store_true",
+                        help="set the deadline only when the key "
+                             "already has one, Redis XX (may "
+                             "combine with --gt / --lt)")
+    p_pexpire.add_argument("--gt", action="store_true",
+                        help="set the deadline only when it is "
+                             "greater than the recorded one of "
+                             "the same kind, Redis GT")
+    p_pexpire.add_argument("--lt", action="store_true",
+                        help="set the deadline only when it is "
+                             "less than the recorded one of the "
+                             "same kind, Redis LT (a key with no "
+                             "deadline counts as infinite)")
+    p_pexpire.add_argument("--client-id", default=None,
+                           help="session id for at-most-once writes: a "
+                                "retry with the same client id + request "
+                                "id returns the first attempt's result "
+                                "instead of writing twice")
+    p_pexpire.add_argument("--request-id", default=None,
+                           help="id of this write within the client "
+                                "session")
     p_persist = sub.add_parser(
         "persist",
         help="remove a key's deadline, Redis PERSIST: prints 1 "
@@ -13310,7 +13446,7 @@ def main(argv: list[str] | None = None) -> int:
               "xgroup_setid", "xgroup_destroy", "xgroup_delconsumer",
               "xgroup_createconsumer",
               "setex", "expireat",
-              "pexpireat", "persist"):
+              "pexpireat", "pexpire", "persist"):
         msg["key"] = args.key
         if op == "object":
             msg["sub"] = args.sub.upper()
@@ -13404,6 +13540,11 @@ def main(argv: list[str] | None = None) -> int:
                 msg[field] = True
     if op == "pexpireat":
         msg["timestamp_ms"] = args.timestamp_ms
+        for field in ("nx", "xx", "gt", "lt"):
+            if getattr(args, field):
+                msg[field] = True
+    if op == "pexpire":
+        msg["milliseconds"] = args.milliseconds
         for field in ("nx", "xx", "gt", "lt"):
             if getattr(args, field):
                 msg[field] = True
@@ -13879,7 +14020,7 @@ def main(argv: list[str] | None = None) -> int:
               "zrangestore", "zdiffstore",
               "setex",
               "expireat",
-              "pexpireat", "persist", "xadd", "xtrim", "xdel", "xgroup_create",
+              "pexpireat", "pexpire", "persist", "xadd", "xtrim", "xdel", "xgroup_create",
               "xreadgroup", "xreadgroup_multi", "xack", "xclaim",
               "xautoclaim",
               "xgroup_setid",
@@ -13939,6 +14080,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("expireat"))
         elif op == "pexpireat":
             print(resp.get("pexpireat"))
+        elif op == "pexpire":
+            print(resp.get("pexpire"))
         elif op == "persist":
             print(resp.get("persist"))
         elif op == "incr":

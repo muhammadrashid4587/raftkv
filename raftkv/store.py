@@ -1729,7 +1729,7 @@ class KVStore:
 
         Returns a result dict for commands whose outcome depends on the
         state at apply time — currently "set", "cas", "expire", "expireat",
-        "pexpireat", "persist", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
+        "pexpireat", "pexpire", "persist", "incr", "incrbyfloat", "setnx", "getset", "append", "getdel",
         "setrange", "getex", "setbit", "bitop", "pfadd", "hset", "hdel", "sadd", "srem",
         "sinterstore", "sunionstore", "sdiffstore", "spop", "smove",
         "lpush",
@@ -1986,14 +1986,17 @@ class KVStore:
             self._wall_expiry.pop(key, None)
             return {"type": "client_response", "status": "ok",
                     "expire": 1, "deadline": deadline}
-        elif op in ("expireat", "pexpireat"):
-            # Set an absolute wall-clock deadline on an existing
-            # key, Redis EXPIREAT / PEXPIREAT: the wall-clock
-            # analogue of ``expire`` — the value is untouched,
-            # only the deadline changes. The deadline is the
-            # absolute Unix time in ``wall_deadline`` (seconds; a
-            # PEXPIREAT millisecond timestamp was divided by
-            # 1000 by the leader before the entry was logged),
+        elif op in ("expireat", "pexpireat", "pexpire"):
+            # Set a wall-clock deadline on an existing key,
+            # Redis EXPIREAT / PEXPIREAT / PEXPIRE: the
+            # wall-clock analogue of ``expire`` — the value is
+            # untouched, only the deadline changes. The
+            # deadline is the absolute Unix time in
+            # ``wall_deadline`` (seconds; a PEXPIREAT
+            # millisecond timestamp was divided by 1000 by the
+            # leader before the entry was logged, and a
+            # PEXPIRE relative millisecond count was added to
+            # the leader's clock the same way — v0.146.0),
             # fixed once by the leader, so every replica applies
             # the same deadline and a replay or a snapshot
             # restores it exactly. Like a ``setex`` it drops the
@@ -2015,7 +2018,7 @@ class KVStore:
             deadline = command.get("wall_deadline")
             if deadline is None:
                 raise ValueError(
-                    "expireat needs a wall_deadline computed by "
+                    f"{op} needs a wall_deadline computed by "
                     "the leader before the entry was logged")
             if key not in self._data:
                 return {"type": "client_response", "status": "ok",

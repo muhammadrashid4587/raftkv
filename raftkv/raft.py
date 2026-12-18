@@ -1697,7 +1697,7 @@ class RaftNode:
                 pass
             else:
                 # The apply result matters for set, CAS, expire,
-                # expireat, pexpireat, persist, incr, incrbyfloat, setnx,
+                # expireat, pexpireat, pexpire, persist, incr, incrbyfloat, setnx,
                 # getset, append, getdel, rename, renamenx, copy, sort,
                 # setrange, getex, setbit,
                 # bitop, pfadd, hset, hdel, geoadd, zadd, zrem,
@@ -1914,7 +1914,7 @@ class RaftNode:
                     # read-with-side-effect, not a set.
                     self.watch.notify(entry["command"]["key"], None, "del",
                                       index=self.last_applied)
-                elif (op in ("expireat", "pexpireat")
+                elif (op in ("expireat", "pexpireat", "pexpire")
                         and result is not None
                         and result.get("deleted")):
                     # An expireat / pexpireat whose deadline was
@@ -2592,7 +2592,7 @@ class RaftNode:
                                       "set",
                                       index=self.last_applied)
                 if (op in ("set", "cas", "expire", "expireat",
-                           "pexpireat", "persist",
+                           "pexpireat", "pexpire", "persist",
                            "incr", "incrbyfloat", "setnx", "getset",
                            "append", "getdel", "rename", "renamenx",
                            "copy", "sort", "restore", "setrange", "getex",
@@ -2625,7 +2625,7 @@ class RaftNode:
                     # would sit in _apply_results forever. A write
                     # without a session id has no dedup key, so it
                     # always records: its waiter is identified by
-                    # index alone. Set, CAS, expire, expireat, pexpireat, persist,
+                    # index alone. Set, CAS, expire, expireat, pexpireat, pexpire, persist,
                     # incr, incrbyfloat, setnx, getset, append,
                     # getdel, rename, renamenx, copy, sort, setrange, getex,
                     # setbit, bitop, pfadd, hset, and
@@ -2672,7 +2672,7 @@ class RaftNode:
         always ok once committed; for a set it is 1 or 0 — whether
         the write happened (a set that lost on NX / XX answers 0);
         for CAS, expire, expireat,
-        pexpireat, persist, incr, incrbyfloat, setnx,
+        pexpireat, pexpire, persist, incr, incrbyfloat, setnx,
         getset, append, getdel, rename, renamenx, copy, sort, setrange,
         getex,
         setbit, bitop,
@@ -2680,7 +2680,7 @@ class RaftNode:
         it is the
         apply-time outcome (success, mismatch, or missing key for a
         CAS; 1 or 0 for an expire; 1 or 0 for an expireat /
-        pexpireat; 1 or 0 for a persist; the new value, or
+        pexpireat / pexpire; 1 or 0 for a persist; the new value, or
         not_an_integer
         / overflow for an incr; the new value, or not_a_float
         / overflow for an incrbyfloat; 1 or 0 for a setnx; the old value
@@ -3970,7 +3970,7 @@ class RaftNode:
         key = msg.get("key")
         if op not in ("set", "get", "del", "cas", "ttl", "pttl",
                       "expiretime", "pexpiretime", "expire",
-                      "expireat", "pexpireat", "persist",
+                      "expireat", "pexpireat", "pexpire", "persist",
                       "incr", "incrbyfloat", "setnx", "getset",
                       "append", "strlen", "type", "object",
                       "getdel", "rename", "renamenx", "copy", "dump", "sort",
@@ -4019,7 +4019,7 @@ class RaftNode:
             return {"type": "client_response", "status": "error",
                     "error": "op must be set/get/del/cas/ttl/pttl/"
                              "expiretime/pexpiretime/expire/"
-                             "expireat/pexpireat/persist/"
+                             "expireat/pexpireat/pexpire/persist/"
                              "incr/incrbyfloat/setnx/getset/append/"
                              "strlen/type/object/getdel/rename/renamenx/copy/dump/sort/restore/"
                              "getrange/setrange/getex/setbit/getbit/"
@@ -7531,6 +7531,39 @@ class RaftNode:
                                  f"{WALL_TTL_MAX_SECONDS}"}
             command["seconds"] = seconds
             command["wall_deadline"] = time.time() + seconds
+        if op == "pexpire":
+            # Set a relative wall-clock deadline on an existing
+            # key, Redis PEXPIRE (v0.146.0): the key dies
+            # ``milliseconds`` wall-clock milliseconds after
+            # the leader logs the entry — the relative
+            # analogue of ``pexpireat``, and the wall-clock
+            # analogue of ``expire``'s log-entry count, for a
+            # caller who wants a duration, not a timestamp or
+            # a log distance. ``milliseconds`` must be an
+            # integer from 1 to WALL_TTL_MAX_MS, the same cap
+            # SET ... PX carries (the same 1,000,000-second
+            # span as setex). The absolute deadline is fixed
+            # here, on the leader, before the command is ever
+            # logged — time.time() + milliseconds / 1000,
+            # stored in the command itself, exactly like a
+            # setex — so every replica applies the same
+            # deadline and a replay or a snapshot restores it
+            # exactly; a follower fixing it at apply time
+            # would read its own clock and disagree. A
+            # positive count can never already be past, so
+            # there is no delete_now path here. Whether the
+            # key exists, and whether a condition flag holds,
+            # is decided at apply time, like an ``expire``,
+            # not here.
+            ms = msg.get("milliseconds")
+            if (not isinstance(ms, int) or isinstance(ms, bool)
+                    or ms < 1 or ms > WALL_TTL_MAX_MS):
+                return {"type": "client_response", "status": "error",
+                        "error": "pexpire milliseconds must be an "
+                                 "integer between 1 and "
+                                 f"{WALL_TTL_MAX_MS}"}
+            command["milliseconds"] = ms
+            command["wall_deadline"] = time.time() + ms / 1000.0
         if op in ("expireat", "pexpireat"):
             # Set an absolute wall-clock deadline on an existing
             # key, Redis EXPIREAT / PEXPIREAT: the wall-clock
@@ -7587,7 +7620,7 @@ class RaftNode:
             elif op == "expire":
                 return {"type": "client_response", "status": "error",
                         "error": "expire requires ttl_entries"}
-        if op in ("expire", "expireat", "pexpireat"):
+        if op in ("expire", "expireat", "pexpireat", "pexpire"):
             # Redis 7's expiry condition flags (v0.145.0),
             # decided at apply time like a CAS, not here: NX
             # sets only when the key has no deadline, XX only

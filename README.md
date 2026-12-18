@@ -520,6 +520,34 @@ logic and the failure handling, not the key-value API on top.
   stands, rather than inventing a conversion. A deadline
   already past still deletes outright, but only when its
   condition is met.
+- **Relative wall-clock expiry** — since v0.146.0 `pexpire key
+  milliseconds` (`Session.pexpire(k, ms)`,
+  `client.pexpire(addr, k, ms)`, `pexpire key milliseconds` on
+  the CLI) sets a wall-clock deadline a relative count of
+  milliseconds out on a key that already exists — Redis
+  PEXPIRE, the relative analogue of `pexpireat` for a caller
+  who wants a duration, not a timestamp (and the wall-clock
+  analogue of `expire`'s log-entry count). The leader fixes
+  the absolute deadline at log time — its clock plus the
+  count, like a `setex` — so every replica applies the same
+  deadline, it rides snapshots like any other, and a dedup
+  retry returns the first attempt's deadline instead of
+  re-fixing a later one. The value is untouched, a log-entry
+  deadline the key had is dropped, it answers 1 when the key
+  exists (the reply also carries `wall_deadline`) and 0 when
+  it does not, and it carries the same NX / XX / GT / LT
+  condition flags as the rest of the expire family, decided
+  at apply time. Milliseconds must be an integer from 1 to
+  1,000,000,000, the cap SET ... PX carries; a bad value is
+  a client error and appends no log entry, and a positive
+  count is never already past, so there is no
+  delete-outright path. It rides the same write path as an
+  `expireat` — group-commit batching, dedup, the response's
+  log index advancing a session's watermark — and `{"op":
+  "pexpire", "key": k, "milliseconds": n}` is a pipeline op
+  too, flags included. The honest limit is the same clock
+  as `setex`: the deadline is identical on every node, but
+  each node enforces it against its own clock.
 - **SET NX / XX / KEEPTTL** — since v0.50.0 `set key value
   [--nx | --xx] [--keepttl]` (`Session.set(k, v, nx=True, ...)`,
   `set key value --nx` on the CLI) carries Redis's SET options:
@@ -7504,3 +7532,36 @@ entries left in `log.jsonl` are dropped by their index on reload.
   next run — candidate: PEXPIRE, the relative wall-clock
   millisecond expiry, leader-fixed like `setex` and carrying
   the same NX / XX / GT / LT conditions.
+  Since v0.146.0 PEXPIRE is here: `pexpire key milliseconds`
+  (`Session.pexpire(key, ms)`, `client.pexpire(addr, key,
+  ms)`, `pexpire` on the CLI printing the bare answer) sets
+  a relative wall-clock deadline on an existing key — Redis
+  PEXPIRE: 1 when the key exists, 0 when it does not, the
+  value untouched and any log-entry deadline dropped. The
+  leader fixes the absolute deadline at log time (its clock
+  plus the count, like a `setex`), so every replica applies
+  the same deadline and a dedup retry returns the first
+  attempt's deadline rather than re-fixing a later one; the
+  NX / XX / GT / LT flags ride along and are decided at
+  apply time like the rest of the family, and the count is
+  capped at 1..1,000,000,000, the SET ... PX cap, a bad
+  value appending nothing. `tests/test_pexpire.py` proves
+  it: store-level deadline recording with the log kind
+  dropped, a missing key at 0, no leader-fixed deadline
+  raising, the wall purge taking the key, and the flags
+  kind-blind with strict GT / LT, the infinite-TTL rule,
+  and cross-kind refusal naming the recorded deadline; and
+  cluster answers for the leader-fixed deadline read back
+  through `ttl` / `pttl`, a short count actually killing
+  the key, no watch event for the pure deadline change,
+  bad counts and invalid flag combinations appending
+  nothing, session and pipeline forms with malformed ops
+  refused in position, the module form through a follower
+  redirect, the dedup retry's identical deadline, and CLI
+  end to end. The honest limit is the same clock as
+  `setex`: the deadline is identical on every node, but
+  each node enforces it against its own clock. The roadmap
+  is exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose, proposed
+  by the next run — candidate: PSETEX, the relative
+  wall-clock millisecond set, leader-fixed like `setex`.
