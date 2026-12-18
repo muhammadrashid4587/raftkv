@@ -3510,6 +3510,30 @@ class Session:
                        {"type": "client", "op": "bgsave"},
                        pool=self._pooled)
 
+    def save(self) -> dict:
+        """Ask the node this session was opened against to
+        snapshot its applied state synchronously, Redis
+        SAVE: the reply carries ``save`` as ``"OK"`` and
+        comes back only once snapshot.json has landed on
+        that node, plus the post-save ``snapshot_index``,
+        ``snapshot_term``, ``last_applied``, the new
+        ``lastsave`` stamp, ``durable_index``, ``node_id``,
+        ``raft_role``, ``term``, ``leader_id``, and
+        ``removed`` — an ok reply is proof the snapshot is
+        on disk, no ``lastsave()`` polling needed, unlike
+        ``bgsave()``. Node-local, like ``bgsave()`` /
+        ``lastsave()``: a follower snapshots its own disk
+        and never redirects, so open a session per node to
+        compact each replica. A failed write is an error
+        reply and leaves the previous snapshot standing;
+        SAVE does not move INFO's BGSAVE status fields.
+        Nothing is appended, no request id is spent, and
+        the watermarks do not move. Not a pipeline op: the
+        pipeline carries writes only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "save"},
+                       pool=self._pooled)
+
     def lmove(self, source: str, destination: str,
               wherefrom: str = "LEFT",
               whereto: str = "LEFT") -> dict:
@@ -10302,6 +10326,25 @@ def bgsave(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def save(node_addr: tuple[str, int],
+         timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` to snapshot its
+    applied state synchronously, Redis SAVE: the reply
+    carries ``save`` as ``"OK"`` and returns only once
+    snapshot.json has landed on that node, plus the
+    post-save ``snapshot_index``, ``snapshot_term``,
+    ``last_applied``, the new ``lastsave`` stamp,
+    ``durable_index``, ``node_id``, ``raft_role``,
+    ``term``, ``leader_id``, and ``removed``. Node-local,
+    like ``bgsave`` / ``lastsave``: a follower snapshots
+    its own disk instead of redirecting. A failed write
+    is an error reply and leaves the previous snapshot
+    standing."""
+    return request(node_addr,
+                   {"type": "client", "op": "save"},
+                   timeout=timeout)
+
+
 def lmove(node_addr: tuple[str, int], source: str,
           destination: str, wherefrom: str = "LEFT",
           whereto: str = "LEFT",
@@ -13662,6 +13705,13 @@ def main(argv: list[str] | None = None) -> int:
              "saving started and returns before the write "
              "lands; node-local, so a follower snapshots "
              "its own disk instead of redirecting")
+    sub.add_parser(
+        "save",
+        help="snapshot the --node's applied state "
+             "synchronously, Redis SAVE: prints OK only "
+             "once the snapshot has landed on that node; "
+             "node-local, so a follower snapshots its own "
+             "disk instead of redirecting")
     p_lmove = sub.add_parser(
         "lmove",
         help="atomically move one element from the list at "
@@ -15690,6 +15740,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("lastsave")))
         elif op == "bgsave":
             print(resp.get("bgsave"))
+        elif op == "save":
+            print(resp.get("save"))
         elif op in ("lmpop", "blmpop", "blpop", "brpop"):
             popped = resp.get(op)
             print(json.dumps(popped) if popped is not None

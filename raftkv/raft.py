@@ -3949,6 +3949,27 @@ class RaftNode:
                     "leader_id": self.leader_id or "",
                     "removed": self._is_removed()}
 
+    def _compact_now(self) -> None:
+        """Snapshot this node's applied state now. Lock held.
+
+        Shared by BGSAVE's background thread and SAVE's
+        blocking handler, so both compact exactly the same
+        way: up to ``last_applied`` when there is anything
+        new, otherwise a rewrite of snapshot.json at the
+        same index (the state machine holds exactly that
+        state), like Redis rewriting the RDB — refreshing
+        LASTSAVE for a save that really landed. Holding the
+        lock for the write makes the snapshot a consistent
+        cut and serializes SAVE against a BGSAVE write (and
+        against another SAVE): they never write the same
+        temp file at once. A failure leaves the previous
+        snapshot and LASTSAVE standing (see _take_snapshot's
+        rollback) and raises to the caller."""
+        if self.last_applied > self.snapshot_index:
+            self._take_snapshot(self.last_applied)
+        else:
+            self._write_snapshot_file()
+
     def _run_bgsave(self) -> None:
         """Background body of BGSAVE: compact this node's
         applied state into snapshot.json. Takes the node lock
@@ -3964,15 +3985,7 @@ class RaftNode:
         status, error = "ok", None
         try:
             with self.lock:
-                if self.last_applied > self.snapshot_index:
-                    self._take_snapshot(self.last_applied)
-                else:
-                    # Nothing new to compact, but Redis still
-                    # rewrites the RDB: rewrite snapshot.json
-                    # at the same index (the state machine
-                    # holds exactly that state), refreshing
-                    # LASTSAVE for a save that really landed.
-                    self._write_snapshot_file()
+                self._compact_now()
         except Exception as exc:  # reported via INFO, not raised
             status, error = "err", str(exc)
         with self.lock:
@@ -4045,6 +4058,80 @@ class RaftNode:
             # the reply is honestly the pre-save coverage.
             thread.start()
             return reply
+
+    def _on_save(self, msg: dict) -> dict:
+        """Serve SAVE (v0.162.0): Redis's blocking snapshot,
+        the synchronous counterpart of BGSAVE. Forces a
+        snapshot compaction of this node's applied state
+        and replies only once snapshot.json has landed —
+        ``"OK"``, Redis's reply, plus the post-save
+        ``snapshot_index`` / ``snapshot_term``,
+        ``last_applied``, the new ``lastsave`` stamp, and
+        ``durable_index`` — so an ok reply is proof the
+        snapshot is on disk, with no LASTSAVE / INFO polling
+        to observe completion. Node-local by design, like
+        INFO, ROLE, PING / ECHO, TIME, LASTSAVE, and
+        BGSAVE: any node snapshots its own snapshot.json and
+        never redirects, and even a removed or candidate
+        node answers, because each replica compacts its own
+        disk — SAVE on a follower says nothing about the
+        leader's snapshot. The write holds the node lock,
+        exactly like threshold compaction and BGSAVE's
+        thread, so the snapshot is a consistent cut at the
+        ``last_applied`` it reports and a SAVE racing a
+        BGSAVE (or another SAVE) serializes behind that
+        write instead of erroring or writing the same temp
+        file at once; the later save then rewrites at
+        whatever is applied when it gets the lock. With
+        nothing new to compact it still rewrites
+        snapshot.json at the same index, like Redis
+        rewriting the RDB. A failed write is an error reply
+        (Redis fails SAVE the same way) and leaves the
+        previous snapshot, LASTSAVE, snapshot index, and
+        log standing. SAVE is not a BGSAVE: it does not
+        touch INFO's ``rdb_bgsave_in_progress`` /
+        ``rdb_last_bgsave_status`` — only
+        ``rdb_last_save_time`` and
+        ``rdb_changes_since_last_save`` move, as they do
+        for any landed snapshot. SAVE takes no arguments,
+        as in Redis; an extra field is a client error and
+        snapshots nothing. Nothing is appended to the log,
+        no leadership is confirmed, and no watermark moves:
+        this compacts entries already applied on this node,
+        it does not make uncommitted writes durable (the
+        fsynced log, see WAITAOF, is that story). Not a
+        pipeline op: the pipeline carries writes only."""
+        if set(msg) - {"type", "op"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "save takes no arguments"}
+        with self.lock:
+            try:
+                self._compact_now()
+            except Exception as exc:
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": f"save failed: {exc}",
+                        "snapshot_index": self.snapshot_index,
+                        "snapshot_term": self.snapshot_term,
+                        "last_applied": self.last_applied,
+                        "lastsave": self._last_snapshot_at,
+                        "durable_index": self._durable_index,
+                        "node_id": self.id,
+                        "raft_role": self.role,
+                        "term": self.current_term,
+                        "leader_id": self.leader_id or "",
+                        "removed": self._is_removed()}
+            return {"type": "client_response", "status": "ok",
+                    "save": "OK",
+                    "snapshot_index": self.snapshot_index,
+                    "snapshot_term": self.snapshot_term,
+                    "last_applied": self.last_applied,
+                    "lastsave": self._last_snapshot_at,
+                    "durable_index": self._durable_index,
+                    "node_id": self.id, "raft_role": self.role,
+                    "term": self.current_term,
+                    "leader_id": self.leader_id or "",
+                    "removed": self._is_removed()}
 
     def _on_mget(self, msg: dict) -> dict:
         """Serve a multi-get: many keys in one request, answered from
@@ -4451,7 +4538,7 @@ class RaftNode:
                   "promote_learner"):
             return self._on_membership_request(msg)
         if op in ("info", "role", "ping", "echo", "time",
-                  "lastsave", "bgsave"):
+                  "lastsave", "bgsave", "save"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
             if op == "info":
@@ -4464,6 +4551,8 @@ class RaftNode:
                 return self._on_lastsave(msg)
             if op == "bgsave":
                 return self._on_bgsave(msg)
+            if op == "save":
+                return self._on_save(msg)
             return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():

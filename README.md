@@ -8342,3 +8342,60 @@ entries left in `log.jsonl` are dropped by their index on reload.
   proposed by the next run — candidate: SAVE, the
   blocking form that replies only once the snapshot has
   landed.
+  Since v0.162.0 SAVE is here: `save`
+  (`Session.save()`, `client.save(addr)`, `save` on the
+  CLI printing `OK`) is Redis's blocking snapshot, the
+  synchronous counterpart of BGSAVE — it forces a
+  snapshot compaction of the answering node's applied
+  state and replies only once `snapshot.json` has
+  landed, so an ok reply is proof the snapshot is on
+  disk with no LASTSAVE / INFO polling to observe
+  completion. Node-local like INFO, ROLE, PING / ECHO,
+  TIME, LASTSAVE, and BGSAVE: any node snapshots its own
+  `snapshot.json` and never redirects, and even a removed
+  or candidate node answers, because each replica
+  compacts its own disk — SAVE on a follower says
+  nothing about the leader's snapshot. The reply is
+  Redis's `"OK"` plus the post-save `snapshot_index` /
+  `snapshot_term`, `last_applied`, the new `lastsave`
+  stamp, `durable_index`, `node_id`, `raft_role`,
+  `term`, `leader_id`, and `removed`. The write holds
+  the node lock, exactly like threshold compaction and
+  BGSAVE's thread (both now share one compaction path),
+  so the snapshot is a consistent cut at the
+  `last_applied` it reports and a SAVE racing a BGSAVE
+  or another SAVE serializes behind that write instead
+  of erroring or writing the same temp file at once.
+  With nothing new to compact it still rewrites
+  `snapshot.json` at the same index, like Redis
+  rewriting the RDB. A failed write is an error reply
+  and leaves the previous snapshot, LASTSAVE, snapshot
+  index, and log standing. SAVE is not a BGSAVE: INFO's
+  `rdb_bgsave_in_progress` / `rdb_last_bgsave_status`
+  do not move for it — only `rdb_last_save_time` and
+  `rdb_changes_since_last_save`, as for any landed
+  snapshot. SAVE takes no arguments, as in Redis; an
+  extra field is a client error and snapshots nothing.
+  Nothing is appended, no leadership is confirmed, no
+  watermark moves, and it is not a pipeline op, since
+  the pipeline carries writes only. `tests/test_save.py`
+  proves it: the leader compacting below the threshold
+  with the file already on disk when the reply returns
+  and INFO / LASTSAVE agreeing, a follower compacting
+  only itself, argument errors, SAVE succeeding while a
+  BGSAVE is marked in flight, unstarted and candidate
+  nodes answering, a failed write erroring with snapshot
+  and log standing before a retry lands, and session,
+  module (against a follower), pipeline rejection, and
+  CLI end to end. The honest limit is what SAVE blocks
+  on: the write holds the node lock, so the answering
+  node pauses for the snapshot — that pause is the point
+  of the blocking form, and BGSAVE is the one that does
+  not make the caller wait — and like BGSAVE it compacts
+  only entries already applied on that node, making no
+  uncommitted write durable. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: BGREWRITEAOF, rewriting
+  `log.jsonl` on demand to drop entries a snapshot
+  already covers.
