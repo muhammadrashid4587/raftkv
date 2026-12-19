@@ -8717,3 +8717,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   grounded in this project's purpose, proposed by the
   next run — candidate: DEL with many keys and a count,
   Redis's own multi-key form.
+  Since v0.169.0 DEL takes many keys: `del key [key ...]`
+  (`Session.delete(k, ...)`, `client.delete(addr, k, ...)`,
+  `del k1 k2 ...` on the CLI, and a pipeline op in both
+  its `keys` form and the old single-`key` form) removes
+  the named keys as one replicated log entry — Redis DEL,
+  with the reply carrying `del`, how many keys actually
+  went (a missing key counts 0, a key named twice counts
+  once). It is the same write `unlink` is — group-commit
+  batching, dedup by session id (a retry returns the
+  first attempt's count instead of deleting keys
+  recreated since), the response's index advancing a
+  session's watermark, a follower redirecting to the
+  leader — and the same removal: values of every kind,
+  both kinds of deadline, the sorted-index entries, and
+  the local access metadata go with their keys, and one
+  `del` watch event fires per key actually removed, in
+  the order named, all at the entry's index. Keys are a
+  list of 1 to 1000 strings, the same cap an `exists`
+  batch carries; a bad list, both key forms at once, or
+  an extra field is a client error that appends nothing.
+  The pre-v0.169.0 forms keep working: a wire request
+  naming one `key` is normalized to a one-element `keys`
+  in the log entry and now answers its 1 or 0, and a log
+  entry written before v0.169.0 still applies on replay,
+  so neither old clients nor old logs need a migration.
+  `tests/test_del.py` proves it: every value kind, both
+  deadline kinds, duplicate and missing names, the
+  legacy entry form, and bad key lists at the store
+  level, the cluster delete through a follower redirect
+  with ordered `del` watch events at the entry's index,
+  argument errors removing nothing, a dedup retry
+  returning the first count and sparing keys recreated
+  since, the legacy wire form answering 1 then 0, and
+  session, module (against a follower), pipeline (both
+  forms in order, malformed rejected in position), and
+  CLI end to end. The honest limit is that DEL and
+  UNLINK now differ only in name here: Redis frees
+  UNLINK's values on a lazy-free thread and DEL's on the
+  main thread, and this store has no lazy-free thread,
+  so both drop synchronously at apply time — the win
+  over one `del` per key is one entry, one fsync, and
+  the count. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in
+  this project's purpose, proposed by the next run —
+  candidate: MEMORY USAGE, one key's approximate size as
+  a linearizable read.

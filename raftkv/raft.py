@@ -1800,15 +1800,14 @@ class RaftNode:
                 # xack, xclaim,
                 # xautoclaim, xgroup_setid,
                 # xgroup_destroy, xgroup_delconsumer, and
-                # xgroup_createconsumer, flushdb, and unlink:
+                # xgroup_createconsumer, flushdb, unlink, and del:
                 # their outcome is decided here, at this exact point
                 # in the log, so the result is recorded in the dedup
                 # table
                 # (a retry gets the first attempt's outcome, not a
                 # re-execution) and, while this node is the leader,
                 # by log index for the waiter that submitted the entry
-                # (see _flush_write_batch). Del returns None: its
-                # outcome is always ok. The index rides along so a
+                # (see _flush_write_batch). The index rides along so a
                 # ``set`` with a TTL — or an ``expire`` — can record
                 # its deadline (index + ttl_entries) deterministically.
                 # A flushdb removes the whole keyspace at this
@@ -1820,22 +1819,24 @@ class RaftNode:
                 # key, sorted, at this index.
                 flush_keys = (self.sm.all_keys()
                               if op == "flushdb" else [])
-                # An unlink removes the named keys that exist
-                # at this entry: capture them (in the order
-                # named, each once, after the expiry purges
-                # above) so the watch branch below can fire
-                # one del per key actually removed — a missing
-                # or repeated name fires nothing.
-                if op == "unlink":
+                # A del / unlink removes the named keys that
+                # exist at this entry: capture them (in the
+                # order named, each once, after the expiry
+                # purges above) so the watch branch below can
+                # fire one del per key actually removed — a
+                # missing or repeated name fires nothing. A
+                # pre-v0.169.0 del entry names one ``key``
+                # instead of ``keys``.
+                if op in ("del", "unlink"):
                     present = set(self.sm.all_keys())
                     named = entry["command"].get("keys")
-                    unlink_keys = [
-                        k for k in dict.fromkeys(
-                            named if isinstance(named, list)
-                            else [])
+                    if not isinstance(named, list):
+                        named = [entry["command"].get("key")]
+                    removed_keys = [
+                        k for k in dict.fromkeys(named)
                         if k in present]
                 else:
-                    unlink_keys = []
+                    removed_keys = []
                 result = self.sm.apply(entry["command"], self.last_applied)
                 self._record_dedup(entry["command"], result,
                                    self.last_applied, entry["term"])
@@ -1887,8 +1888,13 @@ class RaftNode:
                         self.watch.notify(key, value, "set",
                                           index=self.last_applied)
                 elif op == "del":
-                    self.watch.notify(entry["command"]["key"], None, "del",
-                                      index=self.last_applied)
+                    # One del per key the delete actually
+                    # removed, in the order named, all at this
+                    # entry's index; missing and repeated names
+                    # fire nothing, like an unlink.
+                    for key in removed_keys:
+                        self.watch.notify(key, None, "del",
+                                          index=self.last_applied)
                 elif op == "flushdb":
                     # One del per key the flush removed, sorted,
                     # all at this entry's index: a watcher sees
@@ -1902,7 +1908,7 @@ class RaftNode:
                     # removed, in the order named, all at this
                     # entry's index; missing and repeated names
                     # fire nothing.
-                    for key in unlink_keys:
+                    for key in removed_keys:
                         self.watch.notify(key, None, "del",
                                           index=self.last_applied)
                 elif (op == "cas" and result is not None
@@ -2801,7 +2807,8 @@ class RaftNode:
                            "xgroup_setid",
                            "xgroup_destroy", "xgroup_delconsumer",
                            "xgroup_createconsumer",
-                           "xclaim", "xautoclaim", "flushdb", "unlink")
+                           "xclaim", "xautoclaim", "flushdb", "unlink",
+                           "del")
                         and result is not None
                         and self.role == "leader"):
                     # Record the outcome only when a local waiter is
@@ -2821,9 +2828,8 @@ class RaftNode:
                     # xreadgroup,
                     # xreadgroup_multi, xack,
                     # xgroup_setid, xgroup_destroy, xgroup_delconsumer,
-                    # xgroup_createconsumer, flushdb, and unlink are
-                    # the ops whose apply returns a result — a del
-                    # returns None and has nothing to record.
+                    # xgroup_createconsumer, flushdb, unlink, and
+                    # del are the ops whose apply returns a result.
                     key = _dedup_key(entry["command"])
                     if key is None or key in self._dedup_inflight:
                         self._apply_results[self.last_applied] = result
@@ -2857,7 +2863,7 @@ class RaftNode:
         """Record an applied client write in the dedup table. Lock held.
         The cached result is what a retry with the same session id gets
         back instead of a second log entry. For del the result is
-        always ok once committed; for a set it is 1 or 0 — whether
+        how many of the named keys went; for a set it is 1 or 0 — whether
         the write happened (a set that lost on NX / XX answers 0);
         for CAS, expire, expireat,
         pexpireat, pexpire, persist, incr, incrbyfloat, setnx,
@@ -4571,6 +4577,58 @@ class RaftNode:
                 command[field] = msg[field]
         return self._submit_write(command)
 
+    def _on_del(self, msg: dict) -> dict:
+        """Serve a delete: remove the named keys as one
+        replicated log entry and answer how many went —
+        Redis DEL key [key ...] (v0.169.0). This is a write
+        like ``unlink`` / ``flushdb``: group-commit
+        batching, dedup by session id (a retry returns the
+        first attempt's count instead of deleting keys
+        recreated since), and the response's log index/term
+        advancing a session's watermark, so every replica
+        removes the same keys at the same log position and
+        a follower redirects to the leader. The reply
+        carries ``del``, how many actually went (a missing
+        key counts 0, a key named twice counts once, as in
+        Redis), decided at apply time. Keys ride in
+        ``keys``, a list of 1 to MAX_MGET_KEYS strings —
+        the same cap as an exists batch, so one frame and
+        one log entry stay bounded. The pre-v0.169.0 form,
+        one ``key``, is still accepted and normalized to a
+        one-element ``keys`` in the log entry, so an old
+        client keeps working and now gets its 1 or 0;
+        naming both, neither, a non-string key, a bad list,
+        or an extra field beyond the write's own session
+        fields is a client error and appends nothing. It
+        is a pipeline op, like every other write."""
+        if set(msg) - {"type", "op", "key", "keys",
+                       "client_id", "request_id"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "del takes keys only"}
+        if ("key" in msg) == ("keys" in msg):
+            return {"type": "client_response", "status": "error",
+                    "error": "del takes a key or a list of keys"}
+        if "key" in msg:
+            if not isinstance(msg["key"], str):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "del takes a string key"}
+            keys = [msg["key"]]
+        else:
+            keys = msg.get("keys")
+            if (not isinstance(keys, list) or not keys
+                    or len(keys) > MAX_MGET_KEYS
+                    or not all(isinstance(k, str) for k in keys)):
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "del takes a list of 1-"
+                                 f"{MAX_MGET_KEYS} keys"}
+        command: dict = {"op": "del", "keys": list(keys)}
+        for field in ("client_id", "request_id"):
+            if msg.get(field):
+                command[field] = msg[field]
+        return self._submit_write(command)
+
     def _on_unlink(self, msg: dict) -> dict:
         """Serve a multi-key delete: remove the named keys as
         one replicated log entry and answer how many went —
@@ -5018,6 +5076,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_flushdb(msg)
+        if op == "del":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_del(msg)
         if op == "unlink":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",

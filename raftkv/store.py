@@ -1659,7 +1659,8 @@ class KVStore:
         """Apply one committed log command. Commands are dicts like
         {"op": "set", "key": "k", "value": "v"}, {"op": "mset",
         "pairs": [["k1", "v1"], ["k2", "v2"]]}, or {"op": "del",
-        "key": "k"}.
+        "keys": ["k1", "k2"]} (a pre-v0.169.0 del names one
+        "key" instead).
 
         ``index`` is the log index of the entry being applied: a
         ``set`` carrying ``ttl_entries`` (a positive number of log
@@ -1742,8 +1743,8 @@ class KVStore:
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
         "xgroup_delconsumer", "xgroup_createconsumer", "flushdb",
-        and "unlink" —
-        and None for del, whose outcome is always ok. The result is
+        "unlink", and "del" (how many of the named keys went).
+        The result is
         what the leader hands back to the waiting client and what the
         dedup table caches for retries, so it must be a pure function
         of (state before, command): every node applying the same log
@@ -1877,8 +1878,8 @@ class KVStore:
             # needs no log index — it is already absolute — so
             # ``index`` is unused here; a command without one
             # raises instead of recording a deadline nobody
-            # could agree on. Returns None, like a del: the
-            # outcome is always ok once committed.
+            # could agree on. Returns None: the outcome is
+            # always ok once committed.
             key = command["key"]
             deadline = command.get("wall_deadline")
             if deadline is None:
@@ -1962,15 +1963,22 @@ class KVStore:
             return {"type": "client_response", "status": "ok",
                     "msetnx": 1}
         elif op == "del":
-            key = command["key"]
-            if key in self._data:
-                del self._data[key]
-                idx = bisect.bisect_left(self._keys, key)
-                if idx < len(self._keys) and self._keys[idx] == key:
-                    del self._keys[idx]
-            self._expiry.pop(key, None)
-            self._wall_expiry.pop(key, None)
-            return None
+            # Remove the named keys as one log entry, Redis
+            # DEL key [key ...] (v0.169.0): the reply carries
+            # ``del``, how many actually went — a missing key
+            # counts 0, a key named twice counts once, as in
+            # Redis. The count is decided here, at apply time,
+            # so a dedup retry returns the first attempt's
+            # count instead of deleting keys recreated since.
+            # New entries name their keys in ``keys``; a log
+            # entry written before v0.169.0 names one ``key``
+            # and still applies, answering 1 or 0 for it, so
+            # replaying an old log needs no migration.
+            keys = command.get("keys")
+            if keys is None:
+                keys = [command["key"]]
+            return {"type": "client_response", "status": "ok",
+                    "del": self.delete(keys)}
         elif op == "flushdb":
             # Clear the whole keyspace as one log entry, Redis
             # FLUSHDB (v0.165.0): every key, deadline, and access
@@ -10037,28 +10045,47 @@ class KVStore:
         self._access.clear()
         return removed
 
+    def delete(self, keys: list[str]) -> int:
+        """Remove the named keys and answer how many went —
+        Redis DEL key [key ...] (v0.169.0). Values of every
+        kind go, with both kinds of deadline, the
+        sorted-index entry, and the local access metadata,
+        so a key recreated after the delete inherits nothing
+        from the removed one. A missing key is a no-op and a
+        key named twice counts once (the second naming finds
+        it already gone), as in Redis. Raises ValueError
+        when ``keys`` is not a list of 1-1000 strings — the
+        same cap an exists batch carries, so one log entry
+        stays bounded. Called only from ``apply`` for a
+        committed ``del`` entry."""
+        return self._remove_named_keys(keys, "del")
+
     def unlink(self, keys: list[str]) -> int:
         """Remove the named keys and answer how many went —
-        Redis UNLINK. Values of every kind go, with both
-        kinds of deadline, the sorted-index entry, and the
-        local access metadata, so a key recreated after the
-        unlink inherits nothing from the removed one, exactly
-        as after a ``del``. A missing key is a no-op and a
-        key named twice counts once (the second naming finds
-        it already gone), as in Redis. Unlike Redis there is
-        no asynchronous reclamation: the values drop here,
-        synchronously, at apply time on every replica — the
-        observable semantics (the key is gone at this log
-        position, the count is exact) are Redis's, the
-        lazy-free performance trick is not claimed. Raises
-        ValueError when ``keys`` is not a list of 1-1000
-        strings — the same cap an exists batch carries, so
-        one log entry stays bounded. Called only from
-        ``apply`` for a committed ``unlink`` entry."""
+        Redis UNLINK. Exactly ``delete``'s removal: unlike
+        Redis there is no asynchronous reclamation, so the
+        values drop synchronously at apply time on every
+        replica — the observable semantics (the key is gone
+        at this log position, the count is exact) are
+        Redis's, the lazy-free performance trick is not
+        claimed. Raises ValueError when ``keys`` is not a
+        list of 1-1000 strings. Called only from ``apply``
+        for a committed ``unlink`` entry."""
+        return self._remove_named_keys(keys, "unlink")
+
+    def _remove_named_keys(self, keys: list[str],
+                           op: str) -> int:
+        """The shared DEL / UNLINK removal (see ``delete``):
+        every named key that exists goes, with both kinds
+        of deadline, its sorted-index entry, and its local
+        access metadata; a missing or repeated name removes
+        nothing. ``op`` only names the command in the
+        validation error."""
         if (not isinstance(keys, list) or not keys
                 or len(keys) > 1000
                 or any(not isinstance(k, str) for k in keys)):
-            raise ValueError("unlink takes a list of 1-1000 keys")
+            raise ValueError(
+                f"{op} takes a list of 1-1000 keys")
         removed = 0
         for key in keys:
             if key in self._data:

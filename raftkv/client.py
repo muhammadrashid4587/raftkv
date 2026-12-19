@@ -12,7 +12,7 @@ Examples:
     python -m raftkv.client --node 127.0.0.1:5001 mget mykey otherkey
     python -m raftkv.client --node 127.0.0.1:5001 keys --prefix my
     python -m raftkv.client --node 127.0.0.1:5001 pipeline < ops.jsonl
-    python -m raftkv.client --node 127.0.0.1:5001 del mykey
+    python -m raftkv.client --node 127.0.0.1:5001 del mykey otherkey
     python -m raftkv.client --node 127.0.0.1:5001 cas mykey myvalue newvalue
     python -m raftkv.client --node 127.0.0.1:5001 watch mykey --timeout 10
 """
@@ -751,6 +751,7 @@ class Session:
             {"op": "set", "key": k, "value": v, "exat": t}
             {"op": "set", "key": k, "value": v, "pxat": t}
             {"op": "del", "key": k}
+            {"op": "del", "keys": [k1, k2, ...]}
             {"op": "unlink", "keys": [k1, k2, ...]}
             {"op": "cas", "key": k, "expected": e, "value": v}
             {"op": "incr", "key": k, "by": n}
@@ -890,8 +891,24 @@ class Session:
                  "error": "no reply for pipeline op"}
                 for r in replies]
 
-    def delete(self, key: str) -> dict:
-        return self._write({"type": "client", "op": "del", "key": key})
+    def delete(self, key: str, *more_keys: str) -> dict:
+        """Remove the named keys, Redis DEL key [key ...]:
+        one replicated log entry removes them all at its
+        position on every replica, and the reply carries
+        ``del``, how many actually went (a missing key
+        counts 0, a key named twice counts once). A write:
+        it carries a session request id (a retry returns
+        the first attempt's count instead of deleting keys
+        recreated since) and advances the write watermark.
+        More than 1000 keys, or a non-string one, is a
+        client error and never goes on the wire."""
+        keys = [key, *more_keys]
+        if (len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "del takes a list of 1-1000 keys"}
+        return self._write({"type": "client", "op": "del",
+                            "keys": keys})
 
     def flushdb(self) -> dict:
         """Remove every key in the store, Redis FLUSHDB: one
@@ -6202,7 +6219,9 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``ttl_entries`` (an integer number of log entries,
     1..1000000) and the bare boolean flags ``nx`` / ``xx`` /
     ``keepttl`` / ``get`` — NX and XX never together, KEEPTTL never with
-    a TTL — ``del`` a string key, ``flushdb`` no fields at all (it names no key — it clears them all),
+    a TTL — ``del`` a string ``key`` (the old form) or a
+    non-empty list of at most 1000 string ``keys`` and nothing
+    else, ``flushdb`` no fields at all (it names no key — it clears them all),
     ``unlink`` a non-empty list of at most 1000 string keys
     and nothing else (it names its keys, not one key),
     ``cas`` a string key, expected, and value, ``incr`` a string
@@ -6383,6 +6402,23 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                       "status": "error",
                       "error": "pipeline flushdb takes no "
                                "arguments"}
+    if name == "del" and "keys" in op:
+        # Multi-key DEL names its keys in ``keys``, like
+        # UNLINK: a list of 1-1000 strings and no other
+        # field, validated here so a malformed one never
+        # goes on the wire. The old {"op": "del", "key": k}
+        # form falls through to the generic key handling.
+        keys = op.get("keys")
+        if (set(op) - {"op", "keys"}
+                or not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or not all(isinstance(k, str) for k in keys)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline del takes a list "
+                                   "of 1-1000 keys only"}
+        return {"type": "client", "op": "del",
+                "keys": list(keys)}, None
     if name == "unlink":
         # UNLINK names its keys in ``keys``, not one ``key``,
         # in a pipeline as on the wire: a list of 1-1000
@@ -8684,6 +8720,31 @@ def randomkey(node_addr: tuple[str, int],
     the pick was drawn at)."""
     return request(node_addr,
                    {"type": "client", "op": "randomkey"},
+                   timeout=timeout)
+
+
+def delete(node_addr: tuple[str, int], key: str,
+           *more_keys: str, timeout: float = 12.0) -> dict:
+    """Remove the named keys, following leader redirects
+    like ``request`` — Redis DEL key [key ...].
+
+    One replicated log entry removes them all at its
+    position on every replica; the reply is the plain del
+    response (``status`` ``ok`` with ``del``, how many
+    actually went — a missing key counts 0, a key named
+    twice counts once — plus the entry's ``index`` /
+    ``term``). No session id rides along, so a caller that
+    needs at-most-once against a lost reply uses
+    ``Session.delete`` instead. More than 1000 keys, or a
+    non-string one, never goes on the wire and returns
+    the server's error shape instead."""
+    keys = [key, *more_keys]
+    if (len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "del takes a list of 1-1000 keys"}
+    return request(node_addr, {"type": "client", "op": "del",
+                               "keys": keys},
                    timeout=timeout)
 
 
@@ -12684,7 +12745,7 @@ def main(argv: list[str] | None = None) -> int:
         help="send many writes pipelined over one connection: "
              "reads JSON ops (one per line) from stdin — "
              '{"op": "set", "key": k, "value": v}, '
-             '{"op": "del", "key": k}, or '
+             '{"op": "del", "keys": [k1, k2]}, or '
              '{"op": "cas", "key": k, "expected": e, "value": v} '
              "— and prints one JSON response per line, in order")
     p_pipe.add_argument("--client-id", default=None,
@@ -12970,10 +13031,23 @@ def main(argv: list[str] | None = None) -> int:
                              "returned — pass the last key of the "
                              "previous page to page through a large "
                              "keyspace")
-    p_del = sub.add_parser("del")
-    p_del.add_argument("key")
-    p_del.add_argument("--client-id", default=None)
-    p_del.add_argument("--request-id", default=None)
+    p_del = sub.add_parser(
+        "del",
+        help="remove the named keys and print how many went, "
+             "Redis DEL; one replicated log entry removes "
+             "them all on every replica (a missing key counts "
+             "0, a key named twice counts once)")
+    p_del.add_argument("keys", nargs="+",
+                       help="keys to remove, in order")
+    p_del.add_argument("--client-id", default=None,
+                       help="session id for at-most-once "
+                            "writes: a retry with the same "
+                            "client id + request id returns "
+                            "the first attempt's count "
+                            "instead of deleting again")
+    p_del.add_argument("--request-id", default=None,
+                       help="id of this write within the "
+                            "client session")
     p_cas = sub.add_parser(
         "cas",
         help="compare-and-swap: set key to value only if its current "
@@ -15387,7 +15461,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(resp))
         return 0
     msg: dict = {"type": "client", "op": op}
-    if op in ("set", "get", "del", "cas", "ttl", "pttl",
+    if op in ("set", "get", "cas", "ttl", "pttl",
               "expiretime", "pexpiretime", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type", "object",
@@ -15437,7 +15511,7 @@ def main(argv: list[str] | None = None) -> int:
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
         msg["keys"] = args.keys
-    elif op in ("exists", "touch", "unlink"):
+    elif op in ("exists", "touch", "unlink", "del"):
         msg["keys"] = args.keys
     elif op in ("sinter", "sunion", "sdiff"):
         msg["keys"] = args.keys
@@ -16125,6 +16199,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("flushdb"))
         elif op == "unlink":
             print(resp.get("unlink"))
+        elif op == "del":
+            print(resp.get("del"))
         elif op == "touch":
             print(resp.get("touch"))
         elif op == "type":
