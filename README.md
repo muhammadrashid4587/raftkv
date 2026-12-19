@@ -8823,3 +8823,60 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the next run — candidate: MEMORY STATS, the keyspace-wide
   roll-up of these per-key estimates as a linearizable
   read.
+  Since v0.171.0 the per-key estimates roll up keyspace-wide:
+  `memory stats` (`Session.memory_stats()`,
+  `client.memory_stats(addr)`) answers `memory_stats` —
+  Redis MEMORY STATS, the subset this store can answer
+  honestly: `keys.count`, `keys.bytes-per-key` (dataset
+  bytes per key, 0 on an empty keyspace), `dataset.bytes`
+  (the summed key and value strings), `overhead.total`
+  (the summed dict/index, deadline, and local
+  access-metadata charges), and `total.allocated`, which
+  is exactly the sum of `memory usage` over every key by
+  construction, both figures splitting through the same
+  per-key accounting. The rest of Redis's reply is
+  allocator accounting this store does not have —
+  `peak.allocated`, `startup.allocated`, the
+  `allocator.*` and fragmentation figures, client/AOF/Lua
+  buffers — and percentages of an allocator total that
+  does not exist here, so those fields are absent rather
+  than invented, and `total.allocated` estimates the
+  dataset's representation on the serving node, not RSS.
+  Like MEMORY USAGE it is a data read, not node-local
+  introspection like INFO: the keyspace totalled is the
+  committed one as of the read index the reply names, on
+  the same ReadIndex/lease path, a session read carries
+  the same watermark a get would, a follower redirects to
+  the leader, and a stale read is served from a follower
+  lease (whose local access-metadata overhead can differ
+  from the leader's, as Redis replicas' figures can).
+  STATS takes no key and no SAMPLES count; either, a bad
+  subcommand, or an extra field is a client error, and
+  the query notes no access on any key. Not a pipeline
+  op: the pipeline carries writes only.
+  `tests/test_memory_stats.py` proves it: store-level the
+  empty keyspace answering zeros, the roll-up equalling
+  the summed per-key figures with dataset and overhead
+  splitting the total, growth tracking the value byte for
+  byte, deletion dropping a key's whole figure, deadline
+  and access entries landing in overhead, the query
+  noting no access, no allocator fields invented, and a
+  non-string value raising; and cluster-level the
+  linearizable read with its read index, bad arguments as
+  client errors, a follower redirect agreeing with the
+  leader, a wall-expired key dropping out of the count, a
+  stale roll-up from a follower lease, and session
+  read-your-writes, module (against a follower), pipeline
+  rejection, and CLI end to end (`name: value` lines,
+  `memory usage` unchanged, key/samples with stats and a
+  missing usage key as CLI errors). The honest limit is
+  the same one MEMORY USAGE carries, widened: the total
+  compares keyspaces inside this store and does not
+  predict process memory, where the log, snapshots, and
+  interpreter dominate, and there is no peak or
+  fragmentation story to tell without an allocator. The
+  roadmap is exhausted again, so the next real thing is a
+  new roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: MEMORY DOCTOR,
+  advice derived from these stats (overhead share,
+  bytes-per-key) as a linearizable read.

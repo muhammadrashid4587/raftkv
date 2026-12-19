@@ -10411,19 +10411,82 @@ class KVStore:
             raise TypeError(
                 f"memory usage failed: value of {key!r} "
                 "is not a string")
-        total = (sys.getsizeof(key) + sys.getsizeof(value)
-                 + self._MEMORY_USAGE_OVERHEAD)
+        dataset, overhead = self._memory_parts(key, value)
+        return dataset + overhead
+
+    def _memory_parts(self, key: str,
+                      value: str) -> tuple[int, int]:
+        """Split one key's MEMORY USAGE estimate into its
+        dataset bytes (the key and value strings) and its
+        overhead bytes (the amortized dict/index charge,
+        any deadline entry, and this node's local
+        access-metadata entry), so ``memory_stats`` can
+        roll the same figures up keyspace-wide and the
+        roll-up's total is exactly the sum of the per-key
+        figures. ``value`` must already be known a string;
+        the callers check."""
+        dataset = sys.getsizeof(key) + sys.getsizeof(value)
+        overhead = self._MEMORY_USAGE_OVERHEAD
         for deadlines in (self._expiry, self._wall_expiry):
             if key in deadlines:
-                total += (self._MEMORY_USAGE_ENTRY_OVERHEAD
-                          + sys.getsizeof(deadlines[key]))
+                overhead += (self._MEMORY_USAGE_ENTRY_OVERHEAD
+                             + sys.getsizeof(deadlines[key]))
         entry = self._access.get(key)
         if entry is not None:
-            total += (self._MEMORY_USAGE_ENTRY_OVERHEAD
-                      + sys.getsizeof(entry)
-                      + sum(sys.getsizeof(part)
-                            for part in entry))
-        return total
+            overhead += (self._MEMORY_USAGE_ENTRY_OVERHEAD
+                         + sys.getsizeof(entry)
+                         + sum(sys.getsizeof(part)
+                               for part in entry))
+        return dataset, overhead
+
+    def memory_stats(self) -> dict:
+        """Keyspace-wide roll-up of the per-key estimates —
+        Redis MEMORY STATS, the subset this store can
+        answer honestly. ``keys.count`` is the key count
+        (``dbsize``), ``dataset.bytes`` the summed key and
+        value strings, ``overhead.total`` the summed
+        per-key overhead charges (dict/index, deadline
+        entries, this node's local access-metadata
+        entries), ``total.allocated`` their sum — exactly
+        the sum of ``memory_usage`` over every key, by
+        construction — and ``keys.bytes-per-key`` the
+        dataset bytes per key (0 on an empty keyspace,
+        where Redis's division has no divisor either).
+        The rest of Redis's reply is allocator accounting
+        this store does not have — ``peak.allocated``,
+        ``startup.allocated``, the ``allocator.*`` and
+        fragmentation figures, client/AOF/Lua buffers —
+        and percentages of an allocator total that does
+        not exist here, so those fields are absent rather
+        than invented; ``total.allocated`` is an estimate
+        of the dataset's representation, not RSS, exactly
+        as ``memory_usage`` is. The dataset and deadline
+        parts agree on every node at the same index; the
+        access-metadata part is node-local, so two nodes
+        can honestly differ in overhead, the way Redis
+        replicas' figures differ. A non-string value
+        raises TypeError, like ``memory_usage``. Pure
+        read: no log entry, no state change, and no
+        access noted on any key."""
+        dataset = 0
+        overhead = 0
+        for key, value in self._data.items():
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"memory stats failed: value of {key!r} "
+                    "is not a string")
+            key_dataset, key_overhead = self._memory_parts(
+                key, value)
+            dataset += key_dataset
+            overhead += key_overhead
+        count = len(self._data)
+        return {
+            "keys.count": count,
+            "keys.bytes-per-key": dataset // count if count else 0,
+            "dataset.bytes": dataset,
+            "overhead.total": overhead,
+            "total.allocated": dataset + overhead,
+        }
 
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:

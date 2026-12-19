@@ -1484,6 +1484,43 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def memory_stats(self) -> dict:
+        """Ask for the keyspace-wide roll-up of the per-key
+        size estimates: the reply carries ``memory_stats``
+        — Redis MEMORY STATS, the subset this store can
+        answer honestly (``keys.count``,
+        ``keys.bytes-per-key``, ``dataset.bytes``,
+        ``overhead.total``, ``total.allocated``; no
+        allocator, peak, or fragmentation figures, which
+        this store does not have). ``total.allocated`` is
+        exactly the sum of ``memory_usage`` over every
+        key on the serving node, whose own representation
+        the figures estimate — not Redis's allocator
+        number and not RSS. It rides the same ReadIndex
+        path as ``get`` with the same session watermark,
+        like ``memory_usage``: a stats query after your
+        own write totals the keyspace that write produced,
+        and the query itself notes no access."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "memory",
+                     "sub": "STATS",
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def dump(self, key: str) -> dict:
         """Serialize the value at ``key``: the reply carries
         ``serialized`` — a portable payload ``restore`` turns
@@ -9004,6 +9041,33 @@ def memory_usage(node_addr: tuple[str, int], key: str,
     return request(node_addr, msg, timeout=timeout)
 
 
+def memory_stats(node_addr: tuple[str, int],
+                 timeout: float = 12.0) -> dict:
+    """Ask for the keyspace-wide roll-up of the per-key
+    size estimates, following leader redirects like
+    ``request`` — Redis MEMORY STATS.
+
+    One request serves the answer through the leader's
+    ReadIndex path, like ``memory_usage``, so the keyspace
+    totalled is the committed one as of one read index,
+    exactly as linearizable as a ``get``; the figures are
+    the serving node's estimates of its own representation
+    (key/value strings as ``dataset.bytes``, dict/index,
+    deadline, and local access-metadata charges as
+    ``overhead.total``), not allocator or RSS figures, and
+    the allocator/peak/fragmentation fields of Redis's
+    reply are absent rather than invented. The reply is
+    the plain memory response (``status`` ``ok`` with
+    ``memory_stats`` — ``keys.count``,
+    ``keys.bytes-per-key``, ``dataset.bytes``,
+    ``overhead.total``, ``total.allocated`` — plus the
+    ``read_index`` / ``read_term``). The query notes no
+    access itself."""
+    return request(node_addr, {"type": "client", "op": "memory",
+                               "sub": "STATS"},
+                   timeout=timeout)
+
+
 def getdel(node_addr: tuple[str, int], key: str,
            timeout: float = 12.0) -> dict:
     """Atomically get a key's value and delete it, following leader
@@ -13330,13 +13394,16 @@ def main(argv: list[str] | None = None) -> int:
         "memory",
         help="print a key's approximate size in bytes, "
              "Redis MEMORY USAGE ((nil) when the key does "
-             "not exist); the estimate is the serving "
-             "node's own representation, and a linearizable "
-             "read like object, so a follower redirects to "
-             "the leader")
-    p_memory.add_argument("sub", choices=("usage",),
+             "not exist), or with stats the keyspace-wide "
+             "roll-up, Redis MEMORY STATS; the estimates "
+             "are the serving node's own representation, "
+             "and a linearizable read like object, so a "
+             "follower redirects to the leader")
+    p_memory.add_argument("sub", choices=("usage", "stats"),
                           help="which memory query to print")
-    p_memory.add_argument("key")
+    p_memory.add_argument("key", nargs="?", default=None,
+                          help="the key to measure (usage "
+                               "only; stats takes no key)")
     p_memory.add_argument("--samples", type=int, default=None,
                           help="Redis's SAMPLES count "
                                "(default 5, 0 samples "
@@ -15606,6 +15673,15 @@ def main(argv: list[str] | None = None) -> int:
             msg["sub"] = args.sub.upper()
         if op == "memory":
             msg["sub"] = args.sub.upper()
+            if args.sub == "stats":
+                if args.key is not None:
+                    parser.error("memory stats takes no key")
+                if args.samples is not None:
+                    parser.error(
+                        "memory stats takes no --samples")
+                del msg["key"]
+            elif args.key is None:
+                parser.error("memory usage takes a key")
             if args.samples is not None:
                 msg["samples"] = args.samples
     elif op in ("mset", "msetnx"):
@@ -16314,8 +16390,13 @@ def main(argv: list[str] | None = None) -> int:
             value = resp.get(args.sub)
             print(value if value is not None else "(nil)")
         elif op == "memory":
-            usage = resp.get("memory_usage")
-            print(usage if usage is not None else "(nil)")
+            if args.sub == "stats":
+                for name, value in resp.get(
+                        "memory_stats", {}).items():
+                    print(f"{name}: {value}")
+            else:
+                usage = resp.get("memory_usage")
+                print(usage if usage is not None else "(nil)")
         elif op == "getdel":
             old = resp.get("value")
             print(old if old is not None else "(nil)")

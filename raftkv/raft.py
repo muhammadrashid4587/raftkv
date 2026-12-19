@@ -4549,42 +4549,62 @@ class RaftNode:
     def _on_memory(self, msg: dict) -> dict:
         """Serve a memory query: the approximate bytes one
         key occupies — Redis MEMORY USAGE (v0.170.0), None
-        when the key does not exist. This is a data read,
-        not node-local introspection like INFO: which key
-        and value are measured is a fact about the
-        replicated keyspace, so it rides the same
-        ReadIndex/lease path as ``object`` / ``dbsize`` —
-        one leadership confirmation and one apply wait, the
-        value measured being the committed one as of the
-        read index the reply names, exactly as
-        linearizable, a session read carrying the same
+        when the key does not exist — or the keyspace-wide
+        roll-up of those estimates, Redis MEMORY STATS
+        (v0.171.0), in the reply's ``memory_stats`` field.
+        Both are data reads, not node-local introspection
+        like INFO: which keys and values are measured is a
+        fact about the replicated keyspace, so they ride
+        the same ReadIndex/lease path as ``object`` /
+        ``dbsize`` — one leadership confirmation and one
+        apply wait, the values measured being the committed
+        ones as of the read index the reply names, exactly
+        as linearizable, a session read carrying the same
         watermark a get would, and a stale read served
-        from a follower lease. The byte figure itself is
-        the serving node's estimate of its own
-        representation (see ``KVStore.memory_usage``): the
-        key/value/deadline parts agree on every node at
-        that index, the local access-metadata entry can
-        differ, as Redis replicas' figures can. Only the
-        USAGE subcommand exists; another subcommand, a
-        missing or non-string key, a samples count that is
-        not a non-negative integer, or an extra field
-        beyond the query's own and the read's session
-        fields is a client error, validated here before
-        anything is served. ``samples`` (Redis's SAMPLES,
-        default 5) is accepted but cannot change the
-        answer: values are flat blobs, always measured
-        whole. Not a pipeline op: the pipeline carries
-        writes only."""
+        from a follower lease. The byte figures themselves
+        are the serving node's estimates of its own
+        representation (see ``KVStore.memory_usage`` /
+        ``KVStore.memory_stats``): the key/value/deadline
+        parts agree on every node at that index, the local
+        access-metadata entries can differ, as Redis
+        replicas' figures can. USAGE takes a key and an
+        optional samples count; STATS takes neither — a
+        key or samples count with STATS, another
+        subcommand, a missing or non-string key, a samples
+        count that is not a non-negative integer, or an
+        extra field beyond the query's own and the read's
+        session fields is a client error, validated here
+        before anything is served. ``samples`` (Redis's
+        SAMPLES, default 5) is accepted but cannot change
+        the USAGE answer: values are flat blobs, always
+        measured whole. Not a pipeline op: the pipeline
+        carries writes only."""
         if set(msg) - {"type", "op", "sub", "key", "samples",
                        "client_id", "min_commit_index",
                        "session_term", "stale_ok"}:
             return {"type": "client_response", "status": "error",
-                    "error": "memory usage takes a key and "
-                             "optional samples only"}
+                    "error": "memory takes a subcommand and "
+                             "its arguments only"}
         sub = msg.get("sub")
-        if not isinstance(sub, str) or sub.upper() != "USAGE":
+        if (not isinstance(sub, str)
+                or sub.upper() not in ("USAGE", "STATS")):
             return {"type": "client_response", "status": "error",
-                    "error": "memory subcommand must be USAGE"}
+                    "error": "memory subcommand must be USAGE "
+                             "or STATS"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        if sub.upper() == "STATS":
+            if "key" in msg or "samples" in msg:
+                return {"type": "client_response",
+                        "status": "error",
+                        "error": "memory stats takes no key "
+                                 "or samples"}
+            return self._serve_read(
+                memory_stats=True,
+                min_index=min_index,
+                session_term=session_term,
+                stale_ok=bool(msg.get("stale_ok")))
         key = msg.get("key")
         if not isinstance(key, str):
             return {"type": "client_response", "status": "error",
@@ -4595,9 +4615,6 @@ class RaftNode:
             return {"type": "client_response", "status": "error",
                     "error": "memory usage samples must be a "
                              "non-negative integer"}
-        min_index, session_term, error = self._parse_read_params(msg)
-        if error is not None:
-            return error
         return self._serve_read(memory_key=key,
                                 memory_samples=samples,
                                 min_index=min_index,
@@ -10766,6 +10783,7 @@ class RaftNode:
                     object_sub: str | None = None,
                     memory_key: str | None = None,
                     memory_samples: int = 5,
+                    memory_stats: bool = False,
                     dump_key: str | None = None,
                     sort_key: str | None = None,
                     sort_by: str | None = None,
@@ -11007,7 +11025,14 @@ class RaftNode:
         the query notes no access. ``memory_samples`` is
         Redis's SAMPLES count, validated by the store; it
         cannot change the figure, since values are flat
-        blobs measured whole.
+        blobs measured whole. ``memory_stats`` serves the
+        keyspace-wide roll-up instead — Redis MEMORY STATS,
+        in the reply's ``memory_stats`` field — measured
+        off the applied state machine the same way, so the
+        keyspace totalled is the committed one at the read
+        index the reply names; the figures are this node's
+        estimates (see ``KVStore.memory_stats``) and the
+        query notes no access.
         ``dump_key`` serves a serialization query instead —
         the portable DUMP payload for the value at that key,
         None for a missing key, in the reply's ``serialized``
@@ -11679,6 +11704,25 @@ class RaftNode:
                                 "error": str(e)}
                 return {"idletime": self.sm.object_idletime(
                     object_key)}
+            if memory_stats:
+                # A memory-stats query: the keyspace-wide
+                # roll-up of the per-key estimates — Redis
+                # MEMORY STATS. The keyspace totalled is
+                # the applied one at the read index the
+                # reply names; the figures are this node's
+                # estimates of its own representation (the
+                # access-metadata entries are local, so a
+                # stale follower-lease overhead can differ
+                # from the leader's by those entries). The
+                # query notes no access. A non-string value
+                # is a client error, from the store's own
+                # validation, carried the same way the
+                # usage query's is.
+                try:
+                    return {"memory_stats":
+                            self.sm.memory_stats()}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
             if memory_key is not None:
                 # A memory query: the approximate bytes the
                 # key occupies on this node — Redis MEMORY
