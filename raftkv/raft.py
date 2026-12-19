@@ -384,6 +384,14 @@ LATENCY_DOCTOR_SLOW_US = 10_000
 LATENCY_DOCTOR_TAIL_RATIO = 10
 LATENCY_DOCTOR_MIN_FAILED = 5
 LATENCY_DOCTOR_FAILED_SHARE = 0.10
+# Lifetime-tail diagnosis (v0.182.0): DOCTOR only calls a
+# histogram p99 a lifetime tail once an op has this many
+# calls, so the p99 rank is a real top-percentile reading
+# and not just the maximum of a handful of calls wearing a
+# percentile's name. Below it, LATEST still quotes the
+# histogram percentiles; DOCTOR just does not diagnose
+# from them.
+LATENCY_DOCTOR_MIN_LIFETIME_CALLS = 100
 # LATENCY HISTORY ring (v0.179.0): only calls at or above
 # the DOCTOR slow floor are retained, timestamped, so a
 # spike LATEST/DOCTOR can only describe as recent-window
@@ -1792,7 +1800,16 @@ class RaftNode:
         ``p50_us`` / ``p95_us`` / ``p99_us`` are nearest-rank
         percentiles over only the retained recent samples
         (``samples`` says how many), so they describe the
-        recent window, never the lifetime."""
+        recent window, never the lifetime. Since v0.182.0
+        each entry also carries ``histogram_p50_us`` /
+        ``histogram_p95_us`` / ``histogram_p99_us`` — the
+        lifetime percentiles status reports (v0.181.0),
+        read as the upper bound of the histogram bucket
+        the rank lands in, None when that bucket is the
+        overflow past the last bound — so a tail that has
+        left the recent window is still quoted here,
+        beside the window figures, at bucket resolution
+        rather than as an exact figure."""
         latest = {}
         for name, entry in sorted(self._op_latency.items()):
             ordered = sorted(entry["samples"])
@@ -1810,6 +1827,15 @@ class RaftNode:
                            if ordered else 0),
                 "p99_us": (self._latency_percentile(ordered, 99)
                            if ordered else 0),
+                "histogram_p50_us":
+                    self._histogram_percentile_us(
+                        entry["histogram"], entry["calls"], 50),
+                "histogram_p95_us":
+                    self._histogram_percentile_us(
+                        entry["histogram"], entry["calls"], 95),
+                "histogram_p99_us":
+                    self._histogram_percentile_us(
+                        entry["histogram"], entry["calls"], 99),
             }
         return latest
 
@@ -1942,26 +1968,66 @@ class RaftNode:
         advice points at clients landing on followers or
         sending malformed requests before it points at the
         node), and an ``unknown`` bucket (malformed or
-        invented op names folded there, v0.176.0). With
-        none of those, the reply says no issue was found
-        and quotes the slowest p50 and the failed share;
-        an empty table says there is nothing to examine.
-        Every reply closes by naming the limit: handler
-        elapsed time on this node only, a write's including
-        its commit wait and a blocking op's its block, over
-        a 16-sample window whose p95/p99 are its maximum,
-        not a lifetime tail. Lock held. Pure read of the
+        invented op names folded there, v0.176.0). Since
+        v0.182.0 the lifetime histogram percentiles LATEST
+        now carries are quoted beside the window figures
+        (in the slow-median and tail-spike advice, and as
+        the slowest lifetime p99 in a no-issue answer),
+        and an op the window no longer flags can still be
+        named for a lifetime tail: at least
+        LATENCY_DOCTOR_MIN_LIFETIME_CALLS calls, a
+        histogram p99 at or above the slow floor (or in
+        the overflow bucket past the last bound), and
+        either a histogram p50 itself at or above the
+        floor or a p99 at least LATENCY_DOCTOR_TAIL_RATIO
+        times that p50 — a slow tail the retained samples
+        may already have forgotten. With none of those,
+        the reply says no issue was found and quotes the
+        slowest p50, the failed share, and that lifetime
+        p99; an empty table says there is nothing to
+        examine. Every reply closes by naming the limit:
+        handler elapsed time on this node only, a write's
+        including its commit wait and a blocking op's its
+        block, over a 16-sample window whose p95/p99 are
+        its maximum, not a lifetime tail — the histogram
+        percentiles are that lifetime view, at bucket
+        resolution. Lock held. Pure read of the
         table: nothing is recorded or cleared here (the
         DOCTOR call itself is recorded after its reply,
         like LATEST)."""
         latest = self._op_latency_latest()
+
+        def hist_pct(value) -> str:
+            # A histogram percentile is a bucket upper
+            # bound; None is the overflow bucket, where
+            # only "past the last bound" can be quoted.
+            if value is None:
+                return ("past "
+                        f"{OP_LATENCY_HISTOGRAM_BOUNDS_US[-1]}"
+                        " us")
+            return f"at most {value} us"
+
+        def hist_quote(name, entry) -> str:
+            return (f"Lifetime histogram for {name!r} over "
+                    f"{entry['calls']} call(s): p50 "
+                    f"{hist_pct(entry['histogram_p50_us'])}, "
+                    f"p95 {hist_pct(entry['histogram_p95_us'])}, "
+                    f"p99 {hist_pct(entry['histogram_p99_us'])} "
+                    "(bucket upper bounds, not exact "
+                    "figures).")
+
         limit = ("These are handler elapsed times on this "
                  "node only — a write's includes its "
                  "commit wait and a blocking op's its "
                  "block, so they are not CPU time — over "
                  "at most 16 retained samples per op, so "
                  "p95/p99 are the window maximum, not a "
-                 "lifetime tail. LATENCY HISTORY retains "
+                 "lifetime tail; the histogram_p50_us / "
+                 "histogram_p95_us / histogram_p99_us "
+                 "figures in LATENCY LATEST are that "
+                 "lifetime view, known only to within "
+                 "their bucket (null past the last bound). "
+                 "LATENCY HISTORY retains "
                  f"the last {len(self._latency_history)} "
                  "call(s) at or above "
                  f"{LATENCY_HISTORY_THRESHOLD_US} us with "
@@ -1994,7 +2060,8 @@ class RaftNode:
                 f"{slow['samples']} retained sample(s) "
                 f"(lifetime avg {slow['avg_us']} us, max "
                 f"{slow['max_us']} us, {slow['calls']} "
-                "call(s)). Before treating it as slow "
+                f"call(s)). {hist_quote(slow_name, slow)} "
+                "Before treating it as slow "
                 "work, check what the op waits on: a "
                 "write's handler time includes its "
                 "group-commit window and commit wait and "
@@ -2025,11 +2092,68 @@ class RaftNode:
                 f"{entry['p50_us']} us over "
                 f"{entry['samples']} sample(s), so the "
                 "op is usually fast and occasionally "
-                "stalls rather than uniformly slow. "
+                f"stalls rather than uniformly slow. "
+                f"{hist_quote(name, entry)} "
                 "LATENCY RESET that op and watch whether "
                 "the spike returns with load, a snapshot, "
                 "or a leader change before blaming the "
                 "op itself.")
+        # Lifetime tail the window may have forgotten:
+        # worst histogram p99 (overflow counts worst)
+        # among ops not already named above, over enough
+        # calls for a p99 to mean a top percentile.
+        flagged = set()
+        if slow["p50_us"] >= LATENCY_DOCTOR_SLOW_US:
+            flagged.add(slow_name)
+        if tail is not None:
+            flagged.add(tail[1])
+        lifetime = None
+        for name, entry in sorted(latest.items()):
+            hp50 = entry["histogram_p50_us"]
+            hp99 = entry["histogram_p99_us"]
+            if (name in flagged
+                    or entry["calls"]
+                    < LATENCY_DOCTOR_MIN_LIFETIME_CALLS
+                    or (hp99 is not None
+                        and hp99 < LATENCY_DOCTOR_SLOW_US)
+                    or not (hp50 is None
+                            or hp50 >= LATENCY_DOCTOR_SLOW_US
+                            or hp99 is None
+                            or hp99 >= (
+                                LATENCY_DOCTOR_TAIL_RATIO
+                                * hp50))):
+                continue
+            score = (hp99 is None, hp99 or 0)
+            if lifetime is None or score > lifetime[0]:
+                lifetime = (score, name, entry)
+        if lifetime is not None:
+            _, name, entry = lifetime
+            if entry["p99_us"] < LATENCY_DOCTOR_SLOW_US:
+                window = ("its retained window no longer "
+                          "shows it (recent p50 "
+                          f"{entry['p50_us']} us, p99 "
+                          f"{entry['p99_us']} us over "
+                          f"{entry['samples']} sample(s))")
+            else:
+                window = ("its retained window still shows "
+                          "slow calls too (recent p50 "
+                          f"{entry['p50_us']} us, p99 "
+                          f"{entry['p99_us']} us over "
+                          f"{entry['samples']} sample(s))")
+            issues.append(
+                f"Lifetime tail: {name!r} has a histogram "
+                f"p99 {hist_pct(entry['histogram_p99_us'])} "
+                f"over {entry['calls']} call(s) (lifetime "
+                f"max {entry['max_us']} us), and {window}, "
+                "so judging by the recent window alone "
+                "would miss how slow this op's top "
+                f"percentile has been. {hist_quote(name, entry)} "
+                "LATENCY HISTORY may still retain the "
+                "timestamps of the slow calls; compare "
+                "the same op on the other replicas, then "
+                "LATENCY RESET it and watch whether the "
+                "tail rebuilds under current load before "
+                "treating it as present behaviour.")
         if (total_failed >= LATENCY_DOCTOR_MIN_FAILED
                 and failed_share
                 >= LATENCY_DOCTOR_FAILED_SHARE):
@@ -2059,6 +2183,12 @@ class RaftNode:
                 "node does not dispatch; INFO "
                 "commandstats shows the bucket's shape.")
         if not issues:
+            life_name, life = min(
+                latest.items(),
+                key=lambda kv: (
+                    kv[1]["histogram_p99_us"] is not None,
+                    -(kv[1]["histogram_p99_us"] or 0),
+                    kv[0]))
             return ("Sam, I can't find any latency issue "
                     "in your instance. The slowest recent "
                     f"p50 is {slow_name!r} at "
@@ -2067,6 +2197,10 @@ class RaftNode:
                     f"{total_calls} call(s), and failed "
                     f"calls are {total_failed} of "
                     f"{total_calls} ({failed_share:.1%}). "
+                    "The slowest lifetime histogram p99 is "
+                    f"{life_name!r} "
+                    f"{hist_pct(life['histogram_p99_us'])} "
+                    f"over {life['calls']} call(s). "
                     + limit)
         return ("Sam, I have a few issues to report:\n\n"
                 + "\n\n".join(f"* {issue}"
@@ -4586,7 +4720,12 @@ class RaftNode:
         the retained recent samples (at most 16; ``samples``
         says how many, and with so small a window p95/p99
         land on the window maximum — a recent-window tail,
-        not a lifetime one). RESET clears the table — every
+        not a lifetime one) plus, since v0.182.0,
+        ``histogram_p50_us`` / ``histogram_p95_us`` /
+        ``histogram_p99_us``, the lifetime histogram
+        percentiles status reports, as bucket upper bounds
+        (None in the overflow bucket). RESET clears the
+        table — every
         op, or only the named ``events`` (op names, matched
         case-insensitively, duplicates counting once, an
         unknown name resetting nothing) — and replies
@@ -4594,10 +4733,13 @@ class RaftNode:
         as Redis counts reset events. DOCTOR replies
         ``latency_doctor``, advice text derived from the
         same figures (see _op_latency_doctor): slowest
-        recent p50, tail spike, failed-call share, and an
-        unknown-op bucket, each quoted against LATEST, or
-        a no-issue answer quoting the slowest p50 and the
-        failed share. HISTORY replies ``latency_history``
+        recent p50, tail spike, a lifetime histogram tail
+        the window may have forgotten, failed-call share,
+        and an unknown-op bucket, each quoted against
+        LATEST (histogram percentiles included), or a
+        no-issue answer quoting the slowest p50, the
+        failed share, and the slowest lifetime histogram
+        p99. HISTORY replies ``latency_history``
         — the retained ring of timestamped slow calls
         (only calls at or above
         LATENCY_HISTORY_THRESHOLD_US, at most

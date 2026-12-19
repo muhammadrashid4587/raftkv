@@ -9402,3 +9402,53 @@ entries left in `log.jsonl` are dropped by their index on reload.
   lifetime histogram percentiles in LATENCY LATEST and
   DOCTOR, so the advice quotes the lifetime tail beside
   the recent window instead of disclaiming it.
+  Since v0.182.0 those percentiles are surfaced there:
+  every LATENCY LATEST entry also carries
+  `histogram_p50_us` / `histogram_p95_us` /
+  `histogram_p99_us` beside the recent-window `p50_us` /
+  `p95_us` / `p99_us`, the same lifetime bucket-upper-bound
+  figures status reports (null in the overflow bucket), so
+  a tail that has left the 16-sample window is quoted in
+  the same reply that shows the window forgetting it.
+  LATENCY DOCTOR quotes them too: the slow-median and
+  tail-spike advice each carry the op's lifetime histogram
+  line, a no-issue answer names the slowest lifetime
+  histogram p99 beside the slowest recent p50 and the
+  failed share, and an op the window no longer flags can
+  still be named for a lifetime tail — at least 100 calls
+  (below that a histogram p99 is only the maximum of a
+  handful of calls, quoted in LATEST but not diagnosed
+  from), a histogram p99 at or above the 10ms floor or in
+  the overflow bucket past 5s, and either a histogram p50
+  itself at or above the floor or a p99 at least ten times
+  that p50 — with the recent window's figures quoted
+  beside it, whether it still shows slow calls or no
+  longer does, and advice to check HISTORY's timestamps,
+  compare replicas, and RESET and watch whether the tail
+  rebuilds. An op already named for a slow median or a
+  tail spike is not named twice. Node-local and pure-read
+  like the rest of LATENCY: nothing is appended, RESET
+  clears the histogram with the table, and the CLI needs
+  no new spelling — `latency latest` prints the new fields
+  in its JSON and `latency doctor` prints the new advice.
+  `tests/test_latency_histogram_latest_doctor.py` proves
+  it: node-level LATEST quoting an evicted tail matching
+  status exactly, DOCTOR naming that lifetime tail (and
+  the overflow and uniformly-slow-lifetime shapes), the
+  under-100-calls shape quoted but not diagnosed, a
+  healthy answer quoting the slowest lifetime p99, and
+  slow/tail advice carrying the histogram line without a
+  duplicate lifetime naming; and cluster-level LATEST and
+  DOCTOR over the wire, through a session and the CLI,
+  logging nothing. The honest limit is unchanged bucket
+  resolution, plus the diagnosis floor itself: a real tail
+  on an op with 99 calls is visible in LATEST and in the
+  no-issue quote, but DOCTOR will not call it an issue
+  until the hundredth call makes the p99 a top percentile
+  rather than a maximum. The roadmap is exhausted again,
+  so the next real thing is a new roadmap item grounded
+  in this project's purpose, proposed by the next run —
+  candidate: the lifetime histogram percentiles in INFO
+  commandstats, so the `cmdstat_<op>` line carries the
+  same tail LATEST, DOCTOR, and status now quote instead
+  of stopping at calls/total/avg/max/last.

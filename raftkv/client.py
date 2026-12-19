@@ -3972,7 +3972,12 @@ class Session:
         ``p95_us`` / ``p99_us`` nearest-rank percentiles over
         only the retained recent samples (``samples`` says
         how many, at most 16, so p95/p99 land on the window
-        maximum — a recent-window tail, not a lifetime one).
+        maximum — a recent-window tail, not a lifetime
+        one) and ``histogram_p50_us`` / ``histogram_p95_us``
+        / ``histogram_p99_us``, the lifetime histogram
+        percentiles as bucket upper bounds (None past the
+        last bound), so a tail that left the window is
+        still quoted beside it.
         Node-local, like ``info``: a follower reports its own
         handler times and never redirects, so open a session
         per node to compare replicas. The call itself is
@@ -4012,16 +4017,20 @@ class Session:
         """Ask the node this session was opened against for
         latency advice over its per-op table, Redis LATENCY
         DOCTOR: the reply carries ``latency_doctor`` — text
-        naming, with the LATEST figures quoted, a slowest
-        recent p50 at or above 10ms, a tail spike (window
-        maximum at or above both 10ms and ten times the
-        p50), a failed-call share worth reporting (at
+        naming, with the LATEST figures quoted (lifetime
+        histogram percentiles included), a slowest recent
+        p50 at or above 10ms, a tail spike (window maximum
+        at or above both 10ms and ten times the p50), a
+        lifetime histogram tail over at least 100 calls
+        that the recent window may have forgotten, a
+        failed-call share worth reporting (at
         least five failures and a tenth of all calls;
         failed includes client errors and not_leader
         redirects), or an ``unknown`` bucket of malformed
         or invented op names — or a no-issue answer quoting
-        the slowest p50 and the failed share, and an empty
-        table examined honestly. Node-local, like
+        the slowest p50, the failed share, and the slowest
+        lifetime histogram p99, and an empty table examined
+        honestly. Node-local, like
         ``latency_latest``: a follower diagnoses its own
         handler times and never redirects. The call itself
         is recorded after its reply, so a fresh node
@@ -11350,7 +11359,10 @@ def latency_latest(node_addr: tuple[str, int],
     sorted by name, lifetime calls / failed_calls / avg_us /
     max_us / last_us handler microseconds plus p50/p95/p99
     nearest-rank percentiles over only the retained recent
-    samples (at most 16; ``samples`` says how many).
+    samples (at most 16; ``samples`` says how many) and
+    histogram_p50_us / histogram_p95_us / histogram_p99_us,
+    the lifetime histogram percentiles as bucket upper
+    bounds (None past the last bound).
     Node-local, like ``info``: a follower reports its own
     handler times instead of redirecting, so this is how
     replicas are compared. The call itself is recorded
@@ -11388,10 +11400,13 @@ def latency_doctor(node_addr: tuple[str, int],
     """Ask the node at ``node_addr`` for latency advice
     over its per-op table, Redis LATENCY DOCTOR: the reply
     carries ``latency_doctor`` — text naming, with the
-    LATEST figures quoted, a slow recent p50, a tail
-    spike, a failed-call share worth reporting, or an
-    ``unknown`` op bucket, or a no-issue answer quoting
-    the slowest p50 and the failed share. Node-local, like
+    LATEST figures quoted (lifetime histogram percentiles
+    included), a slow recent p50, a tail spike, a lifetime
+    histogram tail the window may have forgotten, a
+    failed-call share worth reporting, or an ``unknown``
+    op bucket, or a no-issue answer quoting the slowest
+    p50, the failed share, and the slowest lifetime
+    histogram p99. Node-local, like
     ``latency_latest``: a follower diagnoses its own
     handler times instead of redirecting. The call itself
     is recorded after its reply, so a fresh node examines
@@ -15005,12 +15020,14 @@ def main(argv: list[str] | None = None) -> int:
         help="print the --node's per-op latency table as "
              "JSON, Redis LATENCY LATEST (lifetime calls and "
              "handler microseconds plus p50/p95/p99 over the "
-             "retained recent samples), or with reset clear "
+             "retained recent samples and lifetime histogram "
+             "percentiles), or with reset clear "
              "it, Redis LATENCY RESET, printing how many op "
              "entries were cleared (name ops to clear only "
              "those), or with doctor print advice over the "
              "table, Redis LATENCY DOCTOR (slow recent p50, "
-             "tail spike, failed-call share, unknown ops), "
+             "tail spike, lifetime histogram tail, "
+             "failed-call share, unknown ops), "
              "or with history print the retained timestamped "
              "slow calls as JSON, Redis LATENCY HISTORY "
              "(only calls at or above 10ms, capped; name ops "
