@@ -9607,3 +9607,37 @@ entries left in `log.jsonl` are dropped by their index on reload.
   proposed by the next run — candidate: errorstats
   kinds in LATENCY HISTORY, so a retained slow call
   says not only that it failed but under which kind.
+  Since v0.187.0 HISTORY carries them per call: each
+  retained slow entry gains `error_kind`, that call's own
+  errorstats kind — `not_leader`, `timeout`, an apply-time
+  reason, `client_error`, `error` for a failed call with
+  no kind, `other` for an unshaped one — or null for an
+  ok slow call, beside `failed`, so a retained call says
+  not only that it failed but under which kind. It stays
+  wider than `failed` exactly as the per-op `errors`
+  counts do: a slow redirect or apply-time failure names
+  its kind without being a failed call, while a client
+  error is both, and counting the kinds off the ring
+  agrees with the LATEST aggregate for the calls the ring
+  retains. Fast non-ok calls still never enter the ring,
+  node-local and pure-read like the rest of LATENCY,
+  LATENCY RESET clears the kinded entries with the ring,
+  nothing is appended to the log, and the CLI needs no
+  new spelling — `latency history` prints the longer
+  entry as JSON. `tests/test_latency_history_errorstats.py`
+  proves it: node-level ok, redirect, apply-time, client
+  error, kindless, and unshaped slow calls each carrying
+  their kind through the events filter, ring kinds
+  agreeing with LATEST, a fast redirect staying out, and
+  the copy isolated; and cluster-level seeded slow kinds
+  over the wire agreeing with INFO errorstats, through a
+  session and the CLI, a named RESET dropping them,
+  logging nothing. The honest limit is the classification
+  it inherits: `client_error` is still one bucket, and
+  `wrongtype` cannot say whether it was rejected before
+  or at apply. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: per-bucket error-kind counts in LATENCY
+  GRAPH, so the sparkline's buckets say whether a slow
+  stretch was redirects, timeouts, or real failures.

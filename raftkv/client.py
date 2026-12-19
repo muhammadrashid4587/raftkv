@@ -4062,8 +4062,12 @@ class Session:
         the reply carries ``latency_history`` — timestamped
         calls at or above 10ms handler time, oldest first,
         at most 128 retained, each ``{"op", "at",
-        "elapsed_us", "failed"}`` with ``at`` in Unix
-        seconds — every op, or only the named ``events``
+        "elapsed_us", "failed", "error_kind"}`` with ``at``
+        in Unix seconds and ``error_kind`` that call's own
+        errorstats kind (None for an ok slow call; wider
+        than ``failed`` — a slow redirect or apply-time
+        failure names its kind without being a failed
+        call) — every op, or only the named ``events``
         (one op name or a list, matched case-insensitively;
         an unknown name matches nothing), plus the
         threshold and cap. An empty history means no slow
@@ -11445,7 +11449,9 @@ def latency_history(node_addr: tuple[str, int], events=None,
     calls, Redis LATENCY HISTORY: the reply carries
     ``latency_history`` — timestamped calls at or above
     10ms handler time, oldest first, at most 128 retained,
-    each ``{"op", "at", "elapsed_us", "failed"}`` — every
+    each ``{"op", "at", "elapsed_us", "failed",
+    "error_kind"}`` (that call's own errorstats kind, None
+    for an ok slow call) — every
     op, or only the named ``events`` (one op name or a
     list, matched case-insensitively), plus the threshold
     and cap. Empty means no slow call is retained there,

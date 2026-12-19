@@ -67,11 +67,13 @@ class TestLatencyHistoryNode(unittest.TestCase):
         self.assertEqual(entries, [
             {"op": "get", "at": 1001.5,
              "elapsed_us": LATENCY_HISTORY_THRESHOLD_US,
-             "failed": False},
+             "failed": False, "error_kind": None},
             {"op": "set", "at": 1002.0,
-             "elapsed_us": 50_000, "failed": True},
+             "elapsed_us": 50_000, "failed": True,
+             "error_kind": "error"},
             {"op": "unknown", "at": 1003.0,
-             "elapsed_us": 20_000, "failed": True},
+             "elapsed_us": 20_000, "failed": True,
+             "error_kind": "error"},
         ])
         # Filter: case-insensitive, duplicates once, an
         # unknown name matches nothing.

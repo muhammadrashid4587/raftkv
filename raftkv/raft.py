@@ -1692,7 +1692,10 @@ class RaftNode:
         failed call with no kind counts as ``error``, and
         a kind not shaped like an op name folds to
         ``other``, so reply text can never grow the table
-        or break INFO's one-line form.
+        or break INFO's one-line form. Since v0.187.0 the
+        folded kind (None for an ok call) also rides on
+        the call's LATENCY HISTORY ring entry when it is
+        slow enough to enter it.
         """
         name = op if (isinstance(op, str) and 0 < len(op) <= 32
                       and op[0].islower()
@@ -1741,6 +1744,7 @@ class RaftNode:
                     "at": time.time() if at is None else at,
                     "elapsed_us": elapsed_us,
                     "failed": bool(failed),
+                    "error_kind": kind,
                 })
                 del self._latency_history[
                     :-LATENCY_HISTORY_MAX]
@@ -1961,8 +1965,16 @@ class RaftNode:
     def _op_latency_history(self, events=None) -> list:
         """The LATENCY HISTORY view (v0.179.0): the retained
         ring of timestamped slow calls, oldest first, each
-        ``{"op", "at", "elapsed_us", "failed"}`` with ``at``
-        in Unix seconds. ``events`` filters to those op
+        ``{"op", "at", "elapsed_us", "failed",
+        "error_kind"}`` with ``at`` in Unix seconds.
+        ``error_kind`` (v0.187.0) is that call's own
+        errorstats kind (v0.184.0) — ``not_leader``,
+        ``timeout``, an apply-time reason, ``client_error``,
+        ``error`` for a failed call with no kind, ``other``
+        for an unshaped one — or None for an ok slow call,
+        so a retained call says not only that it failed but
+        under which kind, wider than ``failed`` exactly as
+        the per-op ``errors`` counts are. ``events`` filters to those op
         names (case-insensitive; an unknown name matches
         nothing, duplicates count once); None is every op.
         Only calls at or above
@@ -5008,8 +5020,11 @@ class RaftNode:
         (only calls at or above
         LATENCY_HISTORY_THRESHOLD_US, at most
         LATENCY_HISTORY_MAX, oldest first, each with its
-        op, Unix-seconds stamp, elapsed microseconds, and
-        failed flag), every op or only the named
+        op, Unix-seconds stamp, elapsed microseconds,
+        failed flag, and since v0.187.0 its own
+        ``error_kind`` — the errorstats kind that call
+        answered under, None for an ok slow call), every
+        op or only the named
         ``events`` filtered case-insensitively — plus the
         threshold and cap, so an empty reply is readable
         as no slow call retained, not none ever. RESET
