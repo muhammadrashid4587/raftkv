@@ -8520,3 +8520,51 @@ entries left in `log.jsonl` are dropped by their index on reload.
   grounded in this project's purpose, proposed by the
   next run — candidate: FLUSHDB, clearing the keyspace
   as one replicated log entry.
+  Since v0.165.0 FLUSHDB is here: `flushdb`
+  (`Session.flushdb()`, `client.flushdb(addr)`, `flushdb`
+  on the CLI, and a pipeline op) removes every key in the
+  store as one replicated log entry — Redis FLUSHDB, with
+  the reply carrying `flushdb`, how many keys the entry
+  removed at its position in the log (Redis answers plain
+  OK; flushing an empty store answers 0). It is a write,
+  not node-local introspection: it rides the same write
+  path as `del` — group-commit batching, dedup by session
+  id (a retry returns the first attempt's count instead
+  of flushing keys written since), the response's index
+  advancing a session's watermark — so every replica
+  empties at exactly the same log point, a read before
+  the entry sees the old keyspace and a read after it
+  sees none of it, never a half-flushed prefix, and a
+  flush asked of a follower redirects to the leader
+  instead of clearing only itself. Values of every kind,
+  both kinds of deadline, the sorted index, and the local
+  access metadata clear together, so a key recreated
+  after the flush inherits no deadline or access clock
+  from the flushed one; one `del` watch event fires per
+  removed key, sorted, all at the flush entry's index.
+  There is one database here, so FLUSHDB is the whole
+  store — the log, snapshots, membership, and dedup
+  table are not keyspace and are untouched. FLUSHDB
+  takes no arguments: Redis's ASYNC/SYNC modifier is not
+  offered, since the state machine empties synchronously
+  at apply time on every replica, and an extra field is
+  a client error that appends nothing.
+  `tests/test_flushdb.py` proves it: every value kind,
+  both deadline kinds, and access metadata clearing at
+  the store level with the empty flush answering 0, the
+  cluster flush through a follower redirect with sorted
+  `del` watch events at the entry's index, argument
+  errors flushing nothing, a dedup retry returning the
+  first count and sparing keys written since, and
+  session, module (against a follower), pipeline (in
+  order, malformed rejected in position), and CLI end to
+  end. The honest limit is the cost and the blast
+  radius: a flush is O(n) in the keyspace it drops on
+  every replica at apply time, with one watch event per
+  key, and there is no undo — the entry is committed
+  like any other write, so the only way back is writing
+  the keys again. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: SCAN, a cursor walk over the sorted
+  keyspace.

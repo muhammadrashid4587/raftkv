@@ -1741,7 +1741,7 @@ class KVStore:
         "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
-        "xgroup_delconsumer", and "xgroup_createconsumer" —
+        "xgroup_delconsumer", "xgroup_createconsumer", and "flushdb" —
         and None for del, whose outcome is always ok. The result is
         what the leader hands back to the waiting client and what the
         dedup table caches for retries, so it must be a pure function
@@ -1970,6 +1970,24 @@ class KVStore:
             self._expiry.pop(key, None)
             self._wall_expiry.pop(key, None)
             return None
+        elif op == "flushdb":
+            # Clear the whole keyspace as one log entry, Redis
+            # FLUSHDB (v0.165.0): every key, deadline, and access
+            # record goes at this entry's position, so every
+            # replica empties at exactly the same log point and
+            # a read before it sees the old keyspace while a
+            # read after it sees none of it — never a half-
+            # flushed prefix. The reply carries how many keys
+            # were removed (Redis answers plain OK; the count
+            # is decided here, at apply time, so a dedup retry
+            # returns the first attempt's count instead of
+            # re-flushing whatever was written since). Flushing
+            # an empty store is a successful no-op answering 0,
+            # like Redis. There is one database here, so this
+            # is the whole store; the log, snapshots, and dedup
+            # table are not keyspace and are untouched.
+            return {"type": "client_response", "status": "ok",
+                    "flushdb": self.flushdb()}
         elif op == "expire":
             # Set a deadline on an existing key: the key is purged
             # when the log reaches ``index + ttl_entries``, exactly
@@ -9868,6 +9886,35 @@ class KVStore:
         (see ``_serve_read``), so the count a client sees
         never includes a key a ``get`` would call missing."""
         return len(self._data)
+
+    def all_keys(self) -> list[str]:
+        """Every key in the store, sorted — the whole sorted
+        index, uncapped, unlike the paged ``keys`` scan. The
+        Raft layer reads it just before applying a ``flushdb``
+        entry so it can fire one ``del`` watch event per key
+        the flush removes, in sorted order, at that entry's
+        index. Pure read: no log entry, no state change."""
+        return list(self._keys)
+
+    def flushdb(self) -> int:
+        """Remove every key and answer how many went — Redis
+        FLUSHDB. Values of every kind, both kinds of deadline
+        (log-entry and wall-clock), the sorted index, and the
+        local access metadata all clear together, so nothing
+        outlives the key it belonged to: a key recreated after
+        the flush starts with no deadline and a fresh access
+        clock, never the flushed key's. O(n) in the keyspace
+        it drops — there is no lazy/async form here, since
+        the state machine must be empty at this entry's
+        position on every replica. Called only from
+        ``apply`` for a committed ``flushdb`` entry."""
+        removed = len(self._data)
+        self._data.clear()
+        self._keys.clear()
+        self._expiry.clear()
+        self._wall_expiry.clear()
+        self._access.clear()
+        return removed
 
     def touch(self, keys: list[str],
               now: float | None = None) -> int:

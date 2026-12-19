@@ -892,6 +892,21 @@ class Session:
     def delete(self, key: str) -> dict:
         return self._write({"type": "client", "op": "del", "key": key})
 
+    def flushdb(self) -> dict:
+        """Remove every key in the store, Redis FLUSHDB: one
+        replicated log entry empties the keyspace at its
+        position on every replica, and the reply carries
+        ``flushdb``, how many keys it removed there (Redis
+        answers plain OK; flushing an empty store answers 0).
+        A write like ``delete``: it appends a log entry,
+        carries a session request id (a retry returns the
+        first attempt's count instead of flushing keys written
+        since), and advances the write watermark from the
+        reply's index, so a later session read never sees the
+        flushed keys. Deadlines and access metadata go with
+        their keys; the log and dedup table are untouched."""
+        return self._write({"type": "client", "op": "flushdb"})
+
     def cas(self, key: str, expected: str, value: str) -> dict:
         return self._write({"type": "client", "op": "cas", "key": key,
                             "expected": expected, "value": value})
@@ -6025,7 +6040,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     ``ttl_entries`` (an integer number of log entries,
     1..1000000) and the bare boolean flags ``nx`` / ``xx`` /
     ``keepttl`` / ``get`` — NX and XX never together, KEEPTTL never with
-    a TTL — ``del`` a string key,
+    a TTL — ``del`` a string key, ``flushdb`` no fields at all (it names no key — it clears them all),
     ``cas`` a string key, expected, and value, ``incr`` a string
     key and an integer ``by`` (default 1), ``incrbyfloat`` a string
     key and a finite number ``by`` (default 1.0), ``setnx`` a string key
@@ -6155,7 +6170,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "(STORE is not allowed) and "
                                "the pipeline carries writes "
                                "only"}
-    if name not in ("set", "del", "cas", "incr", "incrbyfloat",
+    if name not in ("set", "del", "flushdb", "cas", "incr", "incrbyfloat",
                     "setnx", "msetnx", "getset",
                     "append", "getdel", "rename", "renamenx", "copy",
                     "sort", "restore",
@@ -6180,7 +6195,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "expireat",
                     "pexpireat", "pexpire", "persist"):
         return None, {"type": "client_response", "status": "error",
-                      "error": "pipeline op must be set, del, cas, "
+                      "error": "pipeline op must be set, del, flushdb, cas, "
                                "incr, incrbyfloat, setnx, msetnx, getset, append, "
                                "getdel, rename, renamenx, copy, "
                                "sort (with store), restore, "
@@ -6196,8 +6211,16 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "zremrangebyrank, zremrangebylex, zincrby, zpopmin, "
                                "zpopmax, zmpop, zunionstore, zinterstore, zrangestore, zdiffstore, setex, psetex, expireat, "
                                "pexpireat, pexpire, or persist"}
+    if name == "flushdb" and set(op) - {"op"}:
+        # FLUSHDB takes no arguments, in a pipeline as on the
+        # wire: an extra field is a malformed op, rejected
+        # here so it never goes on the wire.
+        return None, {"type": "client_response",
+                      "status": "error",
+                      "error": "pipeline flushdb takes no "
+                               "arguments"}
     key = op.get("key")
-    if name not in ("zmpop", "msetnx", "lmpop") \
+    if name not in ("zmpop", "msetnx", "lmpop", "flushdb") \
             and not isinstance(key, str):
         return None, {"type": "client_response", "status": "error",
                       "error": f"pipeline {name} needs a string key"}
@@ -6205,7 +6228,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     # and an msetnx names its keys in "pairs", not one key,
     # so their messages carry no "key" — every other op's does.
     msg: dict = {"type": "client", "op": name}
-    if name not in ("zmpop", "msetnx", "lmpop"):
+    if name not in ("zmpop", "msetnx", "lmpop", "flushdb"):
         msg["key"] = key
     if name == "msetnx":
         # ``pairs`` rides along with a pipelined msetnx,
@@ -8373,6 +8396,22 @@ def dbsize(node_addr: tuple[str, int],
     the ``read_index`` / ``read_term`` the count was measured
     at)."""
     return request(node_addr, {"type": "client", "op": "dbsize"},
+                   timeout=timeout)
+
+
+def flushdb(node_addr: tuple[str, int],
+            timeout: float = 12.0) -> dict:
+    """Remove every key in the store, following leader
+    redirects like ``request`` — Redis FLUSHDB.
+
+    One replicated log entry empties the keyspace at its
+    position on every replica; the reply is the plain
+    flushdb response (``status`` ``ok`` with ``flushdb``,
+    how many keys the entry removed, plus the entry's
+    ``index`` / ``term``). No session id rides along, so a
+    caller that needs at-most-once against a lost reply
+    uses ``Session.flushdb`` instead."""
+    return request(node_addr, {"type": "client", "op": "flushdb"},
                    timeout=timeout)
 
 
@@ -12727,6 +12766,21 @@ def main(argv: list[str] | None = None) -> int:
              "DBSIZE; a linearizable read like exists, so a "
              "follower redirects to the leader instead of "
              "reporting its own possibly-lagging count")
+    p_flushdb = sub.add_parser(
+        "flushdb",
+        help="remove every key in the store and print how "
+             "many were removed, Redis FLUSHDB; one "
+             "replicated log entry empties the keyspace on "
+             "every replica")
+    p_flushdb.add_argument("--client-id", default=None,
+                           help="session id for at-most-once "
+                                "writes: a retry with the same "
+                                "client id + request id returns "
+                                "the first attempt's count "
+                                "instead of flushing again")
+    p_flushdb.add_argument("--request-id", default=None,
+                           help="id of this write within the "
+                                "client session")
     p_touch = sub.add_parser(
         "touch",
         help="touch the named keys and print how many exist "
@@ -15592,7 +15646,7 @@ def main(argv: list[str] | None = None) -> int:
         msg["increment"] = args.increment
     if op in ("zpopmin", "zpopmax"):
         msg["count"] = args.count
-    if op in ("set", "del", "cas", "mset", "msetnx", "expire",
+    if op in ("set", "del", "flushdb", "cas", "mset", "msetnx", "expire",
               "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
@@ -15696,6 +15750,8 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("exists"))
         elif op == "dbsize":
             print(resp.get("dbsize"))
+        elif op == "flushdb":
+            print(resp.get("flushdb"))
         elif op == "touch":
             print(resp.get("touch"))
         elif op == "type":

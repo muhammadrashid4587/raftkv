@@ -1806,6 +1806,15 @@ class RaftNode:
                 # outcome is always ok. The index rides along so a
                 # ``set`` with a TTL — or an ``expire`` — can record
                 # its deadline (index + ttl_entries) deterministically.
+                # A flushdb removes the whole keyspace at this
+                # entry: capture the keys it is about to remove
+                # (after the expiry purges above, so a key that
+                # already expired at this index fired its own
+                # del and is not fired twice) so the watch
+                # branch below can fire one del per removed
+                # key, sorted, at this index.
+                flush_keys = (self.sm.all_keys()
+                              if op == "flushdb" else [])
                 result = self.sm.apply(entry["command"], self.last_applied)
                 self._record_dedup(entry["command"], result,
                                    self.last_applied, entry["term"])
@@ -1859,6 +1868,14 @@ class RaftNode:
                 elif op == "del":
                     self.watch.notify(entry["command"]["key"], None, "del",
                                       index=self.last_applied)
+                elif op == "flushdb":
+                    # One del per key the flush removed, sorted,
+                    # all at this entry's index: a watcher sees
+                    # the keyspace empty exactly where it
+                    # emptied. An empty flush fires nothing.
+                    for key in flush_keys:
+                        self.watch.notify(key, None, "del",
+                                          index=self.last_applied)
                 elif (op == "cas" and result is not None
                         and result.get("status") == "ok"):
                     self.watch.notify(entry["command"]["key"],
@@ -2755,7 +2772,7 @@ class RaftNode:
                            "xgroup_setid",
                            "xgroup_destroy", "xgroup_delconsumer",
                            "xgroup_createconsumer",
-                           "xclaim", "xautoclaim")
+                           "xclaim", "xautoclaim", "flushdb")
                         and result is not None
                         and self.role == "leader"):
                     # Record the outcome only when a local waiter is
@@ -2775,7 +2792,7 @@ class RaftNode:
                     # xreadgroup,
                     # xreadgroup_multi, xack,
                     # xgroup_setid, xgroup_destroy, xgroup_delconsumer,
-                    # and xgroup_createconsumer are
+                    # xgroup_createconsumer, and flushdb are
                     # the ops whose apply returns a result — a del
                     # returns None and has nothing to record.
                     key = _dedup_key(entry["command"])
@@ -4382,6 +4399,37 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_flushdb(self, msg: dict) -> dict:
+        """Serve a keyspace clear: remove every key as one
+        replicated log entry — Redis FLUSHDB (v0.165.0). This
+        is a write, not node-local introspection: it rides the
+        same write path as a ``del`` (group-commit batching,
+        dedup by session id — a retry returns the first
+        attempt's removed count instead of flushing keys
+        written since — and the response's log index/term
+        advancing a session's watermark), so every replica
+        empties at the same log position and a follower
+        redirects to the leader instead of clearing only
+        itself. The reply carries ``flushdb``, how many keys
+        the entry removed at its position (Redis answers
+        plain OK; the count is decided at apply time). There
+        is one database here, so FLUSHDB is the whole store;
+        the log, snapshots, membership, and dedup table are
+        untouched. FLUSHDB takes no arguments — Redis's
+        ASYNC/SYNC modifier is not offered, since the state
+        machine empties synchronously at apply time on every
+        replica — so an extra field beyond the write's own
+        session fields is a client error and appends nothing.
+        It is a pipeline op, like every other write."""
+        if set(msg) - {"type", "op", "client_id", "request_id"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "flushdb takes no arguments"}
+        command: dict = {"op": "flushdb"}
+        for field in ("client_id", "request_id"):
+            if msg.get(field):
+                command[field] = msg[field]
+        return self._submit_write(command)
+
     def _on_touch(self, msg: dict) -> dict:
         """Serve a touch count: how many of the named keys
         exist — Redis TOUCH, a key named twice counting twice
@@ -4773,6 +4821,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_dbsize(msg)
+        if op == "flushdb":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_flushdb(msg)
         if op == "touch":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
