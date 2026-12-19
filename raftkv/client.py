@@ -219,7 +219,8 @@ def _validate_ping_echo_args(op, message):
 
 
 def _validate_latency_events(events):
-    """Validate LATENCY RESET events the way the node does;
+    """Validate LATENCY RESET / HISTORY events the way the
+    node does;
     return (error, normalized) — an error response dict or
     None, and the event list to put on the wire (None for
     every op). ``events`` is None, one op name, or a list of
@@ -4032,6 +4033,38 @@ class Session:
                        {"type": "client", "op": "latency",
                         "sub": "DOCTOR"},
                        pool=self._pooled)
+
+    def latency_history(self, events=None) -> dict:
+        """Ask the node this session was opened against for
+        its retained slow calls, Redis LATENCY HISTORY:
+        the reply carries ``latency_history`` — timestamped
+        calls at or above 10ms handler time, oldest first,
+        at most 128 retained, each ``{"op", "at",
+        "elapsed_us", "failed"}`` with ``at`` in Unix
+        seconds — every op, or only the named ``events``
+        (one op name or a list, matched case-insensitively;
+        an unknown name matches nothing), plus the
+        threshold and cap. An empty history means no slow
+        call is retained on that node, not that none ever
+        happened: fast calls never enter the ring, older
+        slow ones fall off it, and LATENCY RESET clears it.
+        Node-local, like ``latency_latest``: a follower
+        reports its own slow calls and never redirects, so
+        open a session per node to compare when replicas
+        stalled. The call itself is recorded after its
+        reply, so a fresh node answers empty. Nothing is
+        appended, no request id is spent, and the
+        watermarks do not move; bad arguments are answered
+        locally. Not a pipeline op: the pipeline carries
+        writes only."""
+        error, normalized = _validate_latency_events(events)
+        if error is not None:
+            return error
+        msg: dict = {"type": "client", "op": "latency",
+                     "sub": "HISTORY"}
+        if normalized:
+            msg["events"] = normalized
+        return request(self.node_addr, msg, pool=self._pooled)
 
     def bgsave(self) -> dict:
         """Ask the node this session was opened against to
@@ -11333,6 +11366,33 @@ def latency_doctor(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def latency_history(node_addr: tuple[str, int], events=None,
+                    timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for its retained slow
+    calls, Redis LATENCY HISTORY: the reply carries
+    ``latency_history`` — timestamped calls at or above
+    10ms handler time, oldest first, at most 128 retained,
+    each ``{"op", "at", "elapsed_us", "failed"}`` — every
+    op, or only the named ``events`` (one op name or a
+    list, matched case-insensitively), plus the threshold
+    and cap. Empty means no slow call is retained there,
+    not that none ever happened. Node-local, like
+    ``latency_latest``: a follower reports its own slow
+    calls instead of redirecting, so this is how when each
+    replica stalled is compared. The call itself is
+    recorded after its reply, so a fresh node answers
+    empty. Bad arguments are answered locally and never go
+    on the wire."""
+    error, normalized = _validate_latency_events(events)
+    if error is not None:
+        return error
+    msg: dict = {"type": "client", "op": "latency",
+                 "sub": "HISTORY"}
+    if normalized:
+        msg["events"] = normalized
+    return request(node_addr, msg, timeout=timeout)
+
+
 def bgsave(node_addr: tuple[str, int],
            timeout: float = 12.0) -> dict:
     """Ask the node at ``node_addr`` to snapshot its applied
@@ -14884,15 +14944,21 @@ def main(argv: list[str] | None = None) -> int:
              "entries were cleared (name ops to clear only "
              "those), or with doctor print advice over the "
              "table, Redis LATENCY DOCTOR (slow recent p50, "
-             "tail spike, failed-call share, unknown ops); "
-             "node-local, so a follower reports its "
-             "own handler times instead of redirecting")
+             "tail spike, failed-call share, unknown ops), "
+             "or with history print the retained timestamped "
+             "slow calls as JSON, Redis LATENCY HISTORY "
+             "(only calls at or above 10ms, capped; name ops "
+             "to filter to those); node-local, so a follower "
+             "reports its own handler times instead of "
+             "redirecting")
     p_latency.add_argument("sub",
-                           choices=("latest", "reset", "doctor"),
+                           choices=("latest", "reset", "doctor",
+                                    "history"),
                            help="which latency query to print")
     p_latency.add_argument("events", nargs="*",
-                           help="op names to clear (reset "
-                                "only; default: every op)")
+                           help="op names to clear (reset) or "
+                                "filter to (history); "
+                                "default: every op")
     sub.add_parser(
         "bgsave",
         help="snapshot the --node's applied state in the "
@@ -16167,7 +16233,7 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "latency":
         msg["sub"] = args.sub.upper()
         if args.events:
-            if args.sub != "reset":
+            if args.sub not in ("reset", "history"):
                 parser.error(
                     f"latency {args.sub} takes no events")
             msg["events"] = args.events
@@ -17035,6 +17101,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(resp.get("latency_reset"))
             elif args.sub == "doctor":
                 print(resp.get("latency_doctor"))
+            elif args.sub == "history":
+                print(json.dumps(resp.get("latency_history")))
             else:
                 print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":

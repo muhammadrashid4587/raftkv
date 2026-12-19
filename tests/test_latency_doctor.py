@@ -50,7 +50,7 @@ class TestLatencyDoctorNode(unittest.TestCase):
         self.assertIn("can't find any latency issue", text)
         self.assertIn("no samples to examine", text)
         self.assertIn("not CPU time", text)
-        self.assertIn("no event history is kept", text)
+        self.assertIn("LATENCY HISTORY retains", text)
         # Ties for slowest p50 break to the smallest name.
         for name in ("bop", "aop"):
             node._record_op_latency(name, 100, failed=False)
@@ -165,7 +165,6 @@ class TestLatencyDoctorCluster(unittest.TestCase):
             for extra in ({"sub": "DOCTOR",
                            "events": ["set"]},
                           {"sub": "GRAPH"},
-                          {"sub": "HISTORY"},
                           {"sub": "DOCTOR", "seconds": 1}):
                 resp = latency_req(addr, **extra)
                 self.assertEqual(resp.get("status"), "error",

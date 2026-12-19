@@ -157,7 +157,6 @@ class TestLatencyCluster(unittest.TestCase):
                                   "key": "a", "value": "1"})
             log_before = len(leader.log)
             for extra in ({"sub": "GRAPH"},
-                          {"sub": "HISTORY"},
                           {},
                           {"sub": 1},
                           {"sub": "LATEST", "events": ["set"]},

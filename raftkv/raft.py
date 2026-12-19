@@ -383,6 +383,14 @@ LATENCY_DOCTOR_SLOW_US = 10_000
 LATENCY_DOCTOR_TAIL_RATIO = 10
 LATENCY_DOCTOR_MIN_FAILED = 5
 LATENCY_DOCTOR_FAILED_SHARE = 0.10
+# LATENCY HISTORY ring (v0.179.0): only calls at or above
+# the DOCTOR slow floor are retained, timestamped, so a
+# spike LATEST/DOCTOR can only describe as recent-window
+# shape gains a when. 128 entries bounds the reply and the
+# memory; older slow calls fall off the ring, so HISTORY
+# is a recent-slow-calls view, never a complete record.
+LATENCY_HISTORY_THRESHOLD_US = LATENCY_DOCTOR_SLOW_US
+LATENCY_HISTORY_MAX = 128
 
 
 def _dedup_key(command: dict) -> tuple[str, str] | None:
@@ -781,6 +789,13 @@ class RaftNode:
         # In-memory only: a restart starts the samples over,
         # like Redis's commandstats.
         self._op_latency: dict[str, dict] = {}
+        # LATENCY HISTORY ring (v0.179.0), node-local like
+        # the table above: timestamped slow calls only
+        # (at or above LATENCY_HISTORY_THRESHOLD_US),
+        # oldest first, capped at LATENCY_HISTORY_MAX.
+        # In-memory only: a restart starts it over, and
+        # LATENCY RESET clears it with the table.
+        self._latency_history: list[dict] = []
 
         self._load_persistent_state()
 
@@ -1601,7 +1616,8 @@ class RaftNode:
         }
 
     def _record_op_latency(self, op, elapsed_us: int,
-                           failed: bool) -> None:
+                           failed: bool,
+                           at: float | None = None) -> None:
         """Record one client op's handler duration (v0.176.0).
         A name that is not shaped like a dispatch op
         (lowercase, digits, underscores, at most 32 chars),
@@ -1611,7 +1627,14 @@ class RaftNode:
         one-line-per-op text form. Takes the lock itself:
         the handler runs outside it (network I/O rule), and
         this update is the only shared state the timing
-        touches."""
+        touches. A call at or above
+        LATENCY_HISTORY_THRESHOLD_US also lands in the
+        LATENCY HISTORY ring (v0.179.0) under its folded
+        name, stamped with ``at`` (Unix seconds; the wall
+        clock now when not given — the parameter exists
+        so tests can stamp deterministically), evicting
+        the oldest entry past LATENCY_HISTORY_MAX.
+        """
         name = op if (isinstance(op, str) and 0 < len(op) <= 32
                       and op[0].islower()
                       and all(c.islower() or c.isdigit()
@@ -1636,6 +1659,15 @@ class RaftNode:
             entry["last_us"] = elapsed_us
             entry["samples"].append(elapsed_us)
             del entry["samples"][:-OP_LATENCY_SAMPLES]
+            if elapsed_us >= LATENCY_HISTORY_THRESHOLD_US:
+                self._latency_history.append({
+                    "op": name,
+                    "at": time.time() if at is None else at,
+                    "elapsed_us": elapsed_us,
+                    "failed": bool(failed),
+                })
+                del self._latency_history[
+                    :-LATENCY_HISTORY_MAX]
 
     def _op_latency_status(self) -> dict:
         """The per-op latency table for the status RPC and
@@ -1697,13 +1729,37 @@ class RaftNode:
             }
         return latest
 
+    def _op_latency_history(self, events=None) -> list:
+        """The LATENCY HISTORY view (v0.179.0): the retained
+        ring of timestamped slow calls, oldest first, each
+        ``{"op", "at", "elapsed_us", "failed"}`` with ``at``
+        in Unix seconds. ``events`` filters to those op
+        names (case-insensitive; an unknown name matches
+        nothing, duplicates count once); None is every op.
+        Only calls at or above
+        LATENCY_HISTORY_THRESHOLD_US ever enter the ring
+        and only the most recent LATENCY_HISTORY_MAX are
+        kept, so an empty history means no slow call is
+        retained — not that none ever happened. Lock held.
+        Copies, so a caller mutating the reply cannot
+        reach the live ring."""
+        if events:
+            wanted = {e.lower() for e in events}
+            return [dict(entry)
+                    for entry in self._latency_history
+                    if entry["op"] in wanted]
+        return [dict(entry)
+                for entry in self._latency_history]
+
     def _op_latency_doctor(self) -> str:
         """Advice derived from the per-op latency table —
         Redis LATENCY DOCTOR (v0.178.0), the subset this
         table can answer honestly. Redis's doctor diagnoses
         latency events (fork, AOF fsync, slow commands) from
-        its event history; no event history is kept here, so
-        none of that is invented. What the LATEST figures do
+        its event history; the only history kept here is the
+        slow-call ring behind LATENCY HISTORY (v0.179.0),
+        which records handler calls, not fork/fsync events,
+        so none of that is invented. What the LATEST figures do
         support, quoted so every claim is checkable against
         a LATEST reply at the same moment: the slowest
         recent p50 (at or above LATENCY_DOCTOR_SLOW_US the
@@ -1739,8 +1795,13 @@ class RaftNode:
                  "block, so they are not CPU time — over "
                  "at most 16 retained samples per op, so "
                  "p95/p99 are the window maximum, not a "
-                 "lifetime tail, and no event history is "
-                 "kept to diagnose fork or fsync events "
+                 "lifetime tail. LATENCY HISTORY retains "
+                 f"the last {len(self._latency_history)} "
+                 "call(s) at or above "
+                 f"{LATENCY_HISTORY_THRESHOLD_US} us with "
+                 "timestamps (capped at "
+                 f"{LATENCY_HISTORY_MAX}); no fork or "
+                 "fsync events are recorded to diagnose "
                  "from.")
         if not latest:
             return ("Sam, I can't find any latency issue "
@@ -4347,7 +4408,8 @@ class RaftNode:
                     "removed": self._is_removed()}
 
     def _on_latency(self, msg: dict) -> dict:
-        """Serve LATENCY (v0.177.0, DOCTOR v0.178.0):
+        """Serve LATENCY (v0.177.0, DOCTOR v0.178.0,
+        HISTORY v0.179.0):
         Redis's latency introspection over this node's
         per-op samples (v0.176.0), the subcommands this
         table can answer honestly. LATEST replies ``latency_latest`` — per op
@@ -4369,7 +4431,20 @@ class RaftNode:
         recent p50, tail spike, failed-call share, and an
         unknown-op bucket, each quoted against LATEST, or
         a no-issue answer quoting the slowest p50 and the
-        failed share. Node-local by design,
+        failed share. HISTORY replies ``latency_history``
+        — the retained ring of timestamped slow calls
+        (only calls at or above
+        LATENCY_HISTORY_THRESHOLD_US, at most
+        LATENCY_HISTORY_MAX, oldest first, each with its
+        op, Unix-seconds stamp, elapsed microseconds, and
+        failed flag), every op or only the named
+        ``events`` filtered case-insensitively — plus the
+        threshold and cap, so an empty reply is readable
+        as no slow call retained, not none ever. RESET
+        clears the ring with the table: a full reset
+        empties it, a named reset drops that op's entries
+        (the reply still counts op table entries cleared,
+        as before). Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node
         answers, because the samples are that node's own
@@ -4379,9 +4454,9 @@ class RaftNode:
         empty and first shows itself in the next LATEST, and
         a RESET leaves exactly the reset's own ``latency``
         entry behind, and a DOCTOR on a fresh node examines
-        an empty table. Another subcommand (GRAPH /
-        HISTORY are not offered — no event history is kept
-        to graph), events with LATEST or DOCTOR, a
+        an empty table, and a HISTORY on a fresh node
+        answers empty. Another subcommand (GRAPH is not
+        offered yet), events with LATEST or DOCTOR, a
         non-list or non-string events field, or an extra
         field is a client error and clears nothing. Nothing
         is appended to the log and no leadership is
@@ -4393,10 +4468,12 @@ class RaftNode:
                              "its arguments only"}
         sub = msg.get("sub")
         if (not isinstance(sub, str)
-                or sub.upper() not in ("LATEST", "RESET", "DOCTOR")):
+                or sub.upper() not in ("LATEST", "RESET",
+                                       "DOCTOR", "HISTORY")):
             return {"type": "client_response", "status": "error",
                     "error": "latency subcommand must be "
-                             "LATEST, RESET, or DOCTOR"}
+                             "LATEST, RESET, DOCTOR, or "
+                             "HISTORY"}
         events = msg.get("events")
         if events is not None and (
                 not isinstance(events, list)
@@ -4422,16 +4499,28 @@ class RaftNode:
             elif sub.upper() == "DOCTOR":
                 reply["latency_doctor"] = \
                     self._op_latency_doctor()
+            elif sub.upper() == "HISTORY":
+                reply["latency_history"] = \
+                    self._op_latency_history(events)
+                reply["latency_history_threshold_us"] = \
+                    LATENCY_HISTORY_THRESHOLD_US
+                reply["latency_history_max"] = \
+                    LATENCY_HISTORY_MAX
             elif events:
+                names = {e.lower() for e in events}
                 cleared = 0
-                for name in {e.lower() for e in events}:
+                for name in names:
                     if self._op_latency.pop(name, None) \
                             is not None:
                         cleared += 1
+                self._latency_history = [
+                    entry for entry in self._latency_history
+                    if entry["op"] not in names]
                 reply["latency_reset"] = cleared
             else:
                 reply["latency_reset"] = len(self._op_latency)
                 self._op_latency.clear()
+                self._latency_history.clear()
             return reply
 
     def _compact_now(self) -> None:

@@ -9274,3 +9274,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   LATENCY HISTORY over a small retained ring of timestamped
   slow samples (only calls at or above a threshold, capped),
   the event history DOCTOR currently has to disclaim.
+  Since v0.179.0 that HISTORY exists: every call a node
+  handles at or above 10ms handler time — the DOCTOR slow
+  floor — also lands in a node-local ring, timestamped in
+  Unix seconds with its op (folded to `unknown` like the
+  table), elapsed microseconds, and failed flag, at most
+  128 entries retained oldest first. `latency` with
+  subcommand HISTORY replies `latency_history` with that
+  ring, every op or only the named events filtered
+  case-insensitively (an unknown name matches nothing),
+  plus the threshold and cap, so an empty reply reads
+  honestly as no slow call retained — fast calls never
+  enter, older slow ones fall off the ring, a restart
+  starts it over, and LATENCY RESET clears it with the
+  table (a named reset drops that op's entries; the reply
+  still counts table entries cleared). DOCTOR now quotes
+  how many slow calls HISTORY retains instead of
+  disclaiming any history, while still inventing no
+  fork/fsync event diagnosis: the ring records handler
+  calls, so a write's stamp is when its commit wait ended
+  and a blocking op's when its block did. Node-local like
+  LATEST: a follower reports its own slow calls and never
+  redirects, a HISTORY on a fresh node answers empty (the
+  call is recorded after its reply), a malformed events
+  field or an extra field is a client error that clears
+  nothing, and nothing is appended to the log; not a
+  pipeline op. `tests/test_latency_history.py` proves it:
+  node-level the threshold edge (just under never enters,
+  at the floor does), filtering, reply copies, the
+  128-entry cap evicting oldest first, and the default
+  wall-clock stamp; and cluster-level the fresh
+  follower's empty ring with threshold/cap quoted, a
+  seeded leader read back oldest first and filtered, bad
+  arguments clearing and logging nothing, named and full
+  RESET clearing the ring, the follower's ring
+  unaffected, and session, module (against a follower),
+  CLI (history with an op filter; latest/doctor with
+  events still CLI errors), and pipeline rejection. The
+  honest limit is the ring itself: 128 slow calls with no
+  per-op quota, so one noisy op can evict every other
+  op's history, and nothing below 10ms is ever stamped.
+  The roadmap is exhausted again, so the next real thing
+  is a new roadmap item grounded in this project's
+  purpose, proposed by the next run — candidate: LATENCY
+  GRAPH, an ASCII sparkline of the HISTORY ring bucketed
+  by time, the last Redis LATENCY subcommand this table
+  can now answer honestly.
