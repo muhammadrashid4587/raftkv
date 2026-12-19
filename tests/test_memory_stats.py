@@ -147,7 +147,7 @@ class TestMemoryStatsCluster(unittest.TestCase):
             # are client errors.
             for extra in ({"key": "k"},
                           {"samples": 5},
-                          {"sub": "DOCTOR"},
+                          {"sub": "PURGE"},
                           {"sub": 1},
                           {"db": 0},
                           {"min_commit_index": -1}):

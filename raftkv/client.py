@@ -1521,6 +1521,44 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def memory_doctor(self) -> dict:
+        """Ask for advice derived from the per-key size
+        estimates: the reply carries ``memory_doctor`` —
+        Redis MEMORY DOCTOR, the subset this store can
+        answer honestly (overhead's share of the total
+        with bytes-per-key, a dominant largest key named
+        for MEMORY USAGE, HyperLogLogs carrying their
+        16 KiB register blobs; no fragmentation, peak, or
+        allocator advice, which this store does not
+        have). The figures behind the advice are the
+        serving node's own representation, not Redis's
+        allocator number and not RSS, and agree with a
+        ``memory_stats`` reply at the same index. It
+        rides the same ReadIndex path as ``get`` with the
+        same session watermark, like ``memory_stats``: a
+        doctor query after your own write advises on the
+        keyspace that write produced, and the query
+        itself notes no access."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "memory",
+                     "sub": "DOCTOR",
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def dump(self, key: str) -> dict:
         """Serialize the value at ``key``: the reply carries
         ``serialized`` — a portable payload ``restore`` turns
@@ -9068,6 +9106,32 @@ def memory_stats(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def memory_doctor(node_addr: tuple[str, int],
+                  timeout: float = 12.0) -> dict:
+    """Ask for advice derived from the per-key size
+    estimates, following leader redirects like
+    ``request`` — Redis MEMORY DOCTOR.
+
+    One request serves the answer through the leader's
+    ReadIndex path, like ``memory_stats``, so the
+    keyspace advised on is the committed one as of one
+    read index, exactly as linearizable as a ``get``;
+    the figures behind the advice are the serving
+    node's estimates of its own representation
+    (overhead's share with bytes-per-key, a dominant
+    largest key, HyperLogLog register blobs), not
+    allocator or RSS figures, and the fragmentation,
+    peak, and allocator advice of Redis's doctor is
+    absent rather than invented. The reply is the
+    plain memory response (``status`` ``ok`` with
+    ``memory_doctor`` — the advice text — plus the
+    ``read_index`` / ``read_term``). The query notes no
+    access itself."""
+    return request(node_addr, {"type": "client", "op": "memory",
+                               "sub": "DOCTOR"},
+                   timeout=timeout)
+
+
 def getdel(node_addr: tuple[str, int], key: str,
            timeout: float = 12.0) -> dict:
     """Atomically get a key's value and delete it, following leader
@@ -13394,16 +13458,21 @@ def main(argv: list[str] | None = None) -> int:
         "memory",
         help="print a key's approximate size in bytes, "
              "Redis MEMORY USAGE ((nil) when the key does "
-             "not exist), or with stats the keyspace-wide "
-             "roll-up, Redis MEMORY STATS; the estimates "
+             "not exist), with stats the keyspace-wide "
+             "roll-up, Redis MEMORY STATS, or with doctor "
+             "advice derived from those estimates, Redis "
+             "MEMORY DOCTOR; the estimates "
              "are the serving node's own representation, "
              "and a linearizable read like object, so a "
              "follower redirects to the leader")
-    p_memory.add_argument("sub", choices=("usage", "stats"),
+    p_memory.add_argument("sub",
+                          choices=("usage", "stats",
+                                   "doctor"),
                           help="which memory query to print")
     p_memory.add_argument("key", nargs="?", default=None,
                           help="the key to measure (usage "
-                               "only; stats takes no key)")
+                               "only; stats and doctor "
+                               "take no key)")
     p_memory.add_argument("--samples", type=int, default=None,
                           help="Redis's SAMPLES count "
                                "(default 5, 0 samples "
@@ -15673,12 +15742,14 @@ def main(argv: list[str] | None = None) -> int:
             msg["sub"] = args.sub.upper()
         if op == "memory":
             msg["sub"] = args.sub.upper()
-            if args.sub == "stats":
+            if args.sub in ("stats", "doctor"):
                 if args.key is not None:
-                    parser.error("memory stats takes no key")
+                    parser.error(
+                        f"memory {args.sub} takes no key")
                 if args.samples is not None:
                     parser.error(
-                        "memory stats takes no --samples")
+                        f"memory {args.sub} takes no "
+                        "--samples")
                 del msg["key"]
             elif args.key is None:
                 parser.error("memory usage takes a key")
@@ -16390,7 +16461,9 @@ def main(argv: list[str] | None = None) -> int:
             value = resp.get(args.sub)
             print(value if value is not None else "(nil)")
         elif op == "memory":
-            if args.sub == "stats":
+            if args.sub == "doctor":
+                print(resp.get("memory_doctor"))
+            elif args.sub == "stats":
                 for name, value in resp.get(
                         "memory_stats", {}).items():
                     print(f"{name}: {value}")

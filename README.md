@@ -8880,3 +8880,69 @@ entries left in `log.jsonl` are dropped by their index on reload.
   proposed by the next run — candidate: MEMORY DOCTOR,
   advice derived from these stats (overhead share,
   bytes-per-key) as a linearizable read.
+  Since v0.172.0 the estimates come with advice:
+  `memory doctor` (`Session.memory_doctor()`,
+  `client.memory_doctor(addr)`) answers `memory_doctor` —
+  Redis MEMORY DOCTOR, the subset this store can answer
+  honestly. Redis's doctor reports allocator trouble
+  (fragmentation, peak RSS, allocator overhead); this store
+  has no allocator accounting, so none of that advice is
+  invented. What the per-key estimates do support, computed
+  in one pass over the same accounting `memory stats` rolls
+  up, so every figure quoted agrees with a STATS reply at
+  the same index: overhead's share of `total.allocated`
+  with `keys.bytes-per-key` (at or above 40% overhead, many
+  small keys are paying the per-key dict/index, deadline,
+  and access-metadata charges, and merging related small
+  keys into fewer hash/list/set values — one blob under one
+  key here — or dropping keys is the lever), the largest
+  key's share (at or above 25% of the total across more
+  than one key, that key is named so it can be inspected
+  with `memory usage`), and the HyperLogLogs' share (each
+  holds its 16 KiB register blob however few elements it
+  counted, so at or above 25% of the total they are worth a
+  second look against a plain counter or a set). With none
+  of those, the reply says no issue was found and quotes
+  the same shares, so a healthy answer is checkable against
+  STATS rather than a bare OK; an empty keyspace says there
+  is nothing to examine, and every reply closes by naming
+  the limit — the figures estimate the serving node's
+  representation, not RSS, and there is no fragmentation or
+  peak story without an allocator. Like MEMORY STATS it is
+  a data read, not node-local introspection like INFO: the
+  keyspace advised on is the committed one as of the read
+  index the reply names, on the same ReadIndex/lease path,
+  a session read carries the same watermark a get would, a
+  follower redirects to the leader, and a stale read is
+  served from a follower lease (whose local
+  access-metadata overhead can differ from the leader's, as
+  Redis replicas' figures can). DOCTOR takes no key and no
+  SAMPLES count; either, a bad subcommand, or an extra
+  field is a client error, and the query notes no access on
+  any key. Not a pipeline op: the pipeline carries writes
+  only. `tests/test_memory_doctor.py` proves it:
+  store-level the empty keyspace, the healthy answer
+  quoting the STATS figures with no allocator advice
+  invented, high overhead from many small keys clearing as
+  the values grow, a dominant key named with its
+  `memory usage` figure (a single key not counting as
+  dominant), an HLL past a quarter of the total, the query
+  noting no access, and a non-string value raising; and
+  cluster-level the linearizable read with its read index,
+  bad arguments as client errors, a follower redirect
+  agreeing with the leader, a wall-expired dominant key
+  dropping out of the advice, a stale answer from a
+  follower lease, and session read-your-writes, module
+  (against a follower), pipeline rejection, and CLI end to
+  end (the advice text as-is, `memory stats` unchanged,
+  key/samples with doctor as CLI errors). The honest limit
+  is that the thresholds are heuristics over estimates: 40%
+  overhead and 25% dominance are rules of thumb, the advice
+  compares shapes inside this store, and it cannot see
+  process memory, where the log, snapshots, and interpreter
+  dominate. The roadmap is exhausted again, so the next
+  real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run — candidate:
+  BIGKEYS, the largest key of each type (the scan
+  MEMORY DOCTOR's dominant-key line points at) as a
+  linearizable read.

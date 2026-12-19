@@ -10488,6 +10488,138 @@ class KVStore:
             "total.allocated": dataset + overhead,
         }
 
+    # MEMORY DOCTOR heuristics: overhead at or above this
+    # share of the total, or one key / the HyperLogLogs at
+    # or above this share, is worth a line of advice. They
+    # are rules of thumb over the MEMORY STATS estimates,
+    # not allocator facts, and the reply says so.
+    _MEMORY_DOCTOR_OVERHEAD_SHARE = 0.40
+    _MEMORY_DOCTOR_DOMINANT_SHARE = 0.25
+
+    def memory_doctor(self) -> str:
+        """Advice derived from the memory estimates — Redis
+        MEMORY DOCTOR, the subset this store can answer
+        honestly. Redis's doctor reports allocator trouble
+        (fragmentation, peak RSS, allocator overhead); this
+        store has no allocator accounting, so none of that
+        advice is invented here. What the per-key estimates
+        do support, in one pass over the same accounting
+        ``memory_stats`` rolls up (so every figure quoted
+        agrees with a STATS reply at the same index):
+        overhead's share of ``total.allocated`` with
+        ``keys.bytes-per-key`` (at or above 40% overhead,
+        many small keys are paying the per-key dict/index,
+        deadline, and access-metadata charges — merging
+        related small keys into fewer hash/list/set values
+        or dropping keys is the lever, since a collection
+        here is one blob under one key), the largest key's
+        share (at or above 25% of the total across more
+        than one key, that key — named, so it can be
+        inspected with MEMORY USAGE — is where the bytes
+        are), and the HyperLogLogs' share (each holds its
+        16 KiB register blob whether it counted three
+        elements or three million, so at or above 25% of
+        the total they are worth a second look against a
+        plain counter or a set). With none of those, the
+        reply says no issue was found and quotes the same
+        shares, so a healthy answer is checkable against
+        STATS rather than a bare OK; an empty keyspace
+        says there is nothing to examine. Every reply
+        closes by naming the limit: the figures estimate
+        this node's representation, not RSS, and there is
+        no fragmentation or peak story without an
+        allocator. The dataset and deadline parts agree on
+        every node at the same index; the access-metadata
+        part is node-local, so two nodes can honestly
+        differ, as with STATS. A non-string value raises
+        TypeError, like ``memory_stats``. Pure read: no
+        log entry, no state change, and no access noted
+        on any key."""
+        dataset = 0
+        overhead = 0
+        largest_key = None
+        largest = 0
+        hll_count = 0
+        hll_dataset = 0
+        for key, value in self._data.items():
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"memory doctor failed: value of {key!r} "
+                    "is not a string")
+            key_dataset, key_overhead = self._memory_parts(
+                key, value)
+            dataset += key_dataset
+            overhead += key_overhead
+            if key_dataset + key_overhead > largest:
+                largest = key_dataset + key_overhead
+                largest_key = key
+            if is_hll(value):
+                hll_count += 1
+                hll_dataset += key_dataset
+        count = len(self._data)
+        limit = ("These figures estimate this node's own "
+                 "representation, not RSS, and there is no "
+                 "fragmentation or peak advice to give "
+                 "without an allocator.")
+        if not count:
+            return ("Sam, I can't find any memory issue in "
+                    "your instance. The keyspace is empty "
+                    "(keys.count 0), so there is no dataset "
+                    "or overhead to examine. " + limit)
+        total = dataset + overhead
+        overhead_share = overhead / total
+        largest_share = largest / total
+        bytes_per_key = dataset // count
+        issues = []
+        if overhead_share >= self._MEMORY_DOCTOR_OVERHEAD_SHARE:
+            issues.append(
+                f"High overhead: overhead is "
+                f"{overhead_share:.1%} of total.allocated "
+                f"({overhead} of {total} bytes) at "
+                f"{bytes_per_key} dataset bytes per key "
+                f"across {count} key(s). Many small keys "
+                "each pay the per-key dict/index, "
+                "deadline, and access-metadata charges; "
+                "merging related small keys into fewer "
+                "hash, list, or set values (one blob "
+                "under one key here), or dropping keys "
+                "that are no longer needed, is where the "
+                "saving is.")
+        if (count > 1 and largest_share
+                >= self._MEMORY_DOCTOR_DOMINANT_SHARE):
+            issues.append(
+                f"One key dominates: {largest_key!r} is "
+                f"{largest_share:.1%} of total.allocated "
+                f"({largest} of {total} bytes). Inspect "
+                "it with MEMORY USAGE; splitting, "
+                "trimming, or expiring it moves the "
+                "total more than any change to the "
+                "remaining keys.")
+        if hll_count and (hll_dataset / total
+                          >= self._MEMORY_DOCTOR_DOMINANT_SHARE):
+            issues.append(
+                f"HyperLogLogs: {hll_count} HLL key(s) "
+                f"hold {hll_dataset} dataset bytes "
+                f"({hll_dataset / total:.1%} of "
+                "total.allocated), each carrying its "
+                "16 KiB register blob however few "
+                "elements it counted. Where an exact "
+                "count or a small set would do, a plain "
+                "counter or a set is far cheaper.")
+        if not issues:
+            return ("Sam, I can't find any memory issue in "
+                    f"your instance. Overhead is "
+                    f"{overhead_share:.1%} of "
+                    f"total.allocated ({overhead} of "
+                    f"{total} bytes) at {bytes_per_key} "
+                    f"dataset bytes per key across {count} "
+                    f"key(s), and the largest key is "
+                    f"{largest_share:.1%} of the total. "
+                    + limit)
+        return ("Sam, I have a few issues to report:\n\n"
+                + "\n\n".join(f"* {issue}" for issue in issues)
+                + "\n\n" + limit)
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

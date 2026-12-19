@@ -4551,8 +4551,11 @@ class RaftNode:
         key occupies — Redis MEMORY USAGE (v0.170.0), None
         when the key does not exist — or the keyspace-wide
         roll-up of those estimates, Redis MEMORY STATS
-        (v0.171.0), in the reply's ``memory_stats`` field.
-        Both are data reads, not node-local introspection
+        (v0.171.0), in the reply's ``memory_stats`` field,
+        or advice derived from those estimates, Redis
+        MEMORY DOCTOR (v0.172.0), in the reply's
+        ``memory_doctor`` field.
+        All three are data reads, not node-local introspection
         like INFO: which keys and values are measured is a
         fact about the replicated keyspace, so they ride
         the same ReadIndex/lease path as ``object`` /
@@ -4564,12 +4567,13 @@ class RaftNode:
         from a follower lease. The byte figures themselves
         are the serving node's estimates of its own
         representation (see ``KVStore.memory_usage`` /
-        ``KVStore.memory_stats``): the key/value/deadline
+        ``KVStore.memory_stats`` /
+        ``KVStore.memory_doctor``): the key/value/deadline
         parts agree on every node at that index, the local
         access-metadata entries can differ, as Redis
         replicas' figures can. USAGE takes a key and an
-        optional samples count; STATS takes neither — a
-        key or samples count with STATS, another
+        optional samples count; STATS and DOCTOR take neither — a
+        key or samples count with either, another
         subcommand, a missing or non-string key, a samples
         count that is not a non-negative integer, or an
         extra field beyond the query's own and the read's
@@ -4587,21 +4591,23 @@ class RaftNode:
                              "its arguments only"}
         sub = msg.get("sub")
         if (not isinstance(sub, str)
-                or sub.upper() not in ("USAGE", "STATS")):
+                or sub.upper() not in ("USAGE", "STATS",
+                                       "DOCTOR")):
             return {"type": "client_response", "status": "error",
-                    "error": "memory subcommand must be USAGE "
-                             "or STATS"}
+                    "error": "memory subcommand must be USAGE, "
+                             "STATS, or DOCTOR"}
         min_index, session_term, error = self._parse_read_params(msg)
         if error is not None:
             return error
-        if sub.upper() == "STATS":
+        if sub.upper() in ("STATS", "DOCTOR"):
             if "key" in msg or "samples" in msg:
                 return {"type": "client_response",
                         "status": "error",
-                        "error": "memory stats takes no key "
-                                 "or samples"}
+                        "error": f"memory {sub.lower()} takes "
+                                 "no key or samples"}
             return self._serve_read(
-                memory_stats=True,
+                memory_stats=sub.upper() == "STATS",
+                memory_doctor=sub.upper() == "DOCTOR",
                 min_index=min_index,
                 session_term=session_term,
                 stale_ok=bool(msg.get("stale_ok")))
@@ -10784,6 +10790,7 @@ class RaftNode:
                     memory_key: str | None = None,
                     memory_samples: int = 5,
                     memory_stats: bool = False,
+                    memory_doctor: bool = False,
                     dump_key: str | None = None,
                     sort_key: str | None = None,
                     sort_by: str | None = None,
@@ -11032,7 +11039,15 @@ class RaftNode:
         keyspace totalled is the committed one at the read
         index the reply names; the figures are this node's
         estimates (see ``KVStore.memory_stats``) and the
-        query notes no access.
+        query notes no access. ``memory_doctor`` serves
+        advice derived from the same estimates instead —
+        Redis MEMORY DOCTOR, in the reply's
+        ``memory_doctor`` field — measured off the applied
+        state machine the same way, so the keyspace advised
+        on is the committed one at the read index the reply
+        names; the advice is this node's (see
+        ``KVStore.memory_doctor``) and the query notes no
+        access.
         ``dump_key`` serves a serialization query instead —
         the portable DUMP payload for the value at that key,
         None for a missing key, in the reply's ``serialized``
@@ -11704,6 +11719,25 @@ class RaftNode:
                                 "error": str(e)}
                 return {"idletime": self.sm.object_idletime(
                     object_key)}
+            if memory_doctor:
+                # A memory-doctor query: advice derived
+                # from the per-key estimates — Redis
+                # MEMORY DOCTOR. The keyspace advised on
+                # is the applied one at the read index
+                # the reply names; the figures behind the
+                # advice are this node's estimates (the
+                # access-metadata entries are local, so a
+                # stale follower-lease overhead share can
+                # differ from the leader's). The query
+                # notes no access. A non-string value is
+                # a client error, from the store's own
+                # validation, carried the same way the
+                # stats query's is.
+                try:
+                    return {"memory_doctor":
+                            self.sm.memory_doctor()}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
             if memory_stats:
                 # A memory-stats query: the keyspace-wide
                 # roll-up of the per-key estimates — Redis
