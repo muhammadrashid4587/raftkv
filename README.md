@@ -9183,4 +9183,45 @@ entries left in `log.jsonl` are dropped by their index on reload.
   candidate: a node-local `latency` op (LATEST reading
   the per-op samples back as recent-window percentiles,
   RESET clearing the table), the LATENCY analogue this
-  foundation was laid for.
+  foundation was laid for. Since v0.177.0 that op exists:
+  `latency` with subcommand LATEST reads the table back per
+  op, sorted by name — the lifetime calls, failed calls,
+  and avg/max/last handler microseconds commandstats
+  reports, plus p50/p95/p99 as nearest-rank percentiles
+  over only the retained recent samples (`samples` says
+  how many, at most 16, so p95 and p99 land on the window
+  maximum: a recent-window tail, honestly not a lifetime
+  one) — and RESET clears the table, every op or only the
+  named events (case-insensitive, duplicates counting
+  once, an unknown name resetting nothing), answering how
+  many op entries went, as Redis counts reset events.
+  Node-local like INFO: a follower reports and clears its
+  own table and never redirects, and even a removed node
+  answers, since comparing replicas' handler times is the
+  point. A latency call is recorded after its reply is
+  built, so LATEST on a fresh node answers empty and a
+  RESET leaves exactly its own `latency` entry behind.
+  DOCTOR / GRAPH / HISTORY are not offered — no event
+  history is kept to graph or diagnose — and another
+  subcommand, events with LATEST, a malformed events
+  field, or an extra field is a client error that clears
+  nothing. Nothing is appended to the log; not a pipeline
+  op. `tests/test_latency.py` proves it: nearest-rank
+  percentiles and the window/lifetime split at the
+  16-sample cap, and cluster-level the empty fresh LATEST,
+  set/get counts agreeing with the status table, named and
+  full RESET with the self-recording entry left behind,
+  bad arguments clearing and logging nothing, a follower
+  reporting and clearing only its own table, and session,
+  module (against a follower), CLI, and pipeline
+  rejection. The honest limit stays the window: 16 samples
+  make p50 meaningful and p95/p99 a window maximum, so a
+  real tail needs a bigger retained window or a histogram
+  the table does not keep yet. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: a latency DOCTOR reading the
+  LATEST figures back as advice (slowest recent p50,
+  failed-call share, ops whose window maximum dwarfs
+  their p50), the MEMORY DOCTOR analogue for handler
+  time.

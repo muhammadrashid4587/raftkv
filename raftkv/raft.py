@@ -1643,6 +1643,47 @@ class RaftNode:
             for name, entry in sorted(self._op_latency.items())
         }
 
+    @staticmethod
+    def _latency_percentile(sorted_samples: list[int],
+                            pct: int) -> int:
+        """Nearest-rank percentile of a non-empty sorted sample
+        list: the smallest sample at or above ``pct`` percent
+        of the window. With at most OP_LATENCY_SAMPLES (16)
+        retained samples p95 and p99 both land on the window
+        maximum — that is the honest reading of a 16-sample
+        window, not a lifetime tail estimate."""
+        rank = -(-pct * len(sorted_samples) // 100)
+        return sorted_samples[max(rank, 1) - 1]
+
+    def _op_latency_latest(self) -> dict:
+        """The LATENCY LATEST view (v0.177.0) of the per-op
+        table, sorted by op name. Lock held. ``calls`` /
+        ``failed_calls`` / ``avg_us`` / ``max_us`` / ``last_us``
+        are the lifetime figures INFO commandstats reports;
+        ``p50_us`` / ``p95_us`` / ``p99_us`` are nearest-rank
+        percentiles over only the retained recent samples
+        (``samples`` says how many), so they describe the
+        recent window, never the lifetime."""
+        latest = {}
+        for name, entry in sorted(self._op_latency.items()):
+            ordered = sorted(entry["samples"])
+            latest[name] = {
+                "calls": entry["calls"],
+                "failed_calls": entry["failed_calls"],
+                "samples": len(ordered),
+                "last_us": entry["last_us"],
+                "avg_us": (entry["total_us"] // entry["calls"]
+                           if entry["calls"] else 0),
+                "max_us": entry["max_us"],
+                "p50_us": (self._latency_percentile(ordered, 50)
+                           if ordered else 0),
+                "p95_us": (self._latency_percentile(ordered, 95)
+                           if ordered else 0),
+                "p99_us": (self._latency_percentile(ordered, 99)
+                           if ordered else 0),
+            }
+        return latest
+
     def _init_peer_state(self, peer: str, next_index: int) -> None:
         """(Re)initialize all per-peer leader state for ``peer``. Lock
         held. Used by _become_leader for the whole cluster and when a
@@ -4143,6 +4184,82 @@ class RaftNode:
                     "leader_id": self.leader_id or "",
                     "removed": self._is_removed()}
 
+    def _on_latency(self, msg: dict) -> dict:
+        """Serve LATENCY (v0.177.0): Redis's latency
+        introspection over this node's per-op samples
+        (v0.176.0), the two subcommands this table can answer
+        honestly. LATEST replies ``latency_latest`` — per op
+        handled here, sorted by name, the lifetime calls /
+        failed_calls / avg_us / max_us / last_us INFO
+        commandstats reports plus p50/p95/p99 handler
+        microseconds as nearest-rank percentiles over only
+        the retained recent samples (at most 16; ``samples``
+        says how many, and with so small a window p95/p99
+        land on the window maximum — a recent-window tail,
+        not a lifetime one). RESET clears the table — every
+        op, or only the named ``events`` (op names, matched
+        case-insensitively, duplicates counting once, an
+        unknown name resetting nothing) — and replies
+        ``latency_reset``, how many op entries were cleared,
+        as Redis counts reset events. Node-local by design,
+        like INFO: any node answers for itself and never
+        redirects, and even a removed or candidate node
+        answers, because the samples are that node's own
+        handler times and comparing replicas is the point.
+        A latency call is itself timed and recorded after
+        its reply is built, so LATEST on a fresh node answers
+        empty and first shows itself in the next LATEST, and
+        a RESET leaves exactly the reset's own ``latency``
+        entry behind. Another subcommand (DOCTOR / GRAPH /
+        HISTORY are not offered — no event history is kept
+        to graph or diagnose), events with LATEST, a
+        non-list or non-string events field, or an extra
+        field is a client error and clears nothing. Nothing
+        is appended to the log and no leadership is
+        confirmed. Not a pipeline op: the pipeline carries
+        writes only."""
+        if set(msg) - {"type", "op", "sub", "events"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "latency takes a subcommand and "
+                             "its arguments only"}
+        sub = msg.get("sub")
+        if (not isinstance(sub, str)
+                or sub.upper() not in ("LATEST", "RESET")):
+            return {"type": "client_response", "status": "error",
+                    "error": "latency subcommand must be "
+                             "LATEST or RESET"}
+        events = msg.get("events")
+        if events is not None and (
+                not isinstance(events, list)
+                or not all(isinstance(e, str) for e in events)):
+            return {"type": "client_response", "status": "error",
+                    "error": "latency events must be a list of "
+                             "op names"}
+        if sub.upper() == "LATEST" and events:
+            return {"type": "client_response", "status": "error",
+                    "error": "latency latest takes no events"}
+        with self.lock:
+            reply = {"type": "client_response", "status": "ok",
+                     "node_id": self.id,
+                     "raft_role": self.role,
+                     "term": self.current_term,
+                     "leader_id": self.leader_id or "",
+                     "removed": self._is_removed()}
+            if sub.upper() == "LATEST":
+                reply["latency_latest"] = \
+                    self._op_latency_latest()
+            elif events:
+                cleared = 0
+                for name in {e.lower() for e in events}:
+                    if self._op_latency.pop(name, None) \
+                            is not None:
+                        cleared += 1
+                reply["latency_reset"] = cleared
+            else:
+                reply["latency_reset"] = len(self._op_latency)
+                self._op_latency.clear()
+            return reply
+
     def _compact_now(self) -> None:
         """Snapshot this node's applied state now. Lock held.
 
@@ -5347,7 +5464,7 @@ class RaftNode:
             return self._on_membership_request(msg)
         if op in ("info", "role", "ping", "echo", "time",
                   "lastsave", "bgsave", "save",
-                  "bgrewriteaof"):
+                  "bgrewriteaof", "latency"):
             # Node-local introspection: no redirect, and a
             # removed node still answers for itself.
             if op == "info":
@@ -5364,6 +5481,8 @@ class RaftNode:
                 return self._on_save(msg)
             if op == "bgrewriteaof":
                 return self._on_bgrewriteaof(msg)
+            if op == "latency":
+                return self._on_latency(msg)
             return self._on_ping_echo(msg, op)
         if op in ("wait", "waitaof"):
             if self._is_removed():

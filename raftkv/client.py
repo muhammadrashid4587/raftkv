@@ -218,6 +218,25 @@ def _validate_ping_echo_args(op, message):
     return None
 
 
+def _validate_latency_events(events):
+    """Validate LATENCY RESET events the way the node does;
+    return (error, normalized) — an error response dict or
+    None, and the event list to put on the wire (None for
+    every op). ``events`` is None, one op name, or a list of
+    names; the node matches them case-insensitively and an
+    unknown name resets nothing."""
+    if events is None:
+        return None, None
+    if isinstance(events, str):
+        events = [events]
+    if (not isinstance(events, (list, tuple))
+            or not all(isinstance(e, str) for e in events)):
+        return ({"type": "client_response", "status": "error",
+                 "error": "latency events must be an op name "
+                          "or a list of op names"}, None)
+    return None, list(events)
+
+
 def _validate_trim_args(strategy, threshold, approximate, mode):
     """Validate an inline XADD trim — the MAXLEN / MINID strategy,
     threshold, approximate flag, and KEEPREF / DELREF / ACKED mode
@@ -3941,6 +3960,52 @@ class Session:
         return request(self.node_addr,
                        {"type": "client", "op": "lastsave"},
                        pool=self._pooled)
+
+    def latency_latest(self) -> dict:
+        """Ask the node this session was opened against for
+        its per-op latency table, Redis LATENCY LATEST: the
+        reply carries ``latency_latest`` — per op that node
+        has handled, sorted by name, lifetime ``calls`` /
+        ``failed_calls`` / ``avg_us`` / ``max_us`` /
+        ``last_us`` handler microseconds plus ``p50_us`` /
+        ``p95_us`` / ``p99_us`` nearest-rank percentiles over
+        only the retained recent samples (``samples`` says
+        how many, at most 16, so p95/p99 land on the window
+        maximum — a recent-window tail, not a lifetime one).
+        Node-local, like ``info``: a follower reports its own
+        handler times and never redirects, so open a session
+        per node to compare replicas. The call itself is
+        recorded after its reply, so a fresh node answers
+        empty. Nothing is appended, no request id is spent,
+        and the watermarks do not move. Not a pipeline op:
+        the pipeline carries writes only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "latency",
+                        "sub": "LATEST"},
+                       pool=self._pooled)
+
+    def latency_reset(self, events=None) -> dict:
+        """Clear the per-op latency table on the node this
+        session was opened against, Redis LATENCY RESET:
+        every op, or only the named ``events`` (one op name
+        or a list, matched case-insensitively; an unknown
+        name resets nothing). The reply carries
+        ``latency_reset``, how many op entries were cleared.
+        Node-local, like ``latency_latest``: only that node's
+        table clears, never a replica's. The reset itself is
+        recorded after its reply, so it leaves its own
+        ``latency`` entry behind. Nothing is appended, no
+        request id is spent, and the watermarks do not move;
+        bad arguments are answered locally. Not a pipeline
+        op: the pipeline carries writes only."""
+        error, normalized = _validate_latency_events(events)
+        if error is not None:
+            return error
+        msg: dict = {"type": "client", "op": "latency",
+                     "sub": "RESET"}
+        if normalized:
+            msg["events"] = normalized
+        return request(self.node_addr, msg, pool=self._pooled)
 
     def bgsave(self) -> dict:
         """Ask the node this session was opened against to
@@ -11182,6 +11247,47 @@ def lastsave(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def latency_latest(node_addr: tuple[str, int],
+                   timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for its per-op latency
+    table, Redis LATENCY LATEST: the reply carries
+    ``latency_latest`` — per op that node has handled,
+    sorted by name, lifetime calls / failed_calls / avg_us /
+    max_us / last_us handler microseconds plus p50/p95/p99
+    nearest-rank percentiles over only the retained recent
+    samples (at most 16; ``samples`` says how many).
+    Node-local, like ``info``: a follower reports its own
+    handler times instead of redirecting, so this is how
+    replicas are compared. The call itself is recorded
+    after its reply, so a fresh node answers empty."""
+    return request(node_addr,
+                   {"type": "client", "op": "latency",
+                    "sub": "LATEST"},
+                   timeout=timeout)
+
+
+def latency_reset(node_addr: tuple[str, int], events=None,
+                  timeout: float = 12.0) -> dict:
+    """Clear the per-op latency table on the node at
+    ``node_addr``, Redis LATENCY RESET: every op, or only
+    the named ``events`` (one op name or a list, matched
+    case-insensitively; an unknown name resets nothing).
+    The reply carries ``latency_reset``, how many op
+    entries were cleared. Node-local, like
+    ``latency_latest``: only that node's table clears. The
+    reset itself is recorded after its reply, leaving its
+    own ``latency`` entry behind. Bad arguments are
+    answered locally and never go on the wire."""
+    error, normalized = _validate_latency_events(events)
+    if error is not None:
+        return error
+    msg: dict = {"type": "client", "op": "latency",
+                 "sub": "RESET"}
+    if normalized:
+        msg["events"] = normalized
+    return request(node_addr, msg, timeout=timeout)
+
+
 def bgsave(node_addr: tuple[str, int],
            timeout: float = 12.0) -> dict:
     """Ask the node at ``node_addr`` to snapshot its applied
@@ -14723,6 +14829,22 @@ def main(argv: list[str] | None = None) -> int:
              "or null when it never has; node-local, so a "
              "follower reports its own snapshot instead of "
              "redirecting")
+    p_latency = sub.add_parser(
+        "latency",
+        help="print the --node's per-op latency table as "
+             "JSON, Redis LATENCY LATEST (lifetime calls and "
+             "handler microseconds plus p50/p95/p99 over the "
+             "retained recent samples), or with reset clear "
+             "it, Redis LATENCY RESET, printing how many op "
+             "entries were cleared (name ops to clear only "
+             "those); node-local, so a follower reports its "
+             "own handler times instead of redirecting")
+    p_latency.add_argument("sub",
+                           choices=("latest", "reset"),
+                           help="which latency query to print")
+    p_latency.add_argument("events", nargs="*",
+                           help="op names to clear (reset "
+                                "only; default: every op)")
     sub.add_parser(
         "bgsave",
         help="snapshot the --node's applied state in the "
@@ -15994,6 +16116,12 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "info":
         if args.sections:
             msg["sections"] = args.sections
+    elif op == "latency":
+        msg["sub"] = args.sub.upper()
+        if args.events:
+            if args.sub != "reset":
+                parser.error("latency latest takes no events")
+            msg["events"] = args.events
     elif op in ("ping", "echo"):
         if args.message is not None:
             msg["message"] = args.message
@@ -16853,6 +16981,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resp.get("time")))
         elif op == "lastsave":
             print(json.dumps(resp.get("lastsave")))
+        elif op == "latency":
+            if args.sub == "reset":
+                print(resp.get("latency_reset"))
+            else:
+                print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":
             print(resp.get("bgsave"))
         elif op == "save":
