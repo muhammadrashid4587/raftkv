@@ -817,12 +817,14 @@ class RaftNode:
         # Per-op client latency (v0.176.0), node-local like
         # INFO: op name -> {"calls", "failed_calls",
         # "total_us", "max_us", "last_us", "samples",
-        # "histogram"} where samples is the last
+        # "histogram", "errors"} where samples is the last
         # OP_LATENCY_SAMPLES handler durations in
         # microseconds, oldest first, and histogram is the
         # lifetime bucket counts over
         # OP_LATENCY_HISTOGRAM_BOUNDS_US plus overflow
-        # (v0.181.0). Handler
+        # (v0.181.0), and errors is the per-kind non-ok
+        # outcome counts INFO errorstats reports
+        # (v0.184.0). Handler
         # elapsed, not CPU: a write's sample includes its
         # commit wait and a blocking op's includes its block,
         # which is the latency a client of this node felt.
@@ -1657,7 +1659,8 @@ class RaftNode:
 
     def _record_op_latency(self, op, elapsed_us: int,
                            failed: bool,
-                           at: float | None = None) -> None:
+                           at: float | None = None,
+                           error_kind: str | None = None) -> None:
         """Record one client op's handler duration (v0.176.0).
         A name that is not shaped like a dispatch op
         (lowercase, digits, underscores, at most 32 chars),
@@ -1678,7 +1681,18 @@ class RaftNode:
         OP_LATENCY_HISTOGRAM_BOUNDS_US bucket (the first
         bound at or above ``elapsed_us``, or the overflow
         bucket past the last bound), so the histogram
-        counts always sum to ``calls``.
+        counts always sum to ``calls``. ``error_kind``
+        (v0.184.0) names the non-ok outcome for INFO
+        errorstats — a client-error kind, ``not_leader``,
+        ``timeout``, an apply-time failure reason, or
+        ``exception``; it is counted in the entry's
+        ``errors`` whether or not ``failed`` is set, since
+        a redirect or a CAS mismatch is an outcome an
+        operator acts on without being a failed call. A
+        failed call with no kind counts as ``error``, and
+        a kind not shaped like an op name folds to
+        ``other``, so reply text can never grow the table
+        or break INFO's one-line form.
         """
         name = op if (isinstance(op, str) and 0 < len(op) <= 32
                       and op[0].islower()
@@ -1695,6 +1709,7 @@ class RaftNode:
                 entry = {"calls": 0, "failed_calls": 0,
                          "total_us": 0, "max_us": 0,
                          "last_us": 0, "samples": [],
+                         "errors": {},
                          "histogram": [0] * (
                              len(OP_LATENCY_HISTOGRAM_BOUNDS_US)
                              + 1)}
@@ -1702,6 +1717,16 @@ class RaftNode:
             entry["calls"] += 1
             if failed:
                 entry["failed_calls"] += 1
+            kind = error_kind or ("error" if failed else None)
+            if kind is not None:
+                if not (isinstance(kind, str)
+                        and 0 < len(kind) <= 32
+                        and kind[0].islower()
+                        and all(c.islower() or c.isdigit()
+                                or c == "_" for c in kind)):
+                    kind = "other"
+                errors = entry.setdefault("errors", {})
+                errors[kind] = errors.get(kind, 0) + 1
             entry["total_us"] += elapsed_us
             entry["max_us"] = max(entry["max_us"], elapsed_us)
             entry["last_us"] = elapsed_us
@@ -1751,6 +1776,48 @@ class RaftNode:
         instant."""
         return "null" if value is None else str(value)
 
+    @staticmethod
+    def _error_kind(reply) -> str | None:
+        """The INFO errorstats kind (v0.184.0) for a client
+        reply, or None for an ok one. ``not_leader`` and
+        ``timeout`` keep their status names; an apply-time
+        ``*_failed`` outcome keeps its ``reason``
+        (``wrongtype``, ``not_an_integer``, ``mismatch``,
+        ...) or its status when it carries none; a plain
+        ``error`` reply is split by its message into the
+        few kinds an operator acts on separately —
+        ``wrongtype``, ``removed``, ``unknown``,
+        ``in_progress`` — with every other validation or
+        argument error as ``client_error``, so free-form
+        messages never become unbounded table keys. Any
+        other non-ok status keeps its own name (folded to
+        ``other`` at record time if unshaped)."""
+        if not isinstance(reply, dict):
+            return None
+        status = reply.get("status")
+        if not isinstance(status, str) or status == "ok":
+            return None
+        if status in ("not_leader", "timeout"):
+            return status
+        if status.endswith("_failed"):
+            reason = reply.get("reason")
+            return reason if isinstance(reason, str) \
+                and reason else status
+        if status == "error":
+            message = reply.get("error")
+            text = message.lower() \
+                if isinstance(message, str) else ""
+            if text.startswith("wrongtype"):
+                return "wrongtype"
+            if "removed from the cluster" in text:
+                return "removed"
+            if text.startswith("unknown"):
+                return "unknown"
+            if "already in progress" in text:
+                return "in_progress"
+            return "client_error"
+        return status
+
     @classmethod
     def _commandstats_line(cls, entry: dict) -> str:
         """One INFO commandstats ``cmdstat_<op>`` value
@@ -1799,6 +1866,8 @@ class RaftNode:
             name: {
                 "calls": entry["calls"],
                 "failed_calls": entry["failed_calls"],
+                "errors": dict(sorted(
+                    entry.get("errors", {}).items())),
                 "total_us": entry["total_us"],
                 "avg_us": (entry["total_us"] // entry["calls"]
                            if entry["calls"] else 0),
@@ -4361,9 +4430,12 @@ class RaftNode:
     # clients/memory/cpu section because nothing here tracks
     # those honestly yet, and an invented number in an INFO
     # reply is worse than a missing section. Commandstats
-    # (v0.176.0) is real now that every client op is timed.
+    # (v0.176.0) is real now that every client op is timed,
+    # and errorstats (v0.184.0) splits its non-ok outcomes
+    # by kind.
     INFO_SECTIONS = ("server", "replication", "persistence",
-                     "keyspace", "cluster", "commandstats")
+                     "keyspace", "cluster", "commandstats",
+                     "errorstats")
 
     def _on_info(self, msg: dict) -> dict:
         """Serve INFO (v0.156.0): a Redis-shaped server/cluster
@@ -4400,7 +4472,23 @@ class RaftNode:
         the 16-sample window; an INFO call is
         recorded after its reply is built, so it first
         appears in the next INFO, and a fresh node answers
-        an empty section."""
+        an empty section. The errorstats section
+        (v0.184.0) carries one
+        ``errorstat_<op>_<kind>:count=N`` line per non-ok
+        outcome kind this node has answered, sorted by op
+        then kind: client errors split into ``wrongtype`` /
+        ``removed`` / ``unknown`` / ``in_progress`` /
+        ``client_error``, apply-time failures by their
+        reason (``not_an_integer``, ``mismatch``, ...),
+        and ``not_leader`` redirects and ``timeout``s under
+        their own names. It is deliberately wider than
+        commandstats' ``failed_calls``, which counts only
+        ``error`` replies and exceptions: a redirect or a
+        CAS mismatch is not a failed call, but it is an
+        outcome worth counting separately. The same
+        per-op counts ride the status RPC's ``op_latency``
+        entry as ``errors``, and LATENCY RESET clears them
+        with the table they live in."""
         sections = msg.get("sections")
         if sections is not None and (
                 not isinstance(sections, list)
@@ -4545,6 +4633,16 @@ class RaftNode:
                     f"cmdstat_{name}":
                         self._commandstats_line(entry)
                     for name, entry in op_latency.items()
+                },
+                # One errorstat_<op>_<kind> line per non-ok
+                # outcome kind (v0.184.0), Redis-shaped;
+                # wider than failed_calls (see docstring).
+                "errorstats": {
+                    f"errorstat_{name}_{kind}":
+                        f"count={count}"
+                    for name, entry in op_latency.items()
+                    for kind, count
+                    in entry["errors"].items()
                 },
             }
             if not is_leader and leader_addr:
@@ -6063,25 +6161,33 @@ class RaftNode:
         exactly as the dispatch did. Every outcome counts —
         ok, error, and not_leader redirect alike, with
         errors also counting as failed_calls — because the
-        node spent the time either way; an exception is
-        recorded as failed and re-raised untouched. A
+        node spent the time either way; every non-ok
+        outcome also counts under its errorstats kind
+        (v0.184.0, see _error_kind), redirects, timeouts,
+        and apply-time failures included, though those
+        are not failed_calls. An exception is
+        recorded as failed, kind ``exception``, and
+        re-raised untouched. A
         pipeline is one call: its inner writes are not
         timed separately."""
         started = time.perf_counter()
         failed = False
+        error_kind = None
         try:
             reply = self._on_client_dispatch(msg)
             failed = (isinstance(reply, dict)
                       and reply.get("status") == "error")
+            error_kind = self._error_kind(reply)
             return reply
         except BaseException:
             failed = True
+            error_kind = "exception"
             raise
         finally:
             self._record_op_latency(
                 msg.get("op"),
                 int((time.perf_counter() - started) * 1_000_000),
-                failed)
+                failed, error_kind=error_kind)
 
     def _on_client_dispatch(self, msg: dict) -> dict:
         op = msg.get("op")

@@ -3837,7 +3837,8 @@ class Session:
     def info(self, sections=None) -> dict:
         """Ask for a Redis-shaped INFO reply — server,
         replication, persistence, keyspace, cluster, and
-        commandstats sections over the node's own state.
+        commandstats, and errorstats sections over the
+        node's own state.
         Commandstats (v0.176.0) is one ``cmdstat_<op>``
         line per op the node has handled, with call counts
         and handler microseconds, plus (v0.183.0) the
@@ -11245,12 +11246,15 @@ def info(node_addr: tuple[str, int], sections=None,
          timeout: float = 12.0) -> dict:
     """Ask the node at ``node_addr`` for a Redis-shaped INFO
     reply about itself — server, replication, persistence,
-    keyspace, cluster, and commandstats sections (the
+    keyspace, cluster, commandstats, and errorstats
+    sections (the
     last, since v0.176.0, one ``cmdstat_<op>`` line per
     handled op with handler microseconds and, since
     v0.183.0, the lifetime histogram_p50_us /
     histogram_p95_us / histogram_p99_us percentiles,
-    null in the overflow bucket). Node-local,
+    null in the overflow bucket); errorstats
+    (v0.184.0) is one errorstat_<op>_<kind> count per
+    non-ok outcome kind. Node-local,
     like Redis:
     a follower answers for itself (``role:slave``, its own
     commit index) instead of redirecting, so this is how
@@ -14977,7 +14981,7 @@ def main(argv: list[str] | None = None) -> int:
         help="print a Redis-shaped INFO reply about the "
              "--node itself (server, replication, "
              "persistence, keyspace, cluster, "
-             "commandstats sections); "
+             "commandstats, errorstats sections); "
              "node-local, so a follower reports itself "
              "instead of redirecting; name sections to "
              "print only those")

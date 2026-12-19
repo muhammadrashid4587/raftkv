@@ -9488,3 +9488,46 @@ entries left in `log.jsonl` are dropped by their index on reload.
   `failed_calls` commandstats lumps together (client
   errors and not_leader redirects alike) split into the
   kinds an operator can act on separately.
+  Since v0.184.0 that section exists: INFO gains a
+  seventh section, errorstats, one
+  `errorstat_<op>_<kind>:count=N` line per non-ok
+  outcome kind this node has answered, sorted by op
+  then kind. Client errors split into the kinds an
+  operator acts on separately — `wrongtype`, `removed`,
+  `unknown`, `in_progress`, and `client_error` for every
+  other validation or argument error, so free-form
+  messages never become unbounded table keys —
+  apply-time failures keep their reason
+  (`not_an_integer`, `overflow`, `mismatch`,
+  `wrongtype`, ...), and `not_leader` redirects and
+  `timeout`s count under their own names, charged to
+  the node that answered them. It is deliberately wider
+  than commandstats' `failed_calls`, which still counts
+  only `error` replies and exceptions: a redirect or a
+  CAS mismatch is not a failed call, but it is an
+  outcome worth counting separately, and the two
+  figures now say so instead of lumping them. The same
+  per-op counts ride the status RPC's `op_latency`
+  entry as `errors`, LATENCY RESET clears them with
+  the table they live in, a fresh node answers an empty
+  section, and nothing is appended to the log; the CLI
+  needs no new spelling — `info errorstats` prints it.
+  `tests/test_info_errorstats.py` proves it: kind
+  classification for every shape, node-level sorting
+  with status agreeing and redirects counted but not
+  failed, and cluster-level a follower redirect, a
+  malformed INFO, and an incr on a non-integer each
+  landing under their own kind over the wire, through
+  a session and the CLI, RESET emptying the section,
+  logging nothing. The honest limit is the
+  classification: `client_error` is still one bucket
+  for every argument error, because the messages are
+  free-form and inventing a key per message would let
+  client input grow the table. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: surface the errorstats kinds
+  in LATENCY DOCTOR, so its failed-call advice names
+  the dominant kind (redirects vs client errors vs
+  apply-time failures) instead of quoting one lumped
+  share.

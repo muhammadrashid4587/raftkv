@@ -64,7 +64,8 @@ class TestInfoCluster(unittest.TestCase):
             self.assertEqual(
                 list(sections),
                 ["server", "replication", "persistence",
-                 "keyspace", "cluster", "commandstats"], resp)
+                 "keyspace", "cluster", "commandstats",
+                 "errorstats"], resp)
             server = sections["server"]
             self.assertEqual(server["raftkv_version"],
                              __version__, resp)
@@ -172,7 +173,7 @@ class TestInfoCluster(unittest.TestCase):
             for name in ("all", "default"):
                 resp = info_req(addr, sections=[name])
                 self.assertEqual(
-                    len(resp.get("sections") or {}), 6, resp)
+                    len(resp.get("sections") or {}), 7, resp)
             # An unknown section matches nothing: empty reply,
             # still ok, as in Redis.
             resp = info_req(addr, sections=["memory"])
