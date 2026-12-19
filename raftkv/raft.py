@@ -4434,6 +4434,41 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_bigkeys(self, msg: dict) -> dict:
+        """Serve the largest key of each type — redis-cli
+        ``--bigkeys`` (v0.173.0), the scan MEMORY DOCTOR's
+        dominant-key line points at, as one read instead of
+        a client-side SCAN walk. This is a data read, not
+        node-local introspection like INFO: which keys are
+        biggest is a fact about the replicated keyspace, so
+        it rides the same ReadIndex/lease path as
+        ``dbsize`` / ``memory`` — one leadership
+        confirmation and one apply wait, the keyspace
+        measured being the committed one as of the read
+        index it names, exactly as linearizable, a session
+        read carrying the same watermark a get would, and
+        a stale read served from a follower lease. The
+        reply carries ``bigkeys`` (see ``KVStore.bigkeys``
+        for the shape and the per-type size measure) plus
+        the same ``read_index`` / ``read_term`` a single
+        read carries. BIGKEYS takes no arguments; an extra
+        field beyond the read's own session fields is a
+        client error. The scan notes no access on any key
+        it measures. Not a pipeline op: the pipeline
+        carries writes only."""
+        if set(msg) - {"type", "op", "client_id",
+                       "min_commit_index", "session_term",
+                       "stale_ok"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "bigkeys takes no arguments"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(bigkeys=True,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_scan(self, msg: dict) -> dict:
         """Serve one page of the keyspace: the keys from
         ``cursor`` on, at most ``count`` keys examined,
@@ -5142,6 +5177,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_dbsize(msg)
+        if op == "bigkeys":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_bigkeys(msg)
         if op == "scan":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -10777,6 +10817,7 @@ class RaftNode:
                     strlen_key: str | None = None,
                     exists_keys: list[str] | None = None,
                     dbsize: bool = False,
+                    bigkeys: bool = False,
                     keyscan: bool = False,
                     keyscan_cursor: int = 0,
                     keyscan_match: str | None = None,
@@ -10982,7 +11023,13 @@ class RaftNode:
         count instead — how many keys
         the applied state machine holds, Redis DBSIZE — read
         off the applied state machine the same way, so it is
-        exactly as linearizable as a ``get``. ``keyscan``
+        exactly as linearizable as a ``get``. ``bigkeys``
+        serves the largest key of each type instead —
+        redis-cli ``--bigkeys``, in the reply's ``bigkeys``
+        field — measured off the applied state machine the
+        same way, so the keyspace measured is the committed
+        one at the read index the reply names; the scan
+        notes no access on any key. ``keyscan``
         serves one page of the keyspace instead — the keys
         from ``keyscan_cursor`` on, at most ``keyscan_count``
         keys examined, filtered by the glob in
@@ -11536,6 +11583,18 @@ class RaftNode:
                 # above, so the count never includes a key a
                 # get would call missing.
                 return {"dbsize": self.sm.dbsize()}
+            if bigkeys:
+                # The largest key of each type — redis-cli
+                # --bigkeys. Wall-expired keys were purged
+                # above, so no type names a key a get would
+                # call missing. A non-string value is a
+                # client error, from the store's own
+                # validation, carried the same way the
+                # memory queries' are.
+                try:
+                    return {"bigkeys": self.sm.bigkeys()}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
             if keyscan:
                 # One page of the keyspace off the sorted index:
                 # at most keyscan_count keys examined, filtered

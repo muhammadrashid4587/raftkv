@@ -10620,6 +10620,87 @@ class KVStore:
                 + "\n\n".join(f"* {issue}" for issue in issues)
                 + "\n\n" + limit)
 
+    def bigkeys(self) -> dict:
+        """The largest key of each type — redis-cli
+        ``--bigkeys``, as one read instead of a client-side
+        SCAN walk. The reply carries ``keys`` (the keyspace
+        size, ``dbsize``) and ``types``, one entry per Redis
+        type name this store answers for TYPE (``string``,
+        ``hash``, ``list``, ``set``, ``zset``, ``stream``):
+        ``count`` keys of that type, ``biggest`` the name of
+        the largest one (None when the type has no keys),
+        ``size`` that key's size, and ``avg_size`` the mean
+        size across the type (0.0 when empty). Size is
+        redis-cli's measure, the type's own length: a
+        string's character length (STRLEN — so a
+        HyperLogLog, a string blob underneath exactly as
+        TYPE answers, measures its register blob), a hash's
+        field count, a list's element count, a set's and a
+        sorted set's member counts (a geo set is a zset,
+        as TYPE answers, and measures its members), and a
+        stream's entry count. It is a length, not bytes:
+        a hash of three huge fields is "smaller" here than
+        a hash of four tiny ones, which is --bigkeys' own
+        limit — MEMORY USAGE is the byte figure for the
+        key this names. Ties break to the lexicographically
+        smallest key name, so every node at the same index
+        names the same biggest key regardless of insertion
+        order. One pass over the keyspace, decoding each
+        collection blob to count it: O(keyspace), where
+        redis-cli pays a SCAN plus a length call per key —
+        the honest cost, paid server-side in one read
+        instead of over the wire. A non-string value raises
+        TypeError, like ``memory_stats``. Pure read: no log
+        entry, no state change, and no access noted on any
+        key."""
+        types = {name: {"count": 0, "biggest": None,
+                        "size": 0, "total": 0}
+                 for name in ("string", "hash", "list", "set",
+                              "zset", "stream")}
+        for key, value in self._data.items():
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"bigkeys failed: value of {key!r} "
+                    "is not a string")
+            if is_hash(value):
+                name, size = "hash", len(_hash_fields(value))
+            elif is_list(value):
+                name, size = "list", len(_list_items(value))
+            elif is_set(value):
+                name, size = "set", len(_set_members(value))
+            elif is_geo(value):
+                name, size = "zset", len(_geo_members(value))
+            elif is_zset(value):
+                name, size = "zset", len(_zset_members(value))
+            elif is_stream(value):
+                name = "stream"
+                size = len(_stream_data(value)["entries"])
+            else:
+                name, size = "string", len(value)
+            entry = types[name]
+            entry["count"] += 1
+            entry["total"] += size
+            if (entry["biggest"] is None
+                    or size > entry["size"]
+                    or (size == entry["size"]
+                        and key < entry["biggest"])):
+                entry["biggest"] = key
+                entry["size"] = size
+        return {
+            "keys": len(self._data),
+            "types": {
+                name: {
+                    "count": entry["count"],
+                    "biggest": entry["biggest"],
+                    "size": entry["size"],
+                    "avg_size": (entry["total"]
+                                 / entry["count"]
+                                 if entry["count"] else 0.0),
+                }
+                for name, entry in types.items()
+            },
+        }
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

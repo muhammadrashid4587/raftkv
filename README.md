@@ -8946,3 +8946,64 @@ entries left in `log.jsonl` are dropped by their index on reload.
   BIGKEYS, the largest key of each type (the scan
   MEMORY DOCTOR's dominant-key line points at) as a
   linearizable read.
+  Since v0.173.0 the largest key of each type is one
+  read: `bigkeys` (`Session.bigkeys()`,
+  `client.bigkeys(addr)`) answers `bigkeys` — redis-cli
+  `--bigkeys` as a single request instead of a
+  client-side SCAN walk, the scan MEMORY DOCTOR's
+  dominant-key line points at. The reply carries `keys`
+  (the keyspace size) and `types`, one entry per type
+  name TYPE answers (`string`, `hash`, `list`, `set`,
+  `zset`, `stream`): `count` keys of that type,
+  `biggest` the largest one's name (nil when the type
+  has none), `size` that key's size, and `avg_size` the
+  mean size across the type. Size is redis-cli's
+  measure, the type's own length — a string's
+  characters, a hash's fields, a list's elements, a
+  set's and a sorted set's members, a stream's entries
+  — not bytes: a hash of three huge fields is smaller
+  here than a hash of four tiny ones, which is
+  --bigkeys' own limit, and `memory usage` is the byte
+  figure for the key this names. A geo set counts as a
+  zset and a HyperLogLog as a string sized by its
+  register blob, exactly as TYPE answers for both, and
+  ties break to the lexicographically smallest key
+  name, so every node at the same index names the same
+  biggest key. Like DBSIZE and MEMORY it is a data
+  read, not node-local introspection like INFO: which
+  keys are biggest is a fact about the replicated
+  keyspace, so it rides the same ReadIndex/lease path
+  — the keyspace measured is the committed one as of
+  the read index the reply names, a session read
+  carries the same watermark a get would, a follower
+  redirects to the leader, and a stale read is served
+  from a follower lease. BIGKEYS takes no arguments;
+  an extra field is a client error, and the scan notes
+  no access on any key it measures. Not a pipeline op:
+  the pipeline carries writes only.
+  `tests/test_bigkeys.py` proves it: store-level the
+  empty keyspace answering every type empty, the
+  biggest and average per type across all six types,
+  deletion promoting the runner-up, ties breaking to
+  the smallest name, a geo set counting as a zset, an
+  HLL as the biggest string, length beating bytes for
+  hashes, the scan noting no access, and a non-string
+  value raising; and cluster-level the linearizable
+  read with its read index, bad arguments as client
+  errors, a follower redirect agreeing with the
+  leader, a wall-expired biggest key dropping out, a
+  stale scan from a follower lease, and session
+  read-your-writes, module (against a follower),
+  pipeline rejection, and CLI end to end. The honest
+  limit is the cost and the measure: one pass over the
+  whole keyspace decoding every collection blob to
+  count it, O(keyspace) paid server-side in one read
+  where redis-cli pays a SCAN plus a length call per
+  key over the wire, and a length ranking that cannot
+  see bytes. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in
+  this project's purpose, proposed by the next run —
+  candidate: MEMKEYS, the largest key of each type by
+  MEMORY USAGE estimate (redis-cli `--memkeys`), the
+  byte-ranked sibling of BIGKEYS as a linearizable
+  read.
