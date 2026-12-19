@@ -9452,3 +9452,39 @@ entries left in `log.jsonl` are dropped by their index on reload.
   commandstats, so the `cmdstat_<op>` line carries the
   same tail LATEST, DOCTOR, and status now quote instead
   of stopping at calls/total/avg/max/last.
+  Since v0.183.0 the `cmdstat_<op>` line carries them:
+  it ends with `histogram_p50_us` / `histogram_p95_us` /
+  `histogram_p99_us`, the same lifetime bucket-upper-bound
+  figures status and LATENCY LATEST report, so an operator
+  scraping INFO text sees the tail that has left the
+  16-sample window without a second RPC. A percentile in
+  the overflow bucket past 5s reads `null` — the same null
+  status and LATEST answer in JSON, never a fabricated
+  bound past the last one and never 0, which would read as
+  instant — with `max_us` beside it quoting the real worst
+  call. The samples and histogram counts themselves stay
+  on the status RPC, where lists fit; the line carries
+  only the scalars the text form can hold honestly.
+  Node-local and pure-read like the rest of INFO: a
+  follower reports its own handler times, an INFO call is
+  recorded after its reply is built so it first appears
+  in the next INFO, a fresh node answers an empty section,
+  and nothing is appended to the log; the CLI needs no new
+  spelling — `info commandstats` prints the longer line.
+  `tests/test_info_commandstats_histogram.py` proves it:
+  node-level an evicted tail quoted in the line matching
+  status exactly with the text form carrying the line
+  verbatim, and an overflow p99 reading `null` beside the
+  real `max_us`; and cluster-level commandstats over the
+  wire agreeing with status, through a session and the
+  CLI, logging nothing. The honest limit is unchanged
+  bucket resolution: a `histogram_p99_us=50000` line means
+  the lifetime p99 is above 25ms and at most 50ms, and
+  `null` says only past 5s, however far past. The roadmap
+  is exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: an INFO
+  errorstats section over per-op error kinds, so the
+  `failed_calls` commandstats lumps together (client
+  errors and not_leader redirects alike) split into the
+  kinds an operator can act on separately.

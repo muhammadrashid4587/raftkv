@@ -3840,8 +3840,12 @@ class Session:
         commandstats sections over the node's own state.
         Commandstats (v0.176.0) is one ``cmdstat_<op>``
         line per op the node has handled, with call counts
-        and handler microseconds; the recent per-op
-        samples behind it ride the status RPC.
+        and handler microseconds, plus (v0.183.0) the
+        lifetime ``histogram_p50_us`` / ``histogram_p95_us``
+        / ``histogram_p99_us`` bucket-upper-bound
+        percentiles (``null`` in the overflow bucket); the
+        recent per-op samples behind it ride the status
+        RPC.
         Node-local, like Redis: it reports the node this session was opened
         against, follower or leader, and never redirects, so
         open a session per node to compare replicas.
@@ -11243,7 +11247,10 @@ def info(node_addr: tuple[str, int], sections=None,
     reply about itself — server, replication, persistence,
     keyspace, cluster, and commandstats sections (the
     last, since v0.176.0, one ``cmdstat_<op>`` line per
-    handled op with handler microseconds). Node-local,
+    handled op with handler microseconds and, since
+    v0.183.0, the lifetime histogram_p50_us /
+    histogram_p95_us / histogram_p99_us percentiles,
+    null in the overflow bucket). Node-local,
     like Redis:
     a follower answers for itself (``role:slave``, its own
     commit index) instead of redirecting, so this is how

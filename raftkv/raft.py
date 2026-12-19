@@ -1741,6 +1741,44 @@ class RaftNode:
                 return bound
         return None
 
+    @staticmethod
+    def _histogram_percentile_text(value: int | None) -> str:
+        """A histogram percentile for INFO's text form: the
+        bucket upper bound as digits, or ``null`` in the
+        overflow bucket — the same null status and LATENCY
+        LATEST answer in JSON, never a fabricated bound
+        past the last one and never 0, which would read as
+        instant."""
+        return "null" if value is None else str(value)
+
+    @classmethod
+    def _commandstats_line(cls, entry: dict) -> str:
+        """One INFO commandstats ``cmdstat_<op>`` value
+        (v0.176.0, histogram percentiles v0.183.0) from a
+        status-table entry: calls, total/avg/max/last
+        handler microseconds, failed calls, retained
+        sample count, then the lifetime histogram
+        percentiles as bucket upper bounds (``null`` in
+        the overflow bucket). The samples and histogram
+        counts themselves stay on the status RPC, where
+        lists fit; these are the scalars the text form
+        can carry without inventing a shape."""
+        pct = cls._histogram_percentile_text
+        return (
+            f"calls={entry['calls']},"
+            f"total_us={entry['total_us']},"
+            f"avg_us={entry['avg_us']},"
+            f"max_us={entry['max_us']},"
+            f"last_us={entry['last_us']},"
+            f"failed_calls={entry['failed_calls']},"
+            f"samples={len(entry['samples'])},"
+            "histogram_p50_us="
+            f"{pct(entry['histogram_p50_us'])},"
+            "histogram_p95_us="
+            f"{pct(entry['histogram_p95_us'])},"
+            "histogram_p99_us="
+            f"{pct(entry['histogram_p99_us'])}")
+
     def _op_latency_status(self) -> dict:
         """The per-op latency table for the status RPC and
         INFO's commandstats section, sorted by op name with
@@ -4351,7 +4389,15 @@ class RaftNode:
         (v0.176.0) carries one ``cmdstat_<op>`` line per op
         this node has handled — calls, total/avg/max/last
         handler microseconds, failed calls, and how many
-        recent samples status retains; an INFO call is
+        recent samples status retains, plus (v0.183.0)
+        ``histogram_p50_us`` / ``histogram_p95_us`` /
+        ``histogram_p99_us``, the lifetime histogram
+        percentiles status and LATENCY LATEST report, as
+        bucket upper bounds (``null`` in the overflow
+        bucket past the last bound, the same null those
+        replies answer in JSON), so the tail survives in
+        the INFO text an operator already scrapes, past
+        the 16-sample window; an INFO call is
         recorded after its reply is built, so it first
         appears in the next INFO, and a fresh node answers
         an empty section."""
@@ -4490,17 +4536,14 @@ class RaftNode:
                 # One cmdstat_<op> line per handled op,
                 # Redis-shaped; the recent samples behind
                 # samples=N ride the status RPC, where a
-                # list fits. Handler elapsed microseconds,
-                # not CPU (see _op_latency).
+                # list fits, while the lifetime histogram
+                # percentiles (v0.183.0) are scalars and
+                # ride the line itself, null in the
+                # overflow bucket. Handler elapsed
+                # microseconds, not CPU (see _op_latency).
                 "commandstats": {
-                    f"cmdstat_{name}": (
-                        f"calls={entry['calls']},"
-                        f"total_us={entry['total_us']},"
-                        f"avg_us={entry['avg_us']},"
-                        f"max_us={entry['max_us']},"
-                        f"last_us={entry['last_us']},"
-                        f"failed_calls={entry['failed_calls']},"
-                        f"samples={len(entry['samples'])}")
+                    f"cmdstat_{name}":
+                        self._commandstats_line(entry)
                     for name, entry in op_latency.items()
                 },
             }
