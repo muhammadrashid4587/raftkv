@@ -156,8 +156,8 @@ class TestLatencyCluster(unittest.TestCase):
             client_request(addr, {"type": "client", "op": "set",
                                   "key": "a", "value": "1"})
             log_before = len(leader.log)
-            for extra in ({"sub": "DOCTOR"},
-                          {"sub": "GRAPH"},
+            for extra in ({"sub": "GRAPH"},
+                          {"sub": "HISTORY"},
                           {},
                           {"sub": 1},
                           {"sub": "LATEST", "events": ["set"]},

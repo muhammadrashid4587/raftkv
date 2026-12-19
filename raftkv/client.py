@@ -4007,6 +4007,32 @@ class Session:
             msg["events"] = normalized
         return request(self.node_addr, msg, pool=self._pooled)
 
+    def latency_doctor(self) -> dict:
+        """Ask the node this session was opened against for
+        latency advice over its per-op table, Redis LATENCY
+        DOCTOR: the reply carries ``latency_doctor`` — text
+        naming, with the LATEST figures quoted, a slowest
+        recent p50 at or above 10ms, a tail spike (window
+        maximum at or above both 10ms and ten times the
+        p50), a failed-call share worth reporting (at
+        least five failures and a tenth of all calls;
+        failed includes client errors and not_leader
+        redirects), or an ``unknown`` bucket of malformed
+        or invented op names — or a no-issue answer quoting
+        the slowest p50 and the failed share, and an empty
+        table examined honestly. Node-local, like
+        ``latency_latest``: a follower diagnoses its own
+        handler times and never redirects. The call itself
+        is recorded after its reply, so a fresh node
+        examines an empty table. Nothing is appended, no
+        request id is spent, and the watermarks do not
+        move. Not a pipeline op: the pipeline carries
+        writes only."""
+        return request(self.node_addr,
+                       {"type": "client", "op": "latency",
+                        "sub": "DOCTOR"},
+                       pool=self._pooled)
+
     def bgsave(self) -> dict:
         """Ask the node this session was opened against to
         snapshot its applied state in the background, Redis
@@ -11288,6 +11314,25 @@ def latency_reset(node_addr: tuple[str, int], events=None,
     return request(node_addr, msg, timeout=timeout)
 
 
+def latency_doctor(node_addr: tuple[str, int],
+                   timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for latency advice
+    over its per-op table, Redis LATENCY DOCTOR: the reply
+    carries ``latency_doctor`` — text naming, with the
+    LATEST figures quoted, a slow recent p50, a tail
+    spike, a failed-call share worth reporting, or an
+    ``unknown`` op bucket, or a no-issue answer quoting
+    the slowest p50 and the failed share. Node-local, like
+    ``latency_latest``: a follower diagnoses its own
+    handler times instead of redirecting. The call itself
+    is recorded after its reply, so a fresh node examines
+    an empty table."""
+    return request(node_addr,
+                   {"type": "client", "op": "latency",
+                    "sub": "DOCTOR"},
+                   timeout=timeout)
+
+
 def bgsave(node_addr: tuple[str, int],
            timeout: float = 12.0) -> dict:
     """Ask the node at ``node_addr`` to snapshot its applied
@@ -14837,10 +14882,13 @@ def main(argv: list[str] | None = None) -> int:
              "retained recent samples), or with reset clear "
              "it, Redis LATENCY RESET, printing how many op "
              "entries were cleared (name ops to clear only "
-             "those); node-local, so a follower reports its "
+             "those), or with doctor print advice over the "
+             "table, Redis LATENCY DOCTOR (slow recent p50, "
+             "tail spike, failed-call share, unknown ops); "
+             "node-local, so a follower reports its "
              "own handler times instead of redirecting")
     p_latency.add_argument("sub",
-                           choices=("latest", "reset"),
+                           choices=("latest", "reset", "doctor"),
                            help="which latency query to print")
     p_latency.add_argument("events", nargs="*",
                            help="op names to clear (reset "
@@ -16120,7 +16168,8 @@ def main(argv: list[str] | None = None) -> int:
         msg["sub"] = args.sub.upper()
         if args.events:
             if args.sub != "reset":
-                parser.error("latency latest takes no events")
+                parser.error(
+                    f"latency {args.sub} takes no events")
             msg["events"] = args.events
     elif op in ("ping", "echo"):
         if args.message is not None:
@@ -16984,6 +17033,8 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "latency":
             if args.sub == "reset":
                 print(resp.get("latency_reset"))
+            elif args.sub == "doctor":
+                print(resp.get("latency_doctor"))
             else:
                 print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":

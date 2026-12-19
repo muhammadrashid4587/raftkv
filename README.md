@@ -9225,3 +9225,52 @@ entries left in `log.jsonl` are dropped by their index on reload.
   failed-call share, ops whose window maximum dwarfs
   their p50), the MEMORY DOCTOR analogue for handler
   time.
+  Since v0.178.0 that DOCTOR exists: `latency` with
+  subcommand DOCTOR replies `latency_doctor`, advice text
+  derived from the same figures LATEST reports, each claim
+  quoted so it is checkable against a LATEST reply — a
+  slowest recent p50 at or above 10ms (named with its
+  window size and lifetime avg/max, with the honest caveat
+  that a write's handler time includes its commit wait and
+  a blocking op's its block, and the advice to compare
+  replicas), a tail spike whose window maximum is at or
+  above both 10ms and ten times its p50 over at least four
+  samples, a failed-call share worth reporting (at least
+  five failures and at least a tenth of all calls, naming
+  the op with the most failures and noting failed includes
+  client errors and not_leader redirects, so clients
+  landing on followers are checked before the node is), and
+  an `unknown` bucket of malformed or invented op names.
+  With none of those it says no latency issue was found and
+  quotes the slowest p50 and the failed share; an empty
+  table says there are no samples to examine. Every reply
+  closes by naming the limit — handler elapsed time on this
+  node only, not CPU, over at most 16 samples whose p95/p99
+  are the window maximum, and no event history kept, so
+  Redis's fork/fsync event diagnosis is not invented and
+  GRAPH / HISTORY stay un-offered. Node-local like LATEST:
+  a follower diagnoses its own handler times and never
+  redirects, a DOCTOR on a fresh node examines an empty
+  table (the call is recorded after its reply), events
+  with DOCTOR or an extra field is a client error that
+  clears nothing, and nothing is appended to the log; not
+  a pipeline op. `tests/test_latency_doctor.py` proves it:
+  node-level the empty and healthy answers quoting the
+  LATEST figures with the table untouched, all four issues
+  with their quoted figures, and the thresholds not firing
+  below their floors (p50 just under 10ms, a spike over too
+  few samples, four failures, five failures under a tenth
+  of calls); and cluster-level the fresh follower's empty
+  examination, a seeded leader diagnosed over the wire, bad
+  arguments clearing and logging nothing, the follower's
+  table unaffected, and session, module (against a
+  follower), CLI (doctor with events a CLI error), and
+  pipeline rejection. The honest limit stays the window
+  and the missing history: the advice is only as deep as
+  16 recent samples per op, with no timestamps to say when
+  a spike happened. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run — candidate:
+  LATENCY HISTORY over a small retained ring of timestamped
+  slow samples (only calls at or above a threshold, capped),
+  the event history DOCTOR currently has to disclaim.

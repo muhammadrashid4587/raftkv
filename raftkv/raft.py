@@ -370,6 +370,19 @@ OP_LATENCY_SAMPLES = 16
 # headroom for real ops while a client inventing op names
 # cannot grow the table without limit.
 OP_LATENCY_MAX_OPS = 256
+# LATENCY DOCTOR thresholds (v0.178.0): a recent p50 at or
+# above 10ms is slow for a handler whose ordinary work is
+# in-memory (a write's commit wait and a blocking op's block
+# are the honest exceptions the advice names); a window
+# maximum at or above both 10ms and ten times the p50 is a
+# tail spike rather than a uniformly slow op; and failed
+# calls are worth reporting only once there are at least
+# five of them and they are at least a tenth of all calls,
+# so one malformed request cannot raise a diagnosis.
+LATENCY_DOCTOR_SLOW_US = 10_000
+LATENCY_DOCTOR_TAIL_RATIO = 10
+LATENCY_DOCTOR_MIN_FAILED = 5
+LATENCY_DOCTOR_FAILED_SHARE = 0.10
 
 
 def _dedup_key(command: dict) -> tuple[str, str] | None:
@@ -1683,6 +1696,155 @@ class RaftNode:
                            if ordered else 0),
             }
         return latest
+
+    def _op_latency_doctor(self) -> str:
+        """Advice derived from the per-op latency table —
+        Redis LATENCY DOCTOR (v0.178.0), the subset this
+        table can answer honestly. Redis's doctor diagnoses
+        latency events (fork, AOF fsync, slow commands) from
+        its event history; no event history is kept here, so
+        none of that is invented. What the LATEST figures do
+        support, quoted so every claim is checkable against
+        a LATEST reply at the same moment: the slowest
+        recent p50 (at or above LATENCY_DOCTOR_SLOW_US the
+        op is named with its window size and lifetime
+        avg/max), a tail spike (a window maximum — p99 over
+        at most 16 samples — at or above both that floor
+        and LATENCY_DOCTOR_TAIL_RATIO times the p50, over
+        at least four samples so one call is not a tail),
+        the failed-call share (at least
+        LATENCY_DOCTOR_MIN_FAILED failures and at least
+        LATENCY_DOCTOR_FAILED_SHARE of all calls, naming
+        the op with the most failures; errors include
+        client errors and not_leader redirects, so the
+        advice points at clients landing on followers or
+        sending malformed requests before it points at the
+        node), and an ``unknown`` bucket (malformed or
+        invented op names folded there, v0.176.0). With
+        none of those, the reply says no issue was found
+        and quotes the slowest p50 and the failed share;
+        an empty table says there is nothing to examine.
+        Every reply closes by naming the limit: handler
+        elapsed time on this node only, a write's including
+        its commit wait and a blocking op's its block, over
+        a 16-sample window whose p95/p99 are its maximum,
+        not a lifetime tail. Lock held. Pure read of the
+        table: nothing is recorded or cleared here (the
+        DOCTOR call itself is recorded after its reply,
+        like LATEST)."""
+        latest = self._op_latency_latest()
+        limit = ("These are handler elapsed times on this "
+                 "node only — a write's includes its "
+                 "commit wait and a blocking op's its "
+                 "block, so they are not CPU time — over "
+                 "at most 16 retained samples per op, so "
+                 "p95/p99 are the window maximum, not a "
+                 "lifetime tail, and no event history is "
+                 "kept to diagnose fork or fsync events "
+                 "from.")
+        if not latest:
+            return ("Sam, I can't find any latency issue "
+                    "in your instance. No op has been "
+                    "handled on this node yet (or LATENCY "
+                    "RESET just cleared the table), so "
+                    "there are no samples to examine. "
+                    + limit)
+        total_calls = sum(e["calls"] for e in latest.values())
+        total_failed = sum(e["failed_calls"]
+                           for e in latest.values())
+        failed_share = (total_failed / total_calls
+                        if total_calls else 0.0)
+        # Slowest recent median; ties break to the smallest
+        # op name so the advice is deterministic.
+        slow_name, slow = min(
+            latest.items(),
+            key=lambda kv: (-kv[1]["p50_us"], kv[0]))
+        issues = []
+        if slow["p50_us"] >= LATENCY_DOCTOR_SLOW_US:
+            issues.append(
+                f"Slow recent median: {slow_name!r} has a "
+                f"p50 of {slow['p50_us']} us over "
+                f"{slow['samples']} retained sample(s) "
+                f"(lifetime avg {slow['avg_us']} us, max "
+                f"{slow['max_us']} us, {slow['calls']} "
+                "call(s)). Before treating it as slow "
+                "work, check what the op waits on: a "
+                "write's handler time includes its "
+                "group-commit window and commit wait and "
+                "a blocking op's includes its block. "
+                "Compare the same op in LATENCY LATEST "
+                "on the other replicas — slow on one "
+                "node only points at that node, slow "
+                "everywhere at the workload.")
+        # Worst tail spike by window-maximum/p50 ratio.
+        tail = None
+        for name, entry in latest.items():
+            if (entry["samples"] >= 4
+                    and entry["p50_us"] > 0
+                    and entry["p99_us"]
+                    >= LATENCY_DOCTOR_SLOW_US
+                    and entry["p99_us"] >= (
+                        LATENCY_DOCTOR_TAIL_RATIO
+                        * entry["p50_us"])):
+                ratio = entry["p99_us"] / entry["p50_us"]
+                if tail is None or ratio > tail[0]:
+                    tail = (ratio, name, entry)
+        if tail is not None:
+            ratio, name, entry = tail
+            issues.append(
+                f"Tail spike: {name!r} reached "
+                f"{entry['p99_us']} us in its retained "
+                f"window, {ratio:.1f}x its p50 of "
+                f"{entry['p50_us']} us over "
+                f"{entry['samples']} sample(s), so the "
+                "op is usually fast and occasionally "
+                "stalls rather than uniformly slow. "
+                "LATENCY RESET that op and watch whether "
+                "the spike returns with load, a snapshot, "
+                "or a leader change before blaming the "
+                "op itself.")
+        if (total_failed >= LATENCY_DOCTOR_MIN_FAILED
+                and failed_share
+                >= LATENCY_DOCTOR_FAILED_SHARE):
+            worst_name, worst = min(
+                latest.items(),
+                key=lambda kv: (-kv[1]["failed_calls"],
+                                kv[0]))
+            issues.append(
+                f"Failed calls: {total_failed} of "
+                f"{total_calls} call(s) on this node "
+                f"failed ({failed_share:.1%}), most of "
+                f"them {worst_name!r} "
+                f"({worst['failed_calls']} of "
+                f"{worst['calls']}). Failed includes "
+                "client errors and not_leader redirects, "
+                "so check for clients landing on a "
+                "follower or sending malformed requests "
+                "before treating this as the node "
+                "failing work it accepted.")
+        if "unknown" in latest:
+            unknown = latest["unknown"]
+            issues.append(
+                f"Unknown ops: {unknown['calls']} call(s) "
+                "arrived with a malformed or invented op "
+                "name and folded into the 'unknown' "
+                "bucket. Some client is sending ops this "
+                "node does not dispatch; INFO "
+                "commandstats shows the bucket's shape.")
+        if not issues:
+            return ("Sam, I can't find any latency issue "
+                    "in your instance. The slowest recent "
+                    f"p50 is {slow_name!r} at "
+                    f"{slow['p50_us']} us across "
+                    f"{len(latest)} op(s) and "
+                    f"{total_calls} call(s), and failed "
+                    f"calls are {total_failed} of "
+                    f"{total_calls} ({failed_share:.1%}). "
+                    + limit)
+        return ("Sam, I have a few issues to report:\n\n"
+                + "\n\n".join(f"* {issue}"
+                              for issue in issues)
+                + "\n\n" + limit)
 
     def _init_peer_state(self, peer: str, next_index: int) -> None:
         """(Re)initialize all per-peer leader state for ``peer``. Lock
@@ -4185,10 +4347,10 @@ class RaftNode:
                     "removed": self._is_removed()}
 
     def _on_latency(self, msg: dict) -> dict:
-        """Serve LATENCY (v0.177.0): Redis's latency
-        introspection over this node's per-op samples
-        (v0.176.0), the two subcommands this table can answer
-        honestly. LATEST replies ``latency_latest`` — per op
+        """Serve LATENCY (v0.177.0, DOCTOR v0.178.0):
+        Redis's latency introspection over this node's
+        per-op samples (v0.176.0), the subcommands this
+        table can answer honestly. LATEST replies ``latency_latest`` — per op
         handled here, sorted by name, the lifetime calls /
         failed_calls / avg_us / max_us / last_us INFO
         commandstats reports plus p50/p95/p99 handler
@@ -4201,7 +4363,13 @@ class RaftNode:
         case-insensitively, duplicates counting once, an
         unknown name resetting nothing) — and replies
         ``latency_reset``, how many op entries were cleared,
-        as Redis counts reset events. Node-local by design,
+        as Redis counts reset events. DOCTOR replies
+        ``latency_doctor``, advice text derived from the
+        same figures (see _op_latency_doctor): slowest
+        recent p50, tail spike, failed-call share, and an
+        unknown-op bucket, each quoted against LATEST, or
+        a no-issue answer quoting the slowest p50 and the
+        failed share. Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node
         answers, because the samples are that node's own
@@ -4210,9 +4378,10 @@ class RaftNode:
         its reply is built, so LATEST on a fresh node answers
         empty and first shows itself in the next LATEST, and
         a RESET leaves exactly the reset's own ``latency``
-        entry behind. Another subcommand (DOCTOR / GRAPH /
+        entry behind, and a DOCTOR on a fresh node examines
+        an empty table. Another subcommand (GRAPH /
         HISTORY are not offered — no event history is kept
-        to graph or diagnose), events with LATEST, a
+        to graph), events with LATEST or DOCTOR, a
         non-list or non-string events field, or an extra
         field is a client error and clears nothing. Nothing
         is appended to the log and no leadership is
@@ -4224,10 +4393,10 @@ class RaftNode:
                              "its arguments only"}
         sub = msg.get("sub")
         if (not isinstance(sub, str)
-                or sub.upper() not in ("LATEST", "RESET")):
+                or sub.upper() not in ("LATEST", "RESET", "DOCTOR")):
             return {"type": "client_response", "status": "error",
                     "error": "latency subcommand must be "
-                             "LATEST or RESET"}
+                             "LATEST, RESET, or DOCTOR"}
         events = msg.get("events")
         if events is not None and (
                 not isinstance(events, list)
@@ -4235,9 +4404,11 @@ class RaftNode:
             return {"type": "client_response", "status": "error",
                     "error": "latency events must be a list of "
                              "op names"}
-        if sub.upper() == "LATEST" and events:
+        if sub.upper() in ("LATEST", "DOCTOR") and events:
             return {"type": "client_response", "status": "error",
-                    "error": "latency latest takes no events"}
+                    "error": "latency "
+                             + sub.lower()
+                             + " takes no events"}
         with self.lock:
             reply = {"type": "client_response", "status": "ok",
                      "node_id": self.id,
@@ -4248,6 +4419,9 @@ class RaftNode:
             if sub.upper() == "LATEST":
                 reply["latency_latest"] = \
                     self._op_latency_latest()
+            elif sub.upper() == "DOCTOR":
+                reply["latency_doctor"] = \
+                    self._op_latency_doctor()
             elif events:
                 cleared = 0
                 for name in {e.lower() for e in events}:
