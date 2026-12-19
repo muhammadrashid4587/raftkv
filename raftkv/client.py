@@ -1093,6 +1093,113 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def scan(self, cursor: int = 0, match: str | None = None,
+             count: int = 10, key_type: str | None = None) -> dict:
+        """Ask for one page of the keyspace, Redis SCAN: the
+        keys from ``cursor`` on — at most ``count`` keys
+        examined (a hint, like Redis's COUNT), filtered by the
+        glob in ``match`` and the type name in ``key_type``
+        (``string``, ``hash``, ``list``, ``set``, ``zset``, or
+        ``stream`` — Redis's TYPE, riding as ``key_type``
+        because ``type`` names the frame kind) when given —
+        and the next ``cursor`` to pass back, 0 when the scan
+        is done. Start at cursor 0 and keep going until a
+        reply answers cursor 0; a selective filter can answer
+        an empty page with a cursor still to go. A bad cursor,
+        match, count, or key_type never goes on the wire and
+        returns the server's error shape instead. It rides the
+        same ReadIndex path as ``get`` / ``dbsize``, so it
+        carries the same session watermark and advances the
+        read watermark from the reply's ``read_index`` exactly
+        the same way: a page after your own write can name the
+        key that write created, and a later read never goes
+        backwards past it. Each page is linearizable on its
+        own; the walk as a whole is not a snapshot."""
+        if not isinstance(cursor, int) or isinstance(cursor, bool) \
+                or cursor < 0:
+            return {"type": "client_response", "status": "error",
+                    "error": "scan cursor must be a "
+                             "non-negative integer"}
+        if match is not None and not isinstance(match, str):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan match must be a string"}
+        if not isinstance(count, int) or isinstance(count, bool) \
+                or count < 1 or count > 1000:
+            return {"type": "client_response", "status": "error",
+                    "error": "scan count must be an integer "
+                             "between 1 and 1000"}
+        if key_type is not None and key_type not in (
+                "string", "hash", "list", "set", "zset", "stream"):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan key_type must be one of "
+                             "string, hash, list, set, zset, "
+                             "stream"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "scan",
+                     "cursor": cursor, "count": count,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if match is not None:
+            msg["match"] = match
+        if key_type is not None:
+            msg["key_type"] = key_type
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
+    def scan_all(self, match: str | None = None, count: int = 10,
+                 key_type: str | None = None) -> dict:
+        """Read every matching key by paging through the
+        ``scan`` RPC: each page examines at most ``count``
+        keys, then resumes from the page's ``cursor`` until a
+        page answers cursor 0. The reply is one merged
+        ``scan`` response — every matching key in sorted
+        order, ``cursor`` 0 — plus ``pages``, how many RPCs
+        the walk took, and the ``read_index`` / ``read_term``
+        of the last page. Each page is linearizable on its
+        own, but the walk as a whole is not a snapshot: a key
+        written or deleted mid-walk can be missed or appear
+        once the cursor has passed it. An error on any page
+        stops the walk and returns that error response instead
+        of a partial list."""
+        all_keys: list[str] = []
+        cursor = 0
+        pages = 0
+        last_resp: dict = {}
+        while True:
+            resp = self.scan(cursor=cursor, match=match,
+                             count=count, key_type=key_type)
+            if resp.get("status") != "ok":
+                return resp
+            pages += 1
+            all_keys.extend(resp.get("keys") or [])
+            last_resp = resp
+            cursor = resp.get("cursor")
+            if cursor == 0:
+                break
+            if not isinstance(cursor, int):
+                # A page that ends the scan any other way cannot
+                # be resumed — treat it as a server bug, not a
+                # partial answer.
+                return {"type": "client_response", "status": "error",
+                        "error": "scan page returned a "
+                                 "non-integer cursor"}
+        last_resp = dict(last_resp)
+        last_resp["keys"] = all_keys
+        last_resp["pages"] = pages
+        return last_resp
+
     def touch(self, keys: list[str]) -> dict:
         """Touch ``keys``: the reply carries ``touch`` — how
         many of them exist, a key named twice counting twice
@@ -8399,6 +8506,95 @@ def dbsize(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def scan(node_addr: tuple[str, int], cursor: int = 0,
+         match: str | None = None, count: int = 10,
+         key_type: str | None = None,
+         timeout: float = 12.0) -> dict:
+    """Ask for one page of the keyspace, following leader
+    redirects like ``request`` — Redis SCAN.
+
+    One request serves the page through the leader's
+    ReadIndex path, so it reflects the committed state as of
+    one read index, exactly as linearizable as a ``get``:
+    the keys from ``cursor`` on, at most ``count`` keys
+    examined, filtered by the glob in ``match`` and the type
+    name in ``key_type`` (Redis's TYPE) when given. The
+    reply is the plain scan response (``status`` ``ok`` with
+    ``cursor`` — 0 when the scan is done — and ``keys``,
+    plus the ``read_index`` / ``read_term`` the page was
+    measured at). A bad cursor, match, count, or key_type
+    never goes on the wire and returns the server's error
+    shape instead."""
+    if not isinstance(cursor, int) or isinstance(cursor, bool) \
+            or cursor < 0:
+        return {"type": "client_response", "status": "error",
+                "error": "scan cursor must be a "
+                         "non-negative integer"}
+    if match is not None and not isinstance(match, str):
+        return {"type": "client_response", "status": "error",
+                "error": "scan match must be a string"}
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or count < 1 or count > 1000:
+        return {"type": "client_response", "status": "error",
+                "error": "scan count must be an integer "
+                         "between 1 and 1000"}
+    if key_type is not None and key_type not in (
+            "string", "hash", "list", "set", "zset", "stream"):
+        return {"type": "client_response", "status": "error",
+                "error": "scan key_type must be one of "
+                         "string, hash, list, set, zset, "
+                         "stream"}
+    msg: dict = {"type": "client", "op": "scan",
+                 "cursor": cursor, "count": count}
+    if match is not None:
+        msg["match"] = match
+    if key_type is not None:
+        msg["key_type"] = key_type
+    return request(node_addr, msg, timeout=timeout)
+
+
+def scan_all(node_addr: tuple[str, int],
+             match: str | None = None, count: int = 10,
+             key_type: str | None = None,
+             timeout: float = 12.0) -> dict:
+    """Read every matching key by paging through the ``scan``
+    RPC, following leader redirects like ``request``: each
+    page examines at most ``count`` keys, then resumes from
+    the page's ``cursor`` until a page answers cursor 0.
+    The reply is one merged ``scan`` response — every
+    matching key in sorted order, ``cursor`` 0 — plus
+    ``pages``, how many RPCs the walk took. Each page is
+    linearizable on its own, but the walk as a whole is not
+    a snapshot: a key written or deleted mid-walk can be
+    missed or appear once the cursor has passed it. An
+    error on any page stops the walk and returns that error
+    response instead of a partial list."""
+    all_keys: list[str] = []
+    cursor = 0
+    pages = 0
+    last_resp: dict = {}
+    while True:
+        resp = scan(node_addr, cursor=cursor, match=match,
+                    count=count, key_type=key_type,
+                    timeout=timeout)
+        if resp.get("status") != "ok":
+            return resp
+        pages += 1
+        all_keys.extend(resp.get("keys") or [])
+        last_resp = resp
+        cursor = resp.get("cursor")
+        if cursor == 0:
+            break
+        if not isinstance(cursor, int):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan page returned a "
+                             "non-integer cursor"}
+    last_resp = dict(last_resp)
+    last_resp["keys"] = all_keys
+    last_resp["pages"] = pages
+    return last_resp
+
+
 def flushdb(node_addr: tuple[str, int],
             timeout: float = 12.0) -> dict:
     """Remove every key in the store, following leader
@@ -12766,6 +12962,28 @@ def main(argv: list[str] | None = None) -> int:
              "DBSIZE; a linearizable read like exists, so a "
              "follower redirects to the leader instead of "
              "reporting its own possibly-lagging count")
+    p_scan = sub.add_parser(
+        "scan",
+        help="print one page of the keyspace as JSON "
+             "({\"cursor\": next, \"keys\": [...]}), Redis SCAN: "
+             "start at cursor 0 and pass each reply's cursor "
+             "back until it answers 0; a linearizable read "
+             "like dbsize, so a follower redirects to the "
+             "leader")
+    p_scan.add_argument("cursor", type=int,
+                        help="offset into the sorted keyspace to "
+                             "resume from (0 starts the scan)")
+    p_scan.add_argument("--match",
+                        help="glob pattern to filter key names "
+                             "(*, ?, [abc])")
+    p_scan.add_argument("--count", type=int, default=10,
+                        help="keys examined per page "
+                             "(default 10, at most 1000)")
+    p_scan.add_argument("--type", dest="key_type", default=None,
+                        choices=["string", "hash", "list", "set",
+                                 "zset", "stream"],
+                        help="only keys of this type, Redis's "
+                             "TYPE filter")
     p_flushdb = sub.add_parser(
         "flushdb",
         help="remove every key in the store and print how "
@@ -15112,6 +15330,13 @@ def main(argv: list[str] | None = None) -> int:
     elif op in ("ping", "echo"):
         if args.message is not None:
             msg["message"] = args.message
+    elif op == "scan":
+        msg["cursor"] = args.cursor
+        if args.match is not None:
+            msg["match"] = args.match
+        msg["count"] = args.count
+        if args.key_type is not None:
+            msg["key_type"] = args.key_type
     elif op == "keys":
         msg["prefix"] = args.prefix
         msg["limit"] = args.limit
@@ -15750,6 +15975,9 @@ def main(argv: list[str] | None = None) -> int:
             print(resp.get("exists"))
         elif op == "dbsize":
             print(resp.get("dbsize"))
+        elif op == "scan":
+            print(json.dumps({"cursor": resp.get("cursor"),
+                              "keys": resp.get("keys")}))
         elif op == "flushdb":
             print(resp.get("flushdb"))
         elif op == "touch":

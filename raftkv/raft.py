@@ -273,6 +273,11 @@ STREAM_ID_MAX = 2 ** 64 - 1
 # the reply carried, like a keys client paging past the limit.
 HSCAN_DEFAULT_COUNT = 10
 HSCAN_MAX_COUNT = 1000
+# Same default and cap for one ``scan`` call over the keyspace
+# (v0.166.0): COUNT is a hint for keys examined, matching or
+# not, and the cap bounds one reply the same way.
+SCAN_DEFAULT_COUNT = 10
+SCAN_MAX_COUNT = 1000
 # Leader lease for reads (Raft dissertation §6.4): how long a majority
 # ack stays fresh. Must be shorter than ELECTION_TIMEOUT_MIN (150ms):
 # a follower that acked at time T heard from the leader no later than
@@ -4399,6 +4404,82 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_scan(self, msg: dict) -> dict:
+        """Serve one page of the keyspace: the keys from
+        ``cursor`` on, at most ``count`` keys examined,
+        filtered by the glob in ``match`` and the type name in
+        ``key_type`` when given, plus the next cursor (0 when
+        the scan is done) — Redis SCAN (v0.166.0). This is a
+        data read, not a replicated write and not node-local
+        introspection: it rides the same ReadIndex/lease path
+        as ``dbsize`` / ``keys`` — one leadership confirmation
+        and one apply wait, the page reflecting the committed
+        state as of the read index it names, exactly as
+        linearizable, a session read carrying the same
+        watermark a get would, and a stale read served from a
+        follower lease. The cursor is an offset into the
+        sorted key index, like hscan's into the sorted field
+        list: 0 starts the scan and a reply's cursor of 0 ends
+        it; each page is linearizable on its own, but the walk
+        as a whole is not a snapshot — a key written or
+        deleted between pages can be missed, or appear in a
+        later page if it sorts ahead of the cursor. The type
+        filter rides in ``key_type``, not ``type``: ``type``
+        names the frame kind. The cursor must be a
+        non-negative integer (a bool is not one), the match a
+        string glob, the count an integer from 1 to
+        SCAN_MAX_COUNT (default SCAN_DEFAULT_COUNT), and the
+        type one of the names TYPE answers — all validated
+        here, before anything is served, and an extra field
+        beyond the scan's own and the read's session fields
+        is a client error (SCAN names no key; that is hscan).
+        Not a pipeline op: the pipeline carries writes only.
+        """
+        if set(msg) - {"type", "op", "cursor", "match", "count",
+                       "key_type", "client_id",
+                       "min_commit_index", "session_term",
+                       "stale_ok"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "scan takes cursor, match, count, "
+                             "and key_type only"}
+        cursor = msg.get("cursor", 0)
+        if (not isinstance(cursor, int)
+                or isinstance(cursor, bool) or cursor < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan cursor must be a "
+                             "non-negative integer"}
+        match = msg.get("match")
+        if match is not None and not isinstance(match, str):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan match must be a string"}
+        count = msg.get("count")
+        if count is None:
+            count = SCAN_DEFAULT_COUNT
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 1 or count > SCAN_MAX_COUNT):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan count must be an integer "
+                             f"between 1 and {SCAN_MAX_COUNT}"}
+        key_type = msg.get("key_type")
+        if key_type is not None and key_type not in (
+                "string", "hash", "list", "set", "zset",
+                "stream"):
+            return {"type": "client_response", "status": "error",
+                    "error": "scan key_type must be one of "
+                             "string, hash, list, set, zset, "
+                             "stream"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(keyscan=True,
+                                keyscan_cursor=cursor,
+                                keyscan_match=match,
+                                keyscan_count=count,
+                                keyscan_type=key_type,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_flushdb(self, msg: dict) -> dict:
         """Serve a keyspace clear: remove every key as one
         replicated log entry — Redis FLUSHDB (v0.165.0). This
@@ -4821,6 +4902,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_dbsize(msg)
+        if op == "scan":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_scan(msg)
         if op == "flushdb":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -10431,6 +10517,11 @@ class RaftNode:
                     strlen_key: str | None = None,
                     exists_keys: list[str] | None = None,
                     dbsize: bool = False,
+                    keyscan: bool = False,
+                    keyscan_cursor: int = 0,
+                    keyscan_match: str | None = None,
+                    keyscan_count: int = 10,
+                    keyscan_type: str | None = None,
                     touch_keys: list[str] | None = None,
                     type_key: str | None = None,
                     object_key: str | None = None,
@@ -10626,7 +10717,16 @@ class RaftNode:
         count instead — how many keys
         the applied state machine holds, Redis DBSIZE — read
         off the applied state machine the same way, so it is
-        exactly as linearizable as a ``get``.
+        exactly as linearizable as a ``get``. ``keyscan``
+        serves one page of the keyspace instead — the keys
+        from ``keyscan_cursor`` on, at most ``keyscan_count``
+        keys examined, filtered by the glob in
+        ``keyscan_match`` and the type name in
+        ``keyscan_type`` when given, plus the next cursor, 0
+        when the scan is done, Redis SCAN — read off the
+        applied state machine the same way, so it is exactly
+        as linearizable as a ``get``; enumerating the keyspace
+        notes no access on any key in it.
         ``touch_keys`` serves a touch count instead — how
         many of those keys exist, a key named twice counting
         twice, Redis TOUCH — read off the applied state
@@ -11138,6 +11238,16 @@ class RaftNode:
                 # above, so the count never includes a key a
                 # get would call missing.
                 return {"dbsize": self.sm.dbsize()}
+            if keyscan:
+                # One page of the keyspace off the sorted index:
+                # at most keyscan_count keys examined, filtered
+                # by match glob and key_type — Redis SCAN.
+                # Wall-expired keys were purged above, so no
+                # page names a key a get would call missing.
+                next_cursor, page = self.sm.scan(
+                    keyscan_cursor, keyscan_match, keyscan_count,
+                    keyscan_type)
+                return {"cursor": next_cursor, "keys": page}
             if scan_prefix is not None:
                 # One page off the state machine's sorted index:
                 # bisect to the cursor, then walk at most the page

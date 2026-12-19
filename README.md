@@ -8568,3 +8568,58 @@ entries left in `log.jsonl` are dropped by their index on reload.
   project's purpose, proposed by the next run —
   candidate: SCAN, a cursor walk over the sorted
   keyspace.
+  Since v0.166.0 SCAN is here: `scan`
+  (`Session.scan()` / `Session.scan_all()`,
+  `client.scan(addr)` / `client.scan_all(addr)`,
+  `scan <cursor> [--match GLOB] [--count N] [--type TYPE]`
+  on the CLI) is Redis's cursor walk over the keyspace —
+  the keys from the cursor on, at most `count` keys
+  examined per page (a hint, like Redis's COUNT, default
+  10, at most 1000), filtered by the `match` glob and the
+  type name (Redis's TYPE, riding as `key_type` because
+  `type` names the frame kind; a geo set counts as `zset`
+  and a HyperLogLog as `string`, exactly as TYPE answers)
+  when given, plus the next cursor, 0 when the scan is
+  done. The cursor is an offset into the sorted key index,
+  like hscan's into the sorted field list, so the pages
+  together rebuild the keyspace in sorted order and a page
+  costs O(count) examined keys off the index, never a sort
+  of the whole keyspace — and a selective MATCH or TYPE can
+  answer an empty page with a cursor still to go, since
+  count is keys examined, matching or not. It is a data
+  read, not a replicated write and not node-local
+  introspection: it rides the same ReadIndex/lease path as
+  `dbsize` and `keys` — one leadership confirmation and
+  one apply wait, each page reflecting the committed state
+  as of the `read_index` / `read_term` the reply names,
+  exactly as linearizable, a session page carrying the
+  same watermark a get would, and a stale page served from
+  a follower lease; a plain page asked of a follower
+  redirects to the leader. Wall-expired keys are purged
+  before a page is read, like every read, so no page names
+  a key a `get` would call missing, and enumerating the
+  keyspace notes no access on any key in it. A bad cursor,
+  match, count, or type is a client error, and so is an
+  extra field — SCAN names no key, that is hscan. Nothing
+  is appended, and it is not a pipeline op, since the
+  pipeline carries writes only. `tests/test_scan.py`
+  proves it: pages rebuilding the sorted keyspace at the
+  store level with match and type filters examining count
+  keys (empty page, cursor to go), bad-argument errors,
+  and no access noted, the cluster walk through writes
+  with argument errors, the follower redirect, a
+  wall-expired key dropping out of the walk, a stale page
+  served from a follower lease, and session (read your
+  writes, `scan_all` paging), module (against a follower),
+  pipeline rejection, and CLI end to end. The honest limit
+  is the walk itself: each page is linearizable, but the
+  scan as a whole is not a snapshot — a key written or
+  deleted between pages can be missed, or appear in a
+  later page if it sorts ahead of the cursor, and the
+  offset cursor means a burst of inserts ahead of it
+  shifts what later pages examine, where the `keys`
+  resume key does not. The roadmap is exhausted again, so
+  the next real thing is a new roadmap item grounded in
+  this project's purpose, proposed by the next run —
+  candidate: RANDOMKEY, one key picked from the keyspace
+  as a linearizable read.

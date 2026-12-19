@@ -9887,6 +9887,78 @@ class KVStore:
         never includes a key a ``get`` would call missing."""
         return len(self._data)
 
+    def scan(self, cursor: int = 0, match: str | None = None,
+             count: int = 10, key_type: str | None = None
+             ) -> tuple[int, list[str]]:
+        """One page of the keyspace — the next cursor and the
+        keys on this page, Redis SCAN. The cursor is an offset
+        into the sorted key index (the same index the ``keys``
+        enumeration walks): start at 0, pass each reply's
+        cursor back, and stop when a reply answers cursor 0 —
+        the iteration is done, and a cursor past the end
+        finishes the scan with (0, []). ``count`` is how many
+        keys one call examines (a hint, like Redis's COUNT — a
+        page examines at most that many keys, matching or not,
+        so a selective MATCH or TYPE can answer a page with no
+        keys at all and a cursor still to go); ``match`` is a
+        glob pattern — ``*``, ``?``, ``[abc]`` — applied to key
+        names with fnmatch, and None matches everything;
+        ``key_type`` keeps only keys whose ``key_type`` is that
+        name (``string``, ``hash``, ``list``, ``set``,
+        ``zset``, or ``stream`` — a geo set counts as ``zset``
+        and a HyperLogLog as ``string``, exactly as TYPE
+        answers), Redis's TYPE filter. Raises ValueError for a
+        bad cursor, count, match, or type: a cursor must be a
+        non-negative integer (a bool is not one), a count an
+        integer from 1 to 1000 — the same cap as an hscan, for
+        the same reason, so one reply never carries an
+        unbounded page. Pure read: no log entry, no state
+        change, and no access noted on any key (enumerating
+        the keyspace is not reading each key in it). The keys
+        come back in sorted order, so the pages together
+        rebuild the keyspace in order — and each page is a
+        read off the applied state machine exactly like a
+        ``keys`` page, but the scan as a whole is not a
+        snapshot: a key written or deleted between pages can
+        be missed, or appear in a later page if it sorts ahead
+        of the cursor, like the hscan walk. Unlike ``keys``
+        (a prefix restriction with a resume key), SCAN is the
+        glob-and-type cursor walk Redis clients already know;
+        both ride the same sorted index, so a page costs
+        O(count) examined keys, never a sort of the keyspace.
+        """
+        if (not isinstance(cursor, int) or isinstance(cursor, bool)
+                or cursor < 0):
+            raise ValueError(
+                "scan cursor must be a non-negative integer")
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 1 or count > 1000):
+            raise ValueError(
+                "scan count must be an integer between 1 and 1000")
+        if match is not None and not isinstance(match, str):
+            raise ValueError("scan match must be a string")
+        if key_type is not None and key_type not in (
+                "string", "hash", "list", "set", "zset", "stream"):
+            raise ValueError(
+                "scan key_type must be one of string, hash, list, "
+                "set, zset, stream")
+        if cursor >= len(self._keys):
+            return 0, []
+        page: list[str] = []
+        i = cursor
+        examined = 0
+        while i < len(self._keys) and examined < count:
+            key = self._keys[i]
+            examined += 1
+            i += 1
+            if match is not None and not fnmatch.fnmatchcase(
+                    key, match):
+                continue
+            if key_type is not None and self.key_type(key) != key_type:
+                continue
+            page.append(key)
+        return (0 if i >= len(self._keys) else i), page
+
     def all_keys(self) -> list[str]:
         """Every key in the store, sorted — the whole sorted
         index, uncapped, unlike the paged ``keys`` scan. The
