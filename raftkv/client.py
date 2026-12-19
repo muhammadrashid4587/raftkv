@@ -3816,9 +3816,13 @@ class Session:
 
     def info(self, sections=None) -> dict:
         """Ask for a Redis-shaped INFO reply — server,
-        replication, persistence, keyspace, and cluster
-        sections over the node's own state. Node-local, like
-        Redis: it reports the node this session was opened
+        replication, persistence, keyspace, cluster, and
+        commandstats sections over the node's own state.
+        Commandstats (v0.176.0) is one ``cmdstat_<op>``
+        line per op the node has handled, with call counts
+        and handler microseconds; the recent per-op
+        samples behind it ride the status RPC.
+        Node-local, like Redis: it reports the node this session was opened
         against, follower or leader, and never redirects, so
         open a session per node to compare replicas.
         ``sections`` is None for every section, one name, or
@@ -11068,7 +11072,10 @@ def info(node_addr: tuple[str, int], sections=None,
          timeout: float = 12.0) -> dict:
     """Ask the node at ``node_addr`` for a Redis-shaped INFO
     reply about itself — server, replication, persistence,
-    keyspace, and cluster sections. Node-local, like Redis:
+    keyspace, cluster, and commandstats sections (the
+    last, since v0.176.0, one ``cmdstat_<op>`` line per
+    handled op with handler microseconds). Node-local,
+    like Redis:
     a follower answers for itself (``role:slave``, its own
     commit index) instead of redirecting, so this is how
     replicas are compared. ``sections`` is None for every
@@ -14670,7 +14677,8 @@ def main(argv: list[str] | None = None) -> int:
         "info",
         help="print a Redis-shaped INFO reply about the "
              "--node itself (server, replication, "
-             "persistence, keyspace, cluster sections); "
+             "persistence, keyspace, cluster, "
+             "commandstats sections); "
              "node-local, so a follower reports itself "
              "instead of redirecting; name sections to "
              "print only those")

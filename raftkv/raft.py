@@ -359,6 +359,17 @@ GROUP_COMMIT_MAX_BATCH = 0
 # deterministic — every node applies the same log in the same order,
 # so every node's table stays identical.
 DEDUP_MAX_ENTRIES = 10000
+# Per-op client latency samples (v0.176.0): each op keeps its
+# most recent handler durations (microseconds) so status / INFO
+# can show the shape of recent calls, not just an average a
+# single slow commit would hide in. 16 is enough to see a
+# recent tail without the status reply growing per call.
+OP_LATENCY_SAMPLES = 16
+# Distinct op names tracked before new names fold into the
+# "unknown" bucket. The dispatch knows ~150 ops, so 256 leaves
+# headroom for real ops while a client inventing op names
+# cannot grow the table without limit.
+OP_LATENCY_MAX_OPS = 256
 
 
 def _dedup_key(command: dict) -> tuple[str, str] | None:
@@ -746,6 +757,17 @@ class RaftNode:
         # then, and a restart of the process resets it, like
         # Redis's uptime.
         self._started_at: float | None = None
+        # Per-op client latency (v0.176.0), node-local like
+        # INFO: op name -> {"calls", "failed_calls",
+        # "total_us", "max_us", "last_us", "samples"} where
+        # samples is the last OP_LATENCY_SAMPLES handler
+        # durations in microseconds, oldest first. Handler
+        # elapsed, not CPU: a write's sample includes its
+        # commit wait and a blocking op's includes its block,
+        # which is the latency a client of this node felt.
+        # In-memory only: a restart starts the samples over,
+        # like Redis's commandstats.
+        self._op_latency: dict[str, dict] = {}
 
         self._load_persistent_state()
 
@@ -1563,6 +1585,62 @@ class RaftNode:
             "entries": stats["entries"],
             "fsyncs": stats["fsyncs"],
             "largest_batch": stats["largest_batch"],
+        }
+
+    def _record_op_latency(self, op, elapsed_us: int,
+                           failed: bool) -> None:
+        """Record one client op's handler duration (v0.176.0).
+        A name that is not shaped like a dispatch op
+        (lowercase, digits, underscores, at most 32 chars),
+        and a new name past OP_LATENCY_MAX_OPS distinct
+        names, fold into the "unknown" bucket so invented
+        names can neither grow the table nor break INFO's
+        one-line-per-op text form. Takes the lock itself:
+        the handler runs outside it (network I/O rule), and
+        this update is the only shared state the timing
+        touches."""
+        name = op if (isinstance(op, str) and 0 < len(op) <= 32
+                      and op[0].islower()
+                      and all(c.islower() or c.isdigit()
+                              or c == "_" for c in op)) \
+            else "unknown"
+        with self.lock:
+            if (name not in self._op_latency
+                    and len(self._op_latency)
+                    >= OP_LATENCY_MAX_OPS):
+                name = "unknown"
+            entry = self._op_latency.get(name)
+            if entry is None:
+                entry = {"calls": 0, "failed_calls": 0,
+                         "total_us": 0, "max_us": 0,
+                         "last_us": 0, "samples": []}
+                self._op_latency[name] = entry
+            entry["calls"] += 1
+            if failed:
+                entry["failed_calls"] += 1
+            entry["total_us"] += elapsed_us
+            entry["max_us"] = max(entry["max_us"], elapsed_us)
+            entry["last_us"] = elapsed_us
+            entry["samples"].append(elapsed_us)
+            del entry["samples"][:-OP_LATENCY_SAMPLES]
+
+    def _op_latency_status(self) -> dict:
+        """The per-op latency table for the status RPC and
+        INFO's commandstats section, sorted by op name with
+        the average derived. Lock held. Copies, so a caller
+        mutating the reply cannot reach the live table."""
+        return {
+            name: {
+                "calls": entry["calls"],
+                "failed_calls": entry["failed_calls"],
+                "total_us": entry["total_us"],
+                "avg_us": (entry["total_us"] // entry["calls"]
+                           if entry["calls"] else 0),
+                "max_us": entry["max_us"],
+                "last_us": entry["last_us"],
+                "samples": list(entry["samples"]),
+            }
+            for name, entry in sorted(self._op_latency.items())
         }
 
     def _init_peer_state(self, peer: str, next_index: int) -> None:
@@ -3062,6 +3140,7 @@ class RaftNode:
                     "follower_lease_valid": self._follower_lease_valid(),
                     "confirm_rounds": self._confirm_rounds,
                     "group_commit": self._group_commit_status(),
+                    "op_latency": self._op_latency_status(),
                     "config": sorted(self.config),
                     "joint_new": (sorted(self._joint_new)
                                   if self._joint_new is not None else None),
@@ -3677,11 +3756,12 @@ class RaftNode:
 
     # INFO sections, in reply order. A subset of Redis's: the
     # ones this store can fill with real numbers. There is no
-    # clients/memory/cpu/stats section because nothing here
-    # tracks those honestly yet, and an invented number in an
-    # INFO reply is worse than a missing section.
+    # clients/memory/cpu section because nothing here tracks
+    # those honestly yet, and an invented number in an INFO
+    # reply is worse than a missing section. Commandstats
+    # (v0.176.0) is real now that every client op is timed.
     INFO_SECTIONS = ("server", "replication", "persistence",
-                     "keyspace", "cluster")
+                     "keyspace", "cluster", "commandstats")
 
     def _on_info(self, msg: dict) -> dict:
         """Serve INFO (v0.156.0): a Redis-shaped server/cluster
@@ -3703,7 +3783,14 @@ class RaftNode:
         parse the text. Nothing is appended and no leadership
         is confirmed: INFO is a local snapshot, it can lag
         the leader, and it is not a pipeline op (the pipeline
-        carries writes only)."""
+        carries writes only). The commandstats section
+        (v0.176.0) carries one ``cmdstat_<op>`` line per op
+        this node has handled — calls, total/avg/max/last
+        handler microseconds, failed calls, and how many
+        recent samples status retains; an INFO call is
+        recorded after its reply is built, so it first
+        appears in the next INFO, and a fresh node answers
+        an empty section."""
         sections = msg.get("sections")
         if sections is not None and (
                 not isinstance(sections, list)
@@ -3728,6 +3815,7 @@ class RaftNode:
             leader_addr = (self.config.get(self.leader_id)
                            if self.leader_id else None)
             group_commit = self._group_commit_status()
+            op_latency = self._op_latency_status()
             membership = self._membership_status()
             expires = (len(self.sm.expiries())
                        + len(self.sm.wall_expiries()))
@@ -3834,6 +3922,22 @@ class RaftNode:
                     "learners": len(self.learners),
                     "membership_phase": membership["phase"],
                     "removed": 1 if self._is_removed() else 0,
+                },
+                # One cmdstat_<op> line per handled op,
+                # Redis-shaped; the recent samples behind
+                # samples=N ride the status RPC, where a
+                # list fits. Handler elapsed microseconds,
+                # not CPU (see _op_latency).
+                "commandstats": {
+                    f"cmdstat_{name}": (
+                        f"calls={entry['calls']},"
+                        f"total_us={entry['total_us']},"
+                        f"avg_us={entry['avg_us']},"
+                        f"max_us={entry['max_us']},"
+                        f"last_us={entry['last_us']},"
+                        f"failed_calls={entry['failed_calls']},"
+                        f"samples={len(entry['samples'])}")
+                    for name, entry in op_latency.items()
                 },
             }
             if not is_leader and leader_addr:
@@ -5210,6 +5314,32 @@ class RaftNode:
                                 stale_ok=bool(msg.get("stale_ok")))
 
     def _on_client(self, msg: dict) -> dict:
+        """Time every client op (v0.176.0) and record the
+        sample for status / INFO commandstats, then answer
+        exactly as the dispatch did. Every outcome counts —
+        ok, error, and not_leader redirect alike, with
+        errors also counting as failed_calls — because the
+        node spent the time either way; an exception is
+        recorded as failed and re-raised untouched. A
+        pipeline is one call: its inner writes are not
+        timed separately."""
+        started = time.perf_counter()
+        failed = False
+        try:
+            reply = self._on_client_dispatch(msg)
+            failed = (isinstance(reply, dict)
+                      and reply.get("status") == "error")
+            return reply
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._record_op_latency(
+                msg.get("op"),
+                int((time.perf_counter() - started) * 1_000_000),
+                failed)
+
+    def _on_client_dispatch(self, msg: dict) -> dict:
         op = msg.get("op")
         if op in ("add_server", "remove_server",
                   "add_learner", "remove_learner",

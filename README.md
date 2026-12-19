@@ -9139,3 +9139,48 @@ entries left in `log.jsonl` are dropped by their index on reload.
   (the foundation a LATENCY LATEST/DOCTOR read would
   need, redis-cli `--latency`'s server-side analogue),
   since no command timing is tracked anywhere yet.
+  Since v0.176.0 every client op a node handles is timed,
+  and the samples are readable: the status RPC carries
+  `op_latency` and INFO gains a sixth section,
+  commandstats, one `cmdstat_<op>` line per handled op.
+  The timing wraps the whole client dispatch, so a sample
+  is handler elapsed microseconds — a write's includes its
+  group-commit window and commit wait, a blocking op's
+  includes its block — the latency a client of this node
+  felt, not CPU time, and the field names say so
+  (`total_us` / `avg_us` / `max_us` / `last_us`, not
+  Redis's `usec`). Every outcome counts, ok, error, and
+  `not_leader` redirect alike, with errors also counting
+  as `failed_calls`; a redirect is charged to the follower
+  that answered it, since the table is node-local like
+  INFO itself, so comparing replicas' commandstats shows
+  where clients actually land. Status carries what the
+  INFO text cannot: `samples`, the op's most recent 16
+  durations oldest first, so a recent tail is visible
+  instead of hiding inside the average, while the INFO
+  line reports `samples=N` retained. A pipeline is one
+  call — its inner writes are not timed separately — and
+  an INFO call is recorded after its reply is built, so
+  it first appears in the next INFO and a fresh node
+  answers an empty commandstats section. The table is
+  bounded and in-memory only: at most 256 distinct op
+  names, malformed or invented names past the cap folding
+  into an `unknown` bucket, and a restart starts the
+  samples over, like Redis's commandstats. Nothing is
+  appended to the log. `tests/test_op_latency.py` proves
+  it: aggregation and the 16-sample cap with the reply a
+  copy, unknown-name folding and the bounded table, and
+  cluster-level the empty fresh section, set/get/info
+  counts with the malformed INFO failed, status samples
+  agreeing with the INFO line, nothing logged beyond the
+  writes themselves, and a follower redirect charged to
+  the follower and not the leader. The honest limits are
+  the 16-sample window (a percentile over it would be a
+  recent-window percentile, not a lifetime one) and
+  elapsed-not-CPU above. The roadmap is exhausted again,
+  so the next real thing is a new roadmap item grounded
+  in this project's purpose, proposed by the next run —
+  candidate: a node-local `latency` op (LATEST reading
+  the per-op samples back as recent-window percentiles,
+  RESET clearing the table), the LATENCY analogue this
+  foundation was laid for.

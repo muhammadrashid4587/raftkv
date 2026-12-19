@@ -4,7 +4,8 @@ server/cluster info reply over a node's own state.
 ``info [section ...]`` answers node-locally, like Redis: any
 node reports itself — a follower says ``role:slave`` with its
 own commit index instead of redirecting — in server,
-replication, persistence, keyspace, and cluster sections,
+replication, persistence, keyspace, cluster, and
+commandstats sections,
 the fields this store can fill honestly (no clients/memory/
 cpu numbers are invented). The reply carries ``info`` (the
 Redis text form) plus ``sections`` (the same fields
@@ -63,7 +64,7 @@ class TestInfoCluster(unittest.TestCase):
             self.assertEqual(
                 list(sections),
                 ["server", "replication", "persistence",
-                 "keyspace", "cluster"], resp)
+                 "keyspace", "cluster", "commandstats"], resp)
             server = sections["server"]
             self.assertEqual(server["raftkv_version"],
                              __version__, resp)
@@ -171,7 +172,7 @@ class TestInfoCluster(unittest.TestCase):
             for name in ("all", "default"):
                 resp = info_req(addr, sections=[name])
                 self.assertEqual(
-                    len(resp.get("sections") or {}), 5, resp)
+                    len(resp.get("sections") or {}), 6, resp)
             # An unknown section matches nothing: empty reply,
             # still ok, as in Redis.
             resp = info_req(addr, sections=["memory"])
