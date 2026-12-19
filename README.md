@@ -9367,3 +9367,38 @@ entries left in `log.jsonl` are dropped by their index on reload.
   status, so a tail percentile survives past the
   16-sample window LATEST and DOCTOR currently
   disclaim.
+  Since v0.181.0 that histogram exists: every call a node
+  handles also increments one fixed log-spaced bucket in
+  its op's table — upper bounds from 100us to 5s, each
+  2-2.5x the previous, plus a final overflow count past
+  5s — and the status RPC's `op_latency` entry carries
+  `histogram_bounds_us`, `histogram_counts` (summing to
+  `calls`, never evicting, unlike the 16 retained
+  samples), and `histogram_p50_us` / `histogram_p95_us` /
+  `histogram_p99_us`, lifetime nearest-rank percentiles
+  read as the upper bound of the bucket the rank lands
+  in, so a slow tail still shows in p99 long after those
+  calls leave the sample window LATEST reads. A
+  percentile landing in the overflow bucket is null —
+  there is no finite bound to quote past 5s, only
+  `max_us` beside it — and LATENCY RESET clears the
+  histogram with the table it lives in, named or full.
+  Node-local and in-memory like the rest of the table: a
+  follower histograms its own handler times, a restart
+  starts the counts over, and nothing is appended to the
+  log. `tests/test_op_latency_histogram.py` proves it:
+  bucket edges (at a bound, one past it, overflow) with
+  reply copies, a p99 tail surviving eviction from the
+  sample window, overflow percentiles answering null,
+  RESET clearing the counts, and cluster-level status
+  over the wire with counts summing to calls and reading
+  status logging nothing. The honest limit is the bucket
+  width: a histogram percentile is known only to within
+  its bucket (a p99 quoted as 50ms means above 25ms, at
+  most 50ms), never an exact figure. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: surface the
+  lifetime histogram percentiles in LATENCY LATEST and
+  DOCTOR, so the advice quotes the lifetime tail beside
+  the recent window instead of disclaiming it.

@@ -40,6 +40,7 @@ same state it had — without replaying the whole history.
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -403,6 +404,21 @@ LATENCY_HISTORY_MAX = 128
 # the ring at all).
 LATENCY_GRAPH_BUCKETS = 32
 LATENCY_GRAPH_LEVELS = ".:-=+*#%@"
+# Per-op latency histogram (v0.181.0): fixed log-spaced
+# upper bounds (microseconds, each bucket 2-2.5x the
+# previous) counted for every call since the node started
+# or the op was last RESET, plus one overflow bucket past
+# the last bound. Unlike the 16 retained samples, the
+# counts never evict, so a lifetime tail percentile (read
+# as the upper bound of the bucket it lands in) survives
+# long after the slow calls leave the sample window. The
+# resolution is the honest limit: a percentile is only
+# known to within its bucket, and one landing in the
+# overflow bucket (>5s, a long block) has no finite bound
+# to quote, so status reports it as None beside max_us.
+OP_LATENCY_HISTOGRAM_BOUNDS_US = (
+    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000,
+    50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000)
 
 
 def _dedup_key(command: dict) -> tuple[str, str] | None:
@@ -792,9 +808,13 @@ class RaftNode:
         self._started_at: float | None = None
         # Per-op client latency (v0.176.0), node-local like
         # INFO: op name -> {"calls", "failed_calls",
-        # "total_us", "max_us", "last_us", "samples"} where
-        # samples is the last OP_LATENCY_SAMPLES handler
-        # durations in microseconds, oldest first. Handler
+        # "total_us", "max_us", "last_us", "samples",
+        # "histogram"} where samples is the last
+        # OP_LATENCY_SAMPLES handler durations in
+        # microseconds, oldest first, and histogram is the
+        # lifetime bucket counts over
+        # OP_LATENCY_HISTOGRAM_BOUNDS_US plus overflow
+        # (v0.181.0). Handler
         # elapsed, not CPU: a write's sample includes its
         # commit wait and a blocking op's includes its block,
         # which is the latency a client of this node felt.
@@ -1645,7 +1665,12 @@ class RaftNode:
         name, stamped with ``at`` (Unix seconds; the wall
         clock now when not given — the parameter exists
         so tests can stamp deterministically), evicting
-        the oldest entry past LATENCY_HISTORY_MAX.
+        the oldest entry past LATENCY_HISTORY_MAX. Every
+        call also increments its
+        OP_LATENCY_HISTOGRAM_BOUNDS_US bucket (the first
+        bound at or above ``elapsed_us``, or the overflow
+        bucket past the last bound), so the histogram
+        counts always sum to ``calls``.
         """
         name = op if (isinstance(op, str) and 0 < len(op) <= 32
                       and op[0].islower()
@@ -1661,7 +1686,10 @@ class RaftNode:
             if entry is None:
                 entry = {"calls": 0, "failed_calls": 0,
                          "total_us": 0, "max_us": 0,
-                         "last_us": 0, "samples": []}
+                         "last_us": 0, "samples": [],
+                         "histogram": [0] * (
+                             len(OP_LATENCY_HISTOGRAM_BOUNDS_US)
+                             + 1)}
                 self._op_latency[name] = entry
             entry["calls"] += 1
             if failed:
@@ -1671,6 +1699,9 @@ class RaftNode:
             entry["last_us"] = elapsed_us
             entry["samples"].append(elapsed_us)
             del entry["samples"][:-OP_LATENCY_SAMPLES]
+            entry["histogram"][bisect.bisect_left(
+                OP_LATENCY_HISTOGRAM_BOUNDS_US,
+                elapsed_us)] += 1
             if elapsed_us >= LATENCY_HISTORY_THRESHOLD_US:
                 self._latency_history.append({
                     "op": name,
@@ -1681,11 +1712,43 @@ class RaftNode:
                 del self._latency_history[
                     :-LATENCY_HISTORY_MAX]
 
+    @staticmethod
+    def _histogram_percentile_us(counts: list[int], calls: int,
+                                 pct: int) -> int | None:
+        """Nearest-rank percentile read off histogram bucket
+        counts: the upper bound of the bucket the rank lands
+        in, so the true percentile is at most the figure
+        quoted and above the previous bound. None when there
+        are no calls, or when the rank lands in the overflow
+        bucket past the last bound — there is no finite
+        bound to quote there, only ``max_us`` beside it."""
+        if not calls:
+            return None
+        rank = max(-(-pct * calls // 100), 1)
+        seen = 0
+        for bound, count in zip(
+                OP_LATENCY_HISTOGRAM_BOUNDS_US, counts):
+            seen += count
+            if seen >= rank:
+                return bound
+        return None
+
     def _op_latency_status(self) -> dict:
         """The per-op latency table for the status RPC and
         INFO's commandstats section, sorted by op name with
         the average derived. Lock held. Copies, so a caller
-        mutating the reply cannot reach the live table."""
+        mutating the reply cannot reach the live table.
+        Since v0.181.0 each entry also carries the lifetime
+        histogram: ``histogram_bounds_us`` (the fixed
+        log-spaced upper bounds), ``histogram_counts`` (one
+        count per bound, plus a final overflow count for
+        calls past the last bound; the counts sum to
+        ``calls`` and never evict, unlike ``samples``), and
+        ``histogram_p50_us`` / ``histogram_p95_us`` /
+        ``histogram_p99_us`` — lifetime nearest-rank
+        percentiles as bucket upper bounds (None in the
+        overflow bucket), so a tail survives past the
+        16-sample window LATEST reads."""
         return {
             name: {
                 "calls": entry["calls"],
@@ -1696,6 +1759,15 @@ class RaftNode:
                 "max_us": entry["max_us"],
                 "last_us": entry["last_us"],
                 "samples": list(entry["samples"]),
+                "histogram_bounds_us": list(
+                    OP_LATENCY_HISTOGRAM_BOUNDS_US),
+                "histogram_counts": list(entry["histogram"]),
+                "histogram_p50_us": self._histogram_percentile_us(
+                    entry["histogram"], entry["calls"], 50),
+                "histogram_p95_us": self._histogram_percentile_us(
+                    entry["histogram"], entry["calls"], 95),
+                "histogram_p99_us": self._histogram_percentile_us(
+                    entry["histogram"], entry["calls"], 99),
             }
             for name, entry in sorted(self._op_latency.items())
         }
