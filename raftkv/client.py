@@ -3982,7 +3982,12 @@ class Session:
         / ``histogram_p99_us``, the lifetime histogram
         percentiles as bucket upper bounds (None past the
         last bound), so a tail that left the window is
-        still quoted beside it.
+        still quoted beside it, plus ``errors``, the
+        per-op errorstats kind counts (sorted by kind,
+        empty when nothing non-ok; wider than
+        ``failed_calls`` — redirects, timeouts, and
+        apply-time failures count there without counting
+        as failed calls).
         Node-local, like ``info``: a follower reports its own
         handler times and never redirects, so open a session
         per node to compare replicas. The call itself is
@@ -11376,7 +11381,10 @@ def latency_latest(node_addr: tuple[str, int],
     samples (at most 16; ``samples`` says how many) and
     histogram_p50_us / histogram_p95_us / histogram_p99_us,
     the lifetime histogram percentiles as bucket upper
-    bounds (None past the last bound).
+    bounds (None past the last bound), plus ``errors``,
+    the per-op errorstats kind counts (sorted by kind,
+    empty when nothing non-ok, wider than
+    ``failed_calls``).
     Node-local, like ``info``: a follower reports its own
     handler times instead of redirecting, so this is how
     replicas are compared. The call itself is recorded

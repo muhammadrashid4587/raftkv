@@ -1916,13 +1916,25 @@ class RaftNode:
         overflow past the last bound — so a tail that has
         left the recent window is still quoted here,
         beside the window figures, at bucket resolution
-        rather than as an exact figure."""
+        rather than as an exact figure. Since v0.186.0
+        each entry also carries ``errors`` — the per-op
+        errorstats kind counts (v0.184.0) status and INFO
+        errorstats report, sorted by kind, empty when the
+        op has answered nothing non-ok — so the entry
+        DOCTOR's advice (v0.185.0) quotes against shows
+        the same split, wider than ``failed_calls``:
+        redirects, timeouts, and apply-time failures
+        count here without counting as failed calls.
+        A copy, so mutating the reply cannot reach the
+        live table."""
         latest = {}
         for name, entry in sorted(self._op_latency.items()):
             ordered = sorted(entry["samples"])
             latest[name] = {
                 "calls": entry["calls"],
                 "failed_calls": entry["failed_calls"],
+                "errors": dict(sorted(
+                    entry.get("errors", {}).items())),
                 "samples": len(ordered),
                 "last_us": entry["last_us"],
                 "avg_us": (entry["total_us"] // entry["calls"]
@@ -4973,7 +4985,10 @@ class RaftNode:
         ``histogram_p50_us`` / ``histogram_p95_us`` /
         ``histogram_p99_us``, the lifetime histogram
         percentiles status reports, as bucket upper bounds
-        (None in the overflow bucket). RESET clears the
+        (None in the overflow bucket), and since v0.186.0
+        ``errors``, the per-op errorstats kind counts
+        (sorted by kind, empty when nothing non-ok) status
+        and INFO errorstats report. RESET clears the
         table — every
         op, or only the named ``events`` (op names, matched
         case-insensitively, duplicates counting once, an

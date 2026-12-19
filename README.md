@@ -9574,3 +9574,36 @@ entries left in `log.jsonl` are dropped by their index on reload.
   kinds in LATENCY LATEST, so the entry DOCTOR's advice
   quotes against shows the same kind split status and
   INFO already report.
+  Since v0.186.0 LATEST carries them: each per-op entry
+  gains `errors`, the same sorted per-kind counts the
+  status RPC's `op_latency` entry and INFO errorstats
+  report — empty for an op that has answered nothing
+  non-ok — beside `failed_calls`, so the split DOCTOR
+  names is checkable against the very entry its advice
+  quotes, without a second RPC. It stays wider than
+  `failed_calls`: a `not_leader` redirect, a `timeout`,
+  or an apply-time failure reason counts in `errors`
+  without counting as a failed call, while a client
+  error counts in both, and the two figures now sit
+  side by side saying so. Node-local and pure-read
+  like the rest of LATENCY, LATENCY RESET clears the
+  kinds with the table they live in, nothing is
+  appended to the log, and the CLI needs no new
+  spelling — `latency latest` prints the longer entry
+  as JSON. `tests/test_latency_latest_errorstats.py`
+  proves it: node-level kinds sorted per op agreeing
+  with status exactly, an ok-only op answering empty,
+  the copy isolated from the live table, and the
+  wider-than-failed split; and cluster-level follower
+  redirects and a leader apply-time incr failure each
+  landing under their kind over the wire, agreeing
+  with INFO errorstats, through a session and the CLI,
+  logging nothing. The honest limit is the
+  classification it inherits: `client_error` is still
+  one bucket, and `wrongtype` cannot say whether it
+  was rejected before or at apply. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: errorstats
+  kinds in LATENCY HISTORY, so a retained slow call
+  says not only that it failed but under which kind.
