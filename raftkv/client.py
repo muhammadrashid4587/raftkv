@@ -1201,6 +1201,43 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def hotkeys(self) -> dict:
+        """Ask for the most-accessed keys by LFU
+        frequency: the reply carries ``hotkeys`` —
+        redis-cli ``--hotkeys`` as one read, ``keys``
+        plus ``hot``, at most ten entries hottest first
+        (``key``, ``freq``, ``type``; only keys above
+        the counter's initial 5 are named, so an
+        untouched keyspace answers an empty list). It
+        rides the same ReadIndex path as ``get`` /
+        ``memkeys``, so it carries the same session
+        watermark and advances the read watermark from
+        the reply's ``read_index`` exactly the same way:
+        a scan after your own write ranks the keyspace
+        that write produced. The counters are the
+        serving node's local access metadata, never
+        replicated — the leader ranks by its reads plus
+        every applied write — and the scan itself notes
+        no access."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "hotkeys",
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def scan(self, cursor: int = 0, match: str | None = None,
              count: int = 10, key_type: str | None = None) -> dict:
         """Ask for one page of the keyspace, Redis SCAN: the
@@ -8848,6 +8885,29 @@ def memkeys(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def hotkeys(node_addr: tuple[str, int],
+            timeout: float = 12.0) -> dict:
+    """Ask for the most-accessed keys by LFU frequency,
+    following leader redirects like ``request`` —
+    redis-cli ``--hotkeys`` as one read instead of a
+    client-side SCAN walk calling OBJECT FREQ per key.
+
+    One request serves the scan through the leader's
+    ReadIndex path, so the keyspace ranked is the
+    committed one as of one read index, exactly as
+    linearizable as a ``get``; the counters ranked are
+    the serving node's local access metadata, never
+    replicated, as OBJECT FREQ's are. The reply is the
+    plain hotkeys response (``status`` ``ok`` with
+    ``hotkeys`` — ``keys`` plus ``hot``, at most ten
+    entries hottest first with ``key`` / ``freq`` /
+    ``type``, only keys above the initial counter
+    named — plus the ``read_index`` / ``read_term``).
+    The scan notes no access itself."""
+    return request(node_addr, {"type": "client", "op": "hotkeys"},
+                   timeout=timeout)
+
+
 def scan(node_addr: tuple[str, int], cursor: int = 0,
          match: str | None = None, count: int = 10,
          key_type: str | None = None,
@@ -13488,6 +13548,14 @@ def main(argv: list[str] | None = None) -> int:
              "--memkeys as one read; a linearizable read "
              "like bigkeys, so a follower redirects to "
              "the leader")
+    sub.add_parser(
+        "hotkeys",
+        help="print the most-accessed keys by LFU "
+             "frequency (at most ten, hottest first, "
+             "only keys above the initial counter), "
+             "redis-cli --hotkeys as one read; a "
+             "linearizable read like memkeys, so a "
+             "follower redirects to the leader")
     p_scan = sub.add_parser(
         "scan",
         help="print one page of the keyspace as JSON "
@@ -16590,6 +16658,16 @@ def main(argv: list[str] | None = None) -> int:
                       if biggest is not None else
                       f"biggest {name}: (none) "
                       f"(count 0, avg size 0.00)")
+        elif op == "hotkeys":
+            report = resp.get("hotkeys", {})
+            print(f"keys: {report.get('keys')}")
+            hot = report.get("hot", [])
+            if not hot:
+                print("hot: (none)")
+            for entry in hot:
+                print(f"hot {entry.get('key')!r} "
+                      f"freq {entry.get('freq')} "
+                      f"type {entry.get('type')}")
         elif op == "scan":
             print(json.dumps({"cursor": resp.get("cursor"),
                               "keys": resp.get("keys")}))

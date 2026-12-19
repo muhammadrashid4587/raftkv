@@ -10784,6 +10784,77 @@ class KVStore:
             },
         }
 
+    # How many keys HOTKEYS names: redis-cli --hotkeys
+    # reports the hot keys it finds as it scans; one
+    # bounded top list is the single-read analogue, so
+    # the reply stays small however large the keyspace.
+    _HOTKEYS_LIMIT = 10
+
+    def hotkeys(self, now: float | None = None) -> dict:
+        """The most-accessed keys by LFU frequency —
+        redis-cli ``--hotkeys``, as one read instead of a
+        client-side SCAN walk calling OBJECT FREQ per key,
+        the access-ranked sibling of ``bigkeys`` /
+        ``memkeys``. The reply carries ``keys`` (the
+        keyspace size, ``dbsize``) and ``hot``: at most
+        ``_HOTKEYS_LIMIT`` entries, hottest first, each
+        ``{"key", "freq", "type"}`` — the key's name, its
+        LFU logarithmic counter exactly as ``object_freq``
+        answers it (decay due applied the same lazy way),
+        and the type name TYPE answers (a geo set a
+        ``zset``, a HyperLogLog a ``string``). Only keys
+        above the counter's initial value are named: a
+        just-created key sits at ``_LFU_INIT_VAL`` (5)
+        without ever being read, so naming baseline keys
+        would report creation, not heat — an untouched
+        keyspace answers an empty ``hot`` list, and a key
+        with no access entry at all (hand-built state)
+        counts as baseline and is not named, nor given an
+        entry by the scan. Ties break to the
+        lexicographically smallest key name. The counters
+        are this node's local access metadata, never
+        replicated and never in a snapshot, exactly as
+        OBJECT FREQ's are: writes every node applied note
+        access on every node, but a read notes access
+        only on the node that served it, so two nodes can
+        honestly rank differently — the leader's list is
+        the one that saw the reads, a follower's mostly
+        the writes, the way Redis replicas' LFU counters
+        differ. And the counter is logarithmic and
+        probabilistic (see ``note_access``): the first
+        access past creation always raises 5 to 6, but
+        6 to 7 lands with probability 1/11 per access, so
+        freq 7 is roughly a dozen accesses past creation,
+        not seven, and each step past that costs ever
+        more — the ranking is a heuristic ordering, not
+        an access count. One pass over the keyspace: O(keyspace),
+        where redis-cli pays a SCAN plus an OBJECT FREQ
+        call per key — the honest cost, paid server-side
+        in one read instead of over the wire. A non-string
+        value raises TypeError, like ``bigkeys``. Pure
+        read apart from the lazy decay ``object_freq``
+        also applies: no log entry, no value or deadline
+        change, and no access noted on any key — scanning
+        for hot keys must not make keys hot. ``now`` is
+        injectable for tests."""
+        stamp = time.monotonic() if now is None else now
+        hot = []
+        for key, value in self._data.items():
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"hotkeys failed: value of {key!r} "
+                    "is not a string")
+            entry = self._access.get(key)
+            if entry is None:
+                continue
+            self._decay_access(entry, stamp)
+            if entry[1] > self._LFU_INIT_VAL:
+                hot.append({"key": key, "freq": entry[1],
+                            "type": self.key_type(key)})
+        hot.sort(key=lambda e: (-e["freq"], e["key"]))
+        return {"keys": len(self._data),
+                "hot": hot[:self._HOTKEYS_LIMIT]}
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

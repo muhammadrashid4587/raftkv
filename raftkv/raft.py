@@ -4507,6 +4507,47 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_hotkeys(self, msg: dict) -> dict:
+        """Serve the most-accessed keys by LFU frequency
+        — redis-cli ``--hotkeys`` (v0.175.0), the
+        access-ranked sibling of BIGKEYS / MEMKEYS, as
+        one read instead of a client-side SCAN walk
+        calling OBJECT FREQ per key. It rides the same
+        ReadIndex/lease path as ``memkeys`` — one
+        leadership confirmation and one apply wait, the
+        keyspace ranked being the committed one as of the
+        read index it names, a session read carrying the
+        same watermark a get would, and a stale read
+        served from a follower lease. The honest split:
+        the keyspace is linearizable, the counters are
+        not — access metadata is node-local and never
+        replicated (see ``KVStore.hotkeys``), so the
+        leader ranks by the accesses it noted (its reads
+        plus every applied write) and a follower lease
+        ranks by that follower's, mostly the writes, the
+        way Redis replicas' LFU counters differ. The
+        reply carries ``hotkeys`` (see ``KVStore.hotkeys``
+        for the shape) plus the same ``read_index`` /
+        ``read_term`` a single read carries. HOTKEYS
+        takes no arguments; an extra field beyond the
+        read's own session fields is a client error. The
+        scan notes no access on any key it ranks —
+        scanning for hot keys must not make keys hot.
+        Not a pipeline op: the pipeline carries writes
+        only."""
+        if set(msg) - {"type", "op", "client_id",
+                       "min_commit_index", "session_term",
+                       "stale_ok"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "hotkeys takes no arguments"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(hotkeys=True,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_scan(self, msg: dict) -> dict:
         """Serve one page of the keyspace: the keys from
         ``cursor`` on, at most ``count`` keys examined,
@@ -5225,6 +5266,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_memkeys(msg)
+        if op == "hotkeys":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_hotkeys(msg)
         if op == "scan":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -10862,6 +10908,7 @@ class RaftNode:
                     dbsize: bool = False,
                     bigkeys: bool = False,
                     memkeys: bool = False,
+                    hotkeys: bool = False,
                     keyscan: bool = False,
                     keyscan_cursor: int = 0,
                     keyscan_match: str | None = None,
@@ -11080,7 +11127,14 @@ class RaftNode:
         applied state machine the same way, so the
         keyspace measured is the committed one at the read
         index the reply names; the scan notes no access on
-        any key. ``keyscan``
+        any key. ``hotkeys`` serves the most-accessed keys
+        by LFU frequency instead — redis-cli ``--hotkeys``,
+        in the reply's ``hotkeys`` field — ranked off the
+        applied state machine the same way, so the
+        keyspace ranked is the committed one at the read
+        index the reply names, while the counters
+        themselves are this node's local access metadata;
+        the scan notes no access on any key. ``keyscan``
         serves one page of the keyspace instead — the keys
         from ``keyscan_cursor`` on, at most ``keyscan_count``
         keys examined, filtered by the glob in
@@ -11657,6 +11711,18 @@ class RaftNode:
                 # is.
                 try:
                     return {"memkeys": self.sm.memkeys()}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if hotkeys:
+                # The most-accessed keys by LFU frequency
+                # — redis-cli --hotkeys. Wall-expired keys
+                # were purged above, so no entry names a
+                # key a get would call missing. A
+                # non-string value is a client error, from
+                # the store's own validation, carried the
+                # same way the memkeys scan's is.
+                try:
+                    return {"hotkeys": self.sm.hotkeys()}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if keyscan:

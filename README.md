@@ -9071,3 +9071,71 @@ entries left in `log.jsonl` are dropped by their index on reload.
   frequency (redis-cli `--hotkeys`, off the access
   metadata OBJECT FREQ already reads) as a linearizable
   read.
+  Since v0.175.0 the most-accessed keys by LFU
+  frequency are one read: `hotkeys`
+  (`Session.hotkeys()`, `client.hotkeys(addr)`) answers
+  `hotkeys` — redis-cli `--hotkeys` as a single request
+  instead of a client-side SCAN walk calling OBJECT
+  FREQ per key, the access-ranked sibling of BIGKEYS
+  and MEMKEYS. The reply carries `keys` (the keyspace
+  size) and `hot`: at most ten entries, hottest first,
+  each `key`, `freq` (the LFU logarithmic counter,
+  exactly as OBJECT FREQ answers it, decay due applied
+  the same lazy way), and `type` (the name TYPE
+  answers, so a geo set is a `zset` and a HyperLogLog
+  a `string`). Only keys above the counter's initial
+  value are named: a just-created key sits at 5 without
+  ever being read, so naming baseline keys would
+  report creation, not heat — an untouched keyspace
+  answers an empty list — and ties break to the
+  lexicographically smallest key name. The honest
+  split is the counters: the keyspace ranked is the
+  committed one as of the read index the reply names,
+  on the same ReadIndex/lease path as MEMKEYS (a
+  session read carries the same watermark a get would,
+  a follower redirects to the leader, a stale read is
+  served from a follower lease), but access metadata
+  is node-local and never replicated, exactly as
+  OBJECT FREQ's is — writes every node applied note
+  access everywhere, a read notes it only on the node
+  that served it, so the leader ranks by its reads
+  plus every write and a follower lease mostly by the
+  writes, the way Redis replicas' LFU counters differ.
+  The counter is logarithmic and probabilistic, so the
+  ranking is a heuristic ordering, not an access count:
+  the first access past creation always raises 5 to 6,
+  but 6 to 7 lands with probability 1/11 per access, so
+  freq 7 is roughly a dozen accesses past creation, not
+  seven. HOTKEYS takes no arguments; an extra field is a
+  client error, and the scan notes no access on any
+  key it ranks — scanning for hot keys must not make
+  keys hot. Not a pipeline op: the pipeline carries
+  writes only. `tests/test_hotkeys.py` proves it:
+  store-level the empty and untouched keyspaces
+  answering no hot keys, ranking and types across
+  string/hash/geo/HLL agreeing with `object_freq`,
+  ties breaking to the smallest name, deletion
+  promoting the runner-up, the ten-entry limit, decay
+  dropping a key back out of the list, the scan noting
+  no access and creating no entry, and a non-string
+  value raising; and cluster-level the linearizable
+  read with its read index, bad arguments as client
+  errors, a follower redirect agreeing with the
+  leader, a wall-expired hot key dropping out, a stale
+  scan from a follower lease ranking by that
+  follower's own counters (a leader-only-read key hot
+  on the leader, baseline on the follower), and session
+  read-your-writes, module (against a follower),
+  pipeline rejection, and CLI end to end. The honest
+  limit is the cost and the counter: one pass over the
+  whole keyspace, O(keyspace) paid server-side in one
+  read where redis-cli pays a SCAN plus an OBJECT FREQ
+  call per key over the wire, and a ranking only as
+  honest as the node-local logarithmic counter behind
+  it. The roadmap is exhausted again, so the next real
+  thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: per-op latency samples in INFO/status
+  (the foundation a LATENCY LATEST/DOCTOR read would
+  need, redis-cli `--latency`'s server-side analogue),
+  since no command timing is tracked anywhere yet.
