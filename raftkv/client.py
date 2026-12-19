@@ -1167,6 +1167,40 @@ class Session:
                 self.last_read_term = int(resp.get("read_term") or 0)
         return resp
 
+    def memkeys(self) -> dict:
+        """Ask for the largest key of each type by memory
+        estimate: the reply carries ``memkeys`` —
+        redis-cli ``--memkeys`` as one read, ``keys`` plus
+        a ``types`` entry per type name (``count``,
+        ``biggest``, ``size``, ``avg_size``; size is the
+        key's ``memory_usage`` estimate in bytes, the
+        byte ranking ``bigkeys``' length measure cannot
+        see). It rides the same ReadIndex path as ``get``
+        / ``bigkeys``, so it carries the same session
+        watermark and advances the read watermark from
+        the reply's ``read_index`` exactly the same way:
+        a scan after your own write measures the keyspace
+        that write produced, and the scan itself notes no
+        access."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "memkeys",
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def scan(self, cursor: int = 0, match: str | None = None,
              count: int = 10, key_type: str | None = None) -> dict:
         """Ask for one page of the keyspace, Redis SCAN: the
@@ -8793,6 +8827,27 @@ def bigkeys(node_addr: tuple[str, int],
                    timeout=timeout)
 
 
+def memkeys(node_addr: tuple[str, int],
+            timeout: float = 12.0) -> dict:
+    """Ask for the largest key of each type by memory
+    estimate, following leader redirects like ``request``
+    — redis-cli ``--memkeys`` as one read instead of a
+    client-side SCAN walk calling MEMORY USAGE per key.
+
+    One request serves the scan through the leader's
+    ReadIndex path, so the keyspace measured is the
+    committed one as of one read index, exactly as
+    linearizable as a ``get``. The reply is the plain
+    memkeys response (``status`` ``ok`` with ``memkeys``
+    — ``keys`` plus a ``types`` entry per type name:
+    ``count``, ``biggest``, ``size``, ``avg_size``, size
+    being the key's ``memory_usage`` estimate in bytes —
+    plus the ``read_index`` / ``read_term``). The scan
+    notes no access itself."""
+    return request(node_addr, {"type": "client", "op": "memkeys"},
+                   timeout=timeout)
+
+
 def scan(node_addr: tuple[str, int], cursor: int = 0,
          match: str | None = None, count: int = 10,
          key_type: str | None = None,
@@ -13425,6 +13480,14 @@ def main(argv: list[str] | None = None) -> int:
              "length, average size), redis-cli --bigkeys "
              "as one read; a linearizable read like "
              "dbsize, so a follower redirects to the leader")
+    sub.add_parser(
+        "memkeys",
+        help="print the largest key of each type by memory "
+             "estimate (count, biggest key, its size in "
+             "estimated bytes, average size), redis-cli "
+             "--memkeys as one read; a linearizable read "
+             "like bigkeys, so a follower redirects to "
+             "the leader")
     p_scan = sub.add_parser(
         "scan",
         help="print one page of the keyspace as JSON "
@@ -16511,6 +16574,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"biggest {name}: "
                       f"{biggest!r} size {entry.get('size')} "
                       f"(count {entry.get('count')}, "
+                      f"avg size {entry.get('avg_size'):.2f})"
+                      if biggest is not None else
+                      f"biggest {name}: (none) "
+                      f"(count 0, avg size 0.00)")
+        elif op == "memkeys":
+            report = resp.get("memkeys", {})
+            print(f"keys: {report.get('keys')}")
+            for name, entry in report.get("types", {}).items():
+                biggest = entry.get("biggest")
+                print(f"biggest {name}: "
+                      f"{biggest!r} size {entry.get('size')} "
+                      f"bytes (count {entry.get('count')}, "
                       f"avg size {entry.get('avg_size'):.2f})"
                       if biggest is not None else
                       f"biggest {name}: (none) "

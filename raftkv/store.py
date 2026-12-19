@@ -10701,6 +10701,89 @@ class KVStore:
             },
         }
 
+    def memkeys(self) -> dict:
+        """The largest key of each type by memory estimate
+        — redis-cli ``--memkeys``, as one read instead of a
+        client-side SCAN walk calling MEMORY USAGE per key,
+        the byte-ranked sibling of ``bigkeys``. The reply
+        has ``bigkeys``' shape: ``keys`` (the keyspace
+        size, ``dbsize``) and ``types``, one entry per
+        Redis type name this store answers for TYPE
+        (``string``, ``hash``, ``list``, ``set``, ``zset``,
+        ``stream``): ``count`` keys of that type,
+        ``biggest`` the name of the largest one (None when
+        the type has no keys), ``size`` that key's size,
+        and ``avg_size`` the mean size across the type
+        (0.0 when empty). Size is bytes here, not length:
+        exactly the key's ``memory_usage`` estimate (the
+        same ``_memory_parts`` accounting, so the named
+        key's size agrees with a MEMORY USAGE reply at the
+        same index) — a hash of three huge fields beats a
+        hash of four tiny ones, the ranking ``bigkeys``
+        cannot see. It inherits that estimate's limits: it
+        is this node's representation, not RSS, and the
+        access-metadata part is node-local, so two nodes
+        can honestly differ by that entry and, on a near
+        tie, name different biggest keys, the way Redis
+        replicas' allocator figures differ; the dataset
+        and deadline parts agree on every node at the same
+        index. Ties break to the lexicographically
+        smallest key name. A geo set counts as a zset and
+        a HyperLogLog as a string, as TYPE answers.
+        One pass over the keyspace: O(keyspace), where
+        redis-cli pays a SCAN plus a MEMORY USAGE call per
+        key — the honest cost, paid server-side in one
+        read instead of over the wire. A non-string value
+        raises TypeError, like ``bigkeys``. Pure read: no
+        log entry, no state change, and no access noted on
+        any key."""
+        types = {name: {"count": 0, "biggest": None,
+                        "size": 0, "total": 0}
+                 for name in ("string", "hash", "list", "set",
+                              "zset", "stream")}
+        for key, value in self._data.items():
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"memkeys failed: value of {key!r} "
+                    "is not a string")
+            if is_hash(value):
+                name = "hash"
+            elif is_list(value):
+                name = "list"
+            elif is_set(value):
+                name = "set"
+            elif is_geo(value) or is_zset(value):
+                name = "zset"
+            elif is_stream(value):
+                name = "stream"
+            else:
+                name = "string"
+            dataset, overhead = self._memory_parts(key, value)
+            size = dataset + overhead
+            entry = types[name]
+            entry["count"] += 1
+            entry["total"] += size
+            if (entry["biggest"] is None
+                    or size > entry["size"]
+                    or (size == entry["size"]
+                        and key < entry["biggest"])):
+                entry["biggest"] = key
+                entry["size"] = size
+        return {
+            "keys": len(self._data),
+            "types": {
+                name: {
+                    "count": entry["count"],
+                    "biggest": entry["biggest"],
+                    "size": entry["size"],
+                    "avg_size": (entry["total"]
+                                 / entry["count"]
+                                 if entry["count"] else 0.0),
+                }
+                for name, entry in types.items()
+            },
+        }
+
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:
         ``"none"`` when the key does not exist, else

@@ -9007,3 +9007,67 @@ entries left in `log.jsonl` are dropped by their index on reload.
   MEMORY USAGE estimate (redis-cli `--memkeys`), the
   byte-ranked sibling of BIGKEYS as a linearizable
   read.
+  Since v0.174.0 the largest key of each type by
+  memory estimate is one read: `memkeys`
+  (`Session.memkeys()`, `client.memkeys(addr)`) answers
+  `memkeys` — redis-cli `--memkeys` as a single request
+  instead of a client-side SCAN walk calling MEMORY
+  USAGE per key, the byte-ranked sibling of BIGKEYS.
+  The reply has BIGKEYS' shape: `keys` (the keyspace
+  size) and `types`, one entry per type name TYPE
+  answers (`string`, `hash`, `list`, `set`, `zset`,
+  `stream`): `count` keys of that type, `biggest` the
+  largest one's name (nil when the type has none),
+  `size` that key's size, and `avg_size` the mean size
+  across the type. Size is bytes here, not length:
+  exactly the key's `memory usage` estimate, so the
+  named key's size agrees with a MEMORY USAGE reply at
+  the same index, and a hash of three huge fields beats
+  a hash of four tiny ones — the ranking BIGKEYS'
+  length measure cannot see. It inherits that
+  estimate's limits: this node's representation, not
+  RSS, and the access-metadata part is node-local, so
+  two nodes can honestly differ by that entry and, on a
+  near tie, name different biggest keys, the way Redis
+  replicas' allocator figures differ. A geo set counts
+  as a zset and a HyperLogLog as a string sized by its
+  register blob, exactly as TYPE answers for both, and
+  ties break to the lexicographically smallest key
+  name. Like BIGKEYS and MEMORY it is a data read, not
+  node-local introspection like INFO: which keys hold
+  the bytes is a fact about the replicated keyspace, so
+  it rides the same ReadIndex/lease path — the keyspace
+  measured is the committed one as of the read index
+  the reply names, a session read carries the same
+  watermark a get would, a follower redirects to the
+  leader, and a stale read is served from a follower
+  lease. MEMKEYS takes no arguments; an extra field is
+  a client error, and the scan notes no access on any
+  key it measures. Not a pipeline op: the pipeline
+  carries writes only. `tests/test_memkeys.py` proves
+  it: store-level the empty keyspace answering every
+  type empty, the biggest and average per type across
+  all six types agreeing with `memory_usage`, deletion
+  promoting the runner-up, bytes beating length for
+  hashes (the inverse of BIGKEYS), ties breaking to
+  the smallest name, a geo set counting as a zset, an
+  HLL as the biggest string, the scan noting no
+  access, and a non-string value raising; and
+  cluster-level the linearizable read with its read
+  index, bad arguments as client errors, a follower
+  redirect agreeing with the leader, a wall-expired
+  biggest key dropping out, a stale scan from a
+  follower lease, and session read-your-writes, module
+  (against a follower), pipeline rejection, and CLI
+  end to end. The honest limit is the cost and the
+  estimate: one pass over the whole keyspace, O(keyspace)
+  paid server-side in one read where redis-cli pays a
+  SCAN plus a MEMORY USAGE call per key over the wire,
+  and a byte ranking only as honest as the per-key
+  estimate behind it. The roadmap is exhausted again,
+  so the next real thing is a new roadmap item grounded
+  in this project's purpose, proposed by the next run
+  — candidate: HOTKEYS, the most-accessed keys by LFU
+  frequency (redis-cli `--hotkeys`, off the access
+  metadata OBJECT FREQ already reads) as a linearizable
+  read.

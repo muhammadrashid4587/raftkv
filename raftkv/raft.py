@@ -4469,6 +4469,44 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_memkeys(self, msg: dict) -> dict:
+        """Serve the largest key of each type by memory
+        estimate — redis-cli ``--memkeys`` (v0.174.0), the
+        byte-ranked sibling of BIGKEYS, as one read
+        instead of a client-side SCAN walk calling MEMORY
+        USAGE per key. This is a data read, not node-local
+        introspection like INFO: which keys hold the bytes
+        is a fact about the replicated keyspace, so it
+        rides the same ReadIndex/lease path as
+        ``bigkeys`` / ``memory`` — one leadership
+        confirmation and one apply wait, the keyspace
+        measured being the committed one as of the read
+        index it names, exactly as linearizable, a session
+        read carrying the same watermark a get would, and
+        a stale read served from a follower lease (whose
+        access-metadata estimates may honestly differ by
+        that node-local entry, as MEMORY's do). The reply
+        carries ``memkeys`` (see ``KVStore.memkeys`` for
+        the shape and the byte measure) plus the same
+        ``read_index`` / ``read_term`` a single read
+        carries. MEMKEYS takes no arguments; an extra
+        field beyond the read's own session fields is a
+        client error. The scan notes no access on any key
+        it measures. Not a pipeline op: the pipeline
+        carries writes only."""
+        if set(msg) - {"type", "op", "client_id",
+                       "min_commit_index", "session_term",
+                       "stale_ok"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "memkeys takes no arguments"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(memkeys=True,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_scan(self, msg: dict) -> dict:
         """Serve one page of the keyspace: the keys from
         ``cursor`` on, at most ``count`` keys examined,
@@ -5182,6 +5220,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_bigkeys(msg)
+        if op == "memkeys":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_memkeys(msg)
         if op == "scan":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -10818,6 +10861,7 @@ class RaftNode:
                     exists_keys: list[str] | None = None,
                     dbsize: bool = False,
                     bigkeys: bool = False,
+                    memkeys: bool = False,
                     keyscan: bool = False,
                     keyscan_cursor: int = 0,
                     keyscan_match: str | None = None,
@@ -11029,7 +11073,14 @@ class RaftNode:
         field — measured off the applied state machine the
         same way, so the keyspace measured is the committed
         one at the read index the reply names; the scan
-        notes no access on any key. ``keyscan``
+        notes no access on any key. ``memkeys`` serves
+        the largest key of each type by MEMORY USAGE
+        estimate instead — redis-cli ``--memkeys``, in the
+        reply's ``memkeys`` field — measured off the
+        applied state machine the same way, so the
+        keyspace measured is the committed one at the read
+        index the reply names; the scan notes no access on
+        any key. ``keyscan``
         serves one page of the keyspace instead — the keys
         from ``keyscan_cursor`` on, at most ``keyscan_count``
         keys examined, filtered by the glob in
@@ -11593,6 +11644,19 @@ class RaftNode:
                 # memory queries' are.
                 try:
                     return {"bigkeys": self.sm.bigkeys()}
+                except TypeError as e:
+                    return {"status": "error", "error": str(e)}
+            if memkeys:
+                # The largest key of each type by memory
+                # estimate — redis-cli --memkeys.
+                # Wall-expired keys were purged above, so
+                # no type names a key a get would call
+                # missing. A non-string value is a client
+                # error, from the store's own validation,
+                # carried the same way the bigkeys scan's
+                # is.
+                try:
+                    return {"memkeys": self.sm.memkeys()}
                 except TypeError as e:
                     return {"status": "error", "error": str(e)}
             if keyscan:
