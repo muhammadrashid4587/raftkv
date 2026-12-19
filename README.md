@@ -8671,3 +8671,49 @@ entries left in `log.jsonl` are dropped by their index on reload.
   project's purpose, proposed by the next run —
   candidate: UNLINK, deleting keys as one replicated log
   entry.
+  Since v0.168.0 UNLINK is here: `unlink`
+  (`Session.unlink(keys)`, `client.unlink(addr, keys)`,
+  `unlink k1 k2 ...` on the CLI, and a pipeline op)
+  removes the named keys as one replicated log entry —
+  Redis UNLINK, with the reply carrying `unlink`, how
+  many keys actually went (a missing key counts 0, a key
+  named twice counts once). It is a write like `del`,
+  except many keys at once and a count: group-commit
+  batching, dedup by session id (a retry returns the
+  first attempt's count instead of unlinking keys
+  recreated since), the response's index advancing a
+  session's watermark, and an unlink asked of a follower
+  redirecting to the leader instead of deleting only
+  locally, so every replica removes the same keys at the
+  same log position. Values of every kind, both kinds of
+  deadline, the sorted-index entries, and the local
+  access metadata go with their keys, so a recreated key
+  inherits nothing from the unlinked one; one `del` watch
+  event fires per key actually removed, in the order
+  named, all at the entry's index — missing and repeated
+  names fire nothing. Keys are a list of 1 to 1000
+  strings, the same cap an `exists` batch carries, so one
+  frame and one log entry stay bounded; a bad list or an
+  extra field is a client error that appends nothing.
+  `tests/test_unlink.py` proves it: every value kind,
+  both deadline kinds, duplicate and missing names, and
+  bad key lists at the store level, the cluster unlink
+  through a follower redirect with ordered `del` watch
+  events at the entry's index, argument errors removing
+  nothing, a dedup retry returning the first count and
+  sparing keys recreated since, and session, module
+  (against a follower), pipeline (in order, malformed
+  rejected in position), and CLI end to end. The honest
+  limit is the one Redis's name promises and this store
+  does not: there is no asynchronous reclamation — no
+  lazy-free thread — so the values drop synchronously at
+  apply time on every replica. The observable semantics
+  are Redis's (the keys are gone at the entry's position
+  and the count is exact), but a huge value costs its
+  drop on the apply path, exactly as a `del` does; the
+  win over repeated `del` is one entry, one fsync, and
+  the count, not a cheaper free. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: DEL with many keys and a count,
+  Redis's own multi-key form.

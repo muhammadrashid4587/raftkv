@@ -1741,7 +1741,8 @@ class KVStore:
         "zinterstore", "zrangestore", "zdiffstore", "xadd", "xtrim", "xdel", "xgroup_create", "xreadgroup",
         "xreadgroup_multi", "xack",
         "xclaim", "xautoclaim", "xgroup_setid", "xgroup_destroy",
-        "xgroup_delconsumer", "xgroup_createconsumer", and "flushdb" —
+        "xgroup_delconsumer", "xgroup_createconsumer", "flushdb",
+        and "unlink" —
         and None for del, whose outcome is always ok. The result is
         what the leader hands back to the waiting client and what the
         dedup table caches for retries, so it must be a pure function
@@ -1988,6 +1989,24 @@ class KVStore:
             # table are not keyspace and are untouched.
             return {"type": "client_response", "status": "ok",
                     "flushdb": self.flushdb()}
+        elif op == "unlink":
+            # Remove the named keys as one log entry, Redis
+            # UNLINK (v0.168.0): like DEL, except many keys at
+            # once and the reply carries how many actually
+            # went. Redis reclaims the memory asynchronously;
+            # here there is no lazy-free thread, so the values
+            # drop synchronously at apply time on every
+            # replica — the key is gone at this entry's
+            # position either way, which is the observable
+            # semantics, and no replica can disagree about it.
+            # A missing key removes nothing and a key named
+            # twice counts once, as in Redis; deadlines and
+            # access metadata go with each removed key. The
+            # count is decided here, at apply time, so a dedup
+            # retry returns the first attempt's count instead
+            # of unlinking keys recreated since.
+            return {"type": "client_response", "status": "ok",
+                    "unlink": self.unlink(command["keys"])}
         elif op == "expire":
             # Set a deadline on an existing key: the key is purged
             # when the log reaches ``index + ttl_entries``, exactly
@@ -10016,6 +10035,41 @@ class KVStore:
         self._expiry.clear()
         self._wall_expiry.clear()
         self._access.clear()
+        return removed
+
+    def unlink(self, keys: list[str]) -> int:
+        """Remove the named keys and answer how many went —
+        Redis UNLINK. Values of every kind go, with both
+        kinds of deadline, the sorted-index entry, and the
+        local access metadata, so a key recreated after the
+        unlink inherits nothing from the removed one, exactly
+        as after a ``del``. A missing key is a no-op and a
+        key named twice counts once (the second naming finds
+        it already gone), as in Redis. Unlike Redis there is
+        no asynchronous reclamation: the values drop here,
+        synchronously, at apply time on every replica — the
+        observable semantics (the key is gone at this log
+        position, the count is exact) are Redis's, the
+        lazy-free performance trick is not claimed. Raises
+        ValueError when ``keys`` is not a list of 1-1000
+        strings — the same cap an exists batch carries, so
+        one log entry stays bounded. Called only from
+        ``apply`` for a committed ``unlink`` entry."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            raise ValueError("unlink takes a list of 1-1000 keys")
+        removed = 0
+        for key in keys:
+            if key in self._data:
+                removed += 1
+                del self._data[key]
+                idx = bisect.bisect_left(self._keys, key)
+                if idx < len(self._keys) and self._keys[idx] == key:
+                    del self._keys[idx]
+            self._expiry.pop(key, None)
+            self._wall_expiry.pop(key, None)
+            self._access.pop(key, None)
         return removed
 
     def touch(self, keys: list[str],

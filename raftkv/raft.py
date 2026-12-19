@@ -1800,7 +1800,7 @@ class RaftNode:
                 # xack, xclaim,
                 # xautoclaim, xgroup_setid,
                 # xgroup_destroy, xgroup_delconsumer, and
-                # xgroup_createconsumer:
+                # xgroup_createconsumer, flushdb, and unlink:
                 # their outcome is decided here, at this exact point
                 # in the log, so the result is recorded in the dedup
                 # table
@@ -1820,6 +1820,22 @@ class RaftNode:
                 # key, sorted, at this index.
                 flush_keys = (self.sm.all_keys()
                               if op == "flushdb" else [])
+                # An unlink removes the named keys that exist
+                # at this entry: capture them (in the order
+                # named, each once, after the expiry purges
+                # above) so the watch branch below can fire
+                # one del per key actually removed — a missing
+                # or repeated name fires nothing.
+                if op == "unlink":
+                    present = set(self.sm.all_keys())
+                    named = entry["command"].get("keys")
+                    unlink_keys = [
+                        k for k in dict.fromkeys(
+                            named if isinstance(named, list)
+                            else [])
+                        if k in present]
+                else:
+                    unlink_keys = []
                 result = self.sm.apply(entry["command"], self.last_applied)
                 self._record_dedup(entry["command"], result,
                                    self.last_applied, entry["term"])
@@ -1879,6 +1895,14 @@ class RaftNode:
                     # the keyspace empty exactly where it
                     # emptied. An empty flush fires nothing.
                     for key in flush_keys:
+                        self.watch.notify(key, None, "del",
+                                          index=self.last_applied)
+                elif op == "unlink":
+                    # One del per key the unlink actually
+                    # removed, in the order named, all at this
+                    # entry's index; missing and repeated names
+                    # fire nothing.
+                    for key in unlink_keys:
                         self.watch.notify(key, None, "del",
                                           index=self.last_applied)
                 elif (op == "cas" and result is not None
@@ -2777,7 +2801,7 @@ class RaftNode:
                            "xgroup_setid",
                            "xgroup_destroy", "xgroup_delconsumer",
                            "xgroup_createconsumer",
-                           "xclaim", "xautoclaim", "flushdb")
+                           "xclaim", "xautoclaim", "flushdb", "unlink")
                         and result is not None
                         and self.role == "leader"):
                     # Record the outcome only when a local waiter is
@@ -2797,7 +2821,7 @@ class RaftNode:
                     # xreadgroup,
                     # xreadgroup_multi, xack,
                     # xgroup_setid, xgroup_destroy, xgroup_delconsumer,
-                    # xgroup_createconsumer, and flushdb are
+                    # xgroup_createconsumer, flushdb, and unlink are
                     # the ops whose apply returns a result — a del
                     # returns None and has nothing to record.
                     key = _dedup_key(entry["command"])
@@ -4547,6 +4571,47 @@ class RaftNode:
                 command[field] = msg[field]
         return self._submit_write(command)
 
+    def _on_unlink(self, msg: dict) -> dict:
+        """Serve a multi-key delete: remove the named keys as
+        one replicated log entry and answer how many went —
+        Redis UNLINK (v0.168.0). This is a write, like
+        ``del`` / ``flushdb``: it rides the same write path
+        (group-commit batching, dedup by session id — a retry
+        returns the first attempt's count instead of
+        unlinking keys recreated since — and the response's
+        log index/term advancing a session's watermark), so
+        every replica removes the same keys at the same log
+        position and a follower redirects to the leader
+        instead of deleting only locally. Redis reclaims the
+        memory asynchronously; here the values drop
+        synchronously at apply time on every replica, which
+        is the observable semantics — the keys are gone at
+        the entry's position and the reply's ``unlink`` count
+        is exact (a missing key counts 0, a key named twice
+        counts once). Keys are a list of 1 to MAX_MGET_KEYS
+        strings — the same cap as an exists batch, so one
+        frame and one log entry stay bounded — validated
+        here, and an extra field beyond the write's own
+        session fields is a client error; either appends
+        nothing. It is a pipeline op, like every other
+        write."""
+        if set(msg) - {"type", "op", "keys", "client_id",
+                       "request_id"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "unlink takes keys only"}
+        keys = msg.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > MAX_MGET_KEYS
+                or not all(isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "unlink takes a list of 1-"
+                             f"{MAX_MGET_KEYS} keys"}
+        command: dict = {"op": "unlink", "keys": list(keys)}
+        for field in ("client_id", "request_id"):
+            if msg.get(field):
+                command[field] = msg[field]
+        return self._submit_write(command)
+
     def _on_touch(self, msg: dict) -> dict:
         """Serve a touch count: how many of the named keys
         exist — Redis TOUCH, a key named twice counting twice
@@ -4953,6 +5018,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_flushdb(msg)
+        if op == "unlink":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_unlink(msg)
         if op == "touch":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",

@@ -751,6 +751,7 @@ class Session:
             {"op": "set", "key": k, "value": v, "exat": t}
             {"op": "set", "key": k, "value": v, "pxat": t}
             {"op": "del", "key": k}
+            {"op": "unlink", "keys": [k1, k2, ...]}
             {"op": "cas", "key": k, "expected": e, "value": v}
             {"op": "incr", "key": k, "by": n}
             {"op": "incrbyfloat", "key": k, "by": x}
@@ -906,6 +907,28 @@ class Session:
         flushed keys. Deadlines and access metadata go with
         their keys; the log and dedup table are untouched."""
         return self._write({"type": "client", "op": "flushdb"})
+
+    def unlink(self, keys: list[str]) -> dict:
+        """Remove the named keys, Redis UNLINK: one replicated
+        log entry removes them all at its position on every
+        replica, and the reply carries ``unlink``, how many
+        actually went (a missing key counts 0, a key named
+        twice counts once). Like ``delete`` but many keys
+        and a count; unlike Redis there is no asynchronous
+        reclamation — the values drop synchronously at apply
+        time, which is the observable semantics. A write: it
+        carries a session request id (a retry returns the
+        first attempt's count instead of unlinking keys
+        recreated since) and advances the write watermark. A
+        key list that is not 1-1000 strings is a client
+        error and never goes on the wire."""
+        if (not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or any(not isinstance(k, str) for k in keys)):
+            return {"type": "client_response", "status": "error",
+                    "error": "unlink takes a list of 1-1000 keys"}
+        return self._write({"type": "client", "op": "unlink",
+                            "keys": list(keys)})
 
     def cas(self, key: str, expected: str, value: str) -> dict:
         return self._write({"type": "client", "op": "cas", "key": key,
@@ -6180,6 +6203,8 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
     1..1000000) and the bare boolean flags ``nx`` / ``xx`` /
     ``keepttl`` / ``get`` — NX and XX never together, KEEPTTL never with
     a TTL — ``del`` a string key, ``flushdb`` no fields at all (it names no key — it clears them all),
+    ``unlink`` a non-empty list of at most 1000 string keys
+    and nothing else (it names its keys, not one key),
     ``cas`` a string key, expected, and value, ``incr`` a string
     key and an integer ``by`` (default 1), ``incrbyfloat`` a string
     key and a finite number ``by`` (default 1.0), ``setnx`` a string key
@@ -6309,7 +6334,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                                "(STORE is not allowed) and "
                                "the pipeline carries writes "
                                "only"}
-    if name not in ("set", "del", "flushdb", "cas", "incr", "incrbyfloat",
+    if name not in ("set", "del", "flushdb", "unlink", "cas", "incr", "incrbyfloat",
                     "setnx", "msetnx", "getset",
                     "append", "getdel", "rename", "renamenx", "copy",
                     "sort", "restore",
@@ -6334,7 +6359,7 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                     "expireat",
                     "pexpireat", "pexpire", "persist"):
         return None, {"type": "client_response", "status": "error",
-                      "error": "pipeline op must be set, del, flushdb, cas, "
+                      "error": "pipeline op must be set, del, flushdb, unlink, cas, "
                                "incr, incrbyfloat, setnx, msetnx, getset, append, "
                                "getdel, rename, renamenx, copy, "
                                "sort (with store), restore, "
@@ -6358,6 +6383,22 @@ def _pipeline_op_message(op) -> tuple[dict | None, dict | None]:
                       "status": "error",
                       "error": "pipeline flushdb takes no "
                                "arguments"}
+    if name == "unlink":
+        # UNLINK names its keys in ``keys``, not one ``key``,
+        # in a pipeline as on the wire: a list of 1-1000
+        # strings and no other field, validated here so a
+        # malformed one never goes on the wire.
+        keys = op.get("keys")
+        if (set(op) - {"op", "keys"}
+                or not isinstance(keys, list) or not keys
+                or len(keys) > 1000
+                or not all(isinstance(k, str) for k in keys)):
+            return None, {"type": "client_response",
+                          "status": "error",
+                          "error": "pipeline unlink takes a list "
+                                   "of 1-1000 keys only"}
+        return {"type": "client", "op": "unlink",
+                "keys": list(keys)}, None
     key = op.get("key")
     if name not in ("zmpop", "msetnx", "lmpop", "flushdb") \
             and not isinstance(key, str):
@@ -8659,6 +8700,30 @@ def flushdb(node_addr: tuple[str, int],
     caller that needs at-most-once against a lost reply
     uses ``Session.flushdb`` instead."""
     return request(node_addr, {"type": "client", "op": "flushdb"},
+                   timeout=timeout)
+
+
+def unlink(node_addr: tuple[str, int], keys: list[str],
+           timeout: float = 12.0) -> dict:
+    """Remove the named keys, following leader redirects like
+    ``request`` — Redis UNLINK.
+
+    One replicated log entry removes them all at its position
+    on every replica; the reply is the plain unlink response
+    (``status`` ``ok`` with ``unlink``, how many actually
+    went — a missing key counts 0, a key named twice counts
+    once — plus the entry's ``index`` / ``term``). No session
+    id rides along, so a caller that needs at-most-once
+    against a lost reply uses ``Session.unlink`` instead. A
+    key list that is not 1-1000 strings never goes on the
+    wire and returns the server's error shape instead."""
+    if (not isinstance(keys, list) or not keys
+            or len(keys) > 1000
+            or any(not isinstance(k, str) for k in keys)):
+        return {"type": "client_response", "status": "error",
+                "error": "unlink takes a list of 1-1000 keys"}
+    return request(node_addr, {"type": "client", "op": "unlink",
+                               "keys": list(keys)},
                    timeout=timeout)
 
 
@@ -13057,6 +13122,23 @@ def main(argv: list[str] | None = None) -> int:
     p_flushdb.add_argument("--request-id", default=None,
                            help="id of this write within the "
                                 "client session")
+    p_unlink = sub.add_parser(
+        "unlink",
+        help="remove the named keys and print how many went, "
+             "Redis UNLINK; one replicated log entry removes "
+             "them all on every replica (a missing key counts "
+             "0, a key named twice counts once)")
+    p_unlink.add_argument("keys", nargs="+",
+                          help="keys to remove, in order")
+    p_unlink.add_argument("--client-id", default=None,
+                          help="session id for at-most-once "
+                               "writes: a retry with the same "
+                               "client id + request id returns "
+                               "the first attempt's count "
+                               "instead of unlinking again")
+    p_unlink.add_argument("--request-id", default=None,
+                          help="id of this write within the "
+                               "client session")
     p_touch = sub.add_parser(
         "touch",
         help="touch the named keys and print how many exist "
@@ -15355,7 +15437,7 @@ def main(argv: list[str] | None = None) -> int:
                         for i in range(0, len(args.pairs), 2)]
     elif op == "mget":
         msg["keys"] = args.keys
-    elif op in ("exists", "touch"):
+    elif op in ("exists", "touch", "unlink"):
         msg["keys"] = args.keys
     elif op in ("sinter", "sunion", "sdiff"):
         msg["keys"] = args.keys
@@ -15929,7 +16011,7 @@ def main(argv: list[str] | None = None) -> int:
         msg["increment"] = args.increment
     if op in ("zpopmin", "zpopmax"):
         msg["count"] = args.count
-    if op in ("set", "del", "flushdb", "cas", "mset", "msetnx", "expire",
+    if op in ("set", "del", "flushdb", "unlink", "cas", "mset", "msetnx", "expire",
               "incr",
               "incrbyfloat", "setnx",
               "getset", "append", "getdel", "rename", "renamenx",
@@ -16041,6 +16123,8 @@ def main(argv: list[str] | None = None) -> int:
             print(picked if picked is not None else "(nil)")
         elif op == "flushdb":
             print(resp.get("flushdb"))
+        elif op == "unlink":
+            print(resp.get("unlink"))
         elif op == "touch":
             print(resp.get("touch"))
         elif op == "type":
