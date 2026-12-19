@@ -1200,6 +1200,38 @@ class Session:
         last_resp["pages"] = pages
         return last_resp
 
+    def randomkey(self) -> dict:
+        """Ask for one key picked uniformly from the keyspace:
+        the reply carries ``randomkey`` — Redis RANDOMKEY,
+        None when the store is empty. It rides the same
+        ReadIndex path as ``get`` / ``dbsize``, so it carries
+        the same session watermark and advances the read
+        watermark from the reply's ``read_index`` exactly the
+        same way: a pick after your own write draws from a
+        keyspace that includes the key that write created,
+        and a later read never goes backwards past it. The
+        named key existed at that read index; it can still be
+        deleted before a following get, which is the
+        command."""
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "randomkey",
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def touch(self, keys: list[str]) -> dict:
         """Touch ``keys``: the reply carries ``touch`` — how
         many of them exist, a key named twice counting twice
@@ -8595,6 +8627,25 @@ def scan_all(node_addr: tuple[str, int],
     return last_resp
 
 
+def randomkey(node_addr: tuple[str, int],
+              timeout: float = 12.0) -> dict:
+    """Ask for one key picked uniformly from the keyspace,
+    following leader redirects like ``request`` — Redis
+    RANDOMKEY.
+
+    One request serves the pick through the leader's
+    ReadIndex path, so the named key existed in the
+    committed state as of one read index, exactly as
+    linearizable as a ``get``; every value kind is equally
+    likely. The reply is the plain randomkey response
+    (``status`` ``ok`` with ``randomkey`` — None when the
+    store is empty — plus the ``read_index`` / ``read_term``
+    the pick was drawn at)."""
+    return request(node_addr,
+                   {"type": "client", "op": "randomkey"},
+                   timeout=timeout)
+
+
 def flushdb(node_addr: tuple[str, int],
             timeout: float = 12.0) -> dict:
     """Remove every key in the store, following leader
@@ -12984,6 +13035,13 @@ def main(argv: list[str] | None = None) -> int:
                                  "zset", "stream"],
                         help="only keys of this type, Redis's "
                              "TYPE filter")
+    sub.add_parser(
+        "randomkey",
+        help="print one key picked uniformly from the "
+             "keyspace, Redis RANDOMKEY ((nil) when empty); a "
+             "linearizable read like dbsize, so a follower "
+             "redirects to the leader instead of picking from "
+             "its own possibly-lagging keyspace")
     p_flushdb = sub.add_parser(
         "flushdb",
         help="remove every key in the store and print how "
@@ -15978,6 +16036,9 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "scan":
             print(json.dumps({"cursor": resp.get("cursor"),
                               "keys": resp.get("keys")}))
+        elif op == "randomkey":
+            picked = resp.get("randomkey")
+            print(picked if picked is not None else "(nil)")
         elif op == "flushdb":
             print(resp.get("flushdb"))
         elif op == "touch":

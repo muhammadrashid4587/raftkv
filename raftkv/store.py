@@ -9887,6 +9887,36 @@ class KVStore:
         never includes a key a ``get`` would call missing."""
         return len(self._data)
 
+    def randomkey(self, rand: float | None = None) -> str | None:
+        """One key picked uniformly from the keyspace, or None
+        when the store is empty — Redis RANDOMKEY. The pick is
+        a uniform index into the sorted key index (the same
+        index ``scan`` / ``keys`` walk), so every key — every
+        value kind alike, an empty string value included — is
+        equally likely and the cost is O(1): no enumeration of
+        the keyspace, no rejection sampling over a hash table
+        the way Redis itself picks. ``rand`` (a [0, 1) draw)
+        is injectable so tests are deterministic, like
+        ``note_access``; production callers pass nothing and
+        get ``random.random()``. A draw outside [0, 1) raises
+        ValueError rather than silently clamping to an end
+        key. Pure read: no log entry, no state change, and no
+        access noted on the picked key (naming a key is not
+        reading it, like ``scan``). Keys whose deadline has
+        passed are not special-cased here: log-entry expiry
+        removes them at apply time and the read path purges
+        wall-expired keys before picking (see
+        ``_serve_read``), so the key a client sees is never
+        one a ``get`` would call missing."""
+        if not self._keys:
+            return None
+        draw = random.random() if rand is None else rand
+        if (not isinstance(draw, (int, float))
+                or isinstance(draw, bool)
+                or not 0.0 <= draw < 1.0):
+            raise ValueError("randomkey rand must be in [0, 1)")
+        return self._keys[int(draw * len(self._keys))]
+
     def scan(self, cursor: int = 0, match: str | None = None,
              count: int = 10, key_type: str | None = None
              ) -> tuple[int, list[str]]:

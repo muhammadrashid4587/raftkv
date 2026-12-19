@@ -4480,6 +4480,42 @@ class RaftNode:
                                 session_term=session_term,
                                 stale_ok=bool(msg.get("stale_ok")))
 
+    def _on_randomkey(self, msg: dict) -> dict:
+        """Serve one key picked uniformly from the keyspace, or
+        None when it is empty — Redis RANDOMKEY (v0.167.0).
+        This is a data read, not a replicated write and not
+        node-local introspection: the pick is a fact about the
+        replicated keyspace, so it rides the same
+        ReadIndex/lease path as ``dbsize`` / ``scan`` — one
+        leadership confirmation and one apply wait, the key
+        drawn from the committed state as of the read index
+        the reply names, exactly as linearizable (the named
+        key existed at that index; a delete committed after
+        it can still remove the key before a following get),
+        a session read carrying the same watermark a get
+        would, and a stale pick served from a follower lease.
+        The randomness is the serving node's alone and is
+        never replicated: nothing is appended, so two picks
+        at the same read index can name different keys, which
+        is the command. The reply carries ``randomkey`` plus
+        the same ``read_index`` / ``read_term`` a single read
+        carries. RANDOMKEY takes no arguments, as in Redis;
+        an extra field beyond the read's own session fields
+        is a client error. Not a pipeline op: the pipeline
+        carries writes only."""
+        if set(msg) - {"type", "op", "client_id",
+                       "min_commit_index", "session_term",
+                       "stale_ok"}:
+            return {"type": "client_response", "status": "error",
+                    "error": "randomkey takes no arguments"}
+        min_index, session_term, error = self._parse_read_params(msg)
+        if error is not None:
+            return error
+        return self._serve_read(randomkey=True,
+                                min_index=min_index,
+                                session_term=session_term,
+                                stale_ok=bool(msg.get("stale_ok")))
+
     def _on_flushdb(self, msg: dict) -> dict:
         """Serve a keyspace clear: remove every key as one
         replicated log entry — Redis FLUSHDB (v0.165.0). This
@@ -4907,6 +4943,11 @@ class RaftNode:
                 return {"type": "client_response", "status": "error",
                         "error": "this node was removed from the cluster"}
             return self._on_scan(msg)
+        if op == "randomkey":
+            if self._is_removed():
+                return {"type": "client_response", "status": "error",
+                        "error": "this node was removed from the cluster"}
+            return self._on_randomkey(msg)
         if op == "flushdb":
             if self._is_removed():
                 return {"type": "client_response", "status": "error",
@@ -10522,6 +10563,7 @@ class RaftNode:
                     keyscan_match: str | None = None,
                     keyscan_count: int = 10,
                     keyscan_type: str | None = None,
+                    randomkey: bool = False,
                     touch_keys: list[str] | None = None,
                     type_key: str | None = None,
                     object_key: str | None = None,
@@ -10726,7 +10768,13 @@ class RaftNode:
         when the scan is done, Redis SCAN — read off the
         applied state machine the same way, so it is exactly
         as linearizable as a ``get``; enumerating the keyspace
-        notes no access on any key in it.
+        notes no access on any key in it. ``randomkey``
+        serves one key picked uniformly from the keyspace
+        instead — None when it is empty, Redis RANDOMKEY —
+        drawn off the applied state machine the same way, so
+        the named key existed at the read index the reply
+        names; the draw itself is serving-node randomness,
+        never replicated, and notes no access on the pick.
         ``touch_keys`` serves a touch count instead — how
         many of those keys exist, a key named twice counting
         twice, Redis TOUCH — read off the applied state
@@ -11248,6 +11296,13 @@ class RaftNode:
                     keyscan_cursor, keyscan_match, keyscan_count,
                     keyscan_type)
                 return {"cursor": next_cursor, "keys": page}
+            if randomkey:
+                # One key picked uniformly from the keyspace,
+                # None when empty — Redis RANDOMKEY.
+                # Wall-expired keys were purged above, so the
+                # pick never names a key a get would call
+                # missing.
+                return {"randomkey": self.sm.randomkey()}
             if scan_prefix is not None:
                 # One page off the state machine's sorted index:
                 # bisect to the cursor, then walk at most the page

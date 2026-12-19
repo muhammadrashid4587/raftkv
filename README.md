@@ -8623,3 +8623,51 @@ entries left in `log.jsonl` are dropped by their index on reload.
   this project's purpose, proposed by the next run —
   candidate: RANDOMKEY, one key picked from the keyspace
   as a linearizable read.
+  Since v0.167.0 RANDOMKEY is here: `randomkey`
+  (`Session.randomkey()`, `client.randomkey(addr)`,
+  `randomkey` on the CLI) picks one key uniformly from the
+  keyspace — Redis RANDOMKEY, `(nil)` on the CLI and a null
+  `randomkey` in the reply when the store is empty, every
+  value kind (and an empty string value) equally likely.
+  The pick is a uniform index into the sorted key index
+  `scan` and `keys` walk, so it costs O(1) with no
+  enumeration and no rejection sampling over a hash table
+  the way Redis itself picks. It is a data read, not a
+  replicated write and not node-local introspection: it
+  rides the same ReadIndex/lease path as `dbsize` and
+  `scan` — one leadership confirmation and one apply wait,
+  the key drawn from the committed state as of the
+  `read_index` / `read_term` the reply names, exactly as
+  linearizable (the named key existed at that index), a
+  session pick carrying the same watermark a get would,
+  and a stale pick served from a follower lease; a plain
+  pick asked of a follower redirects to the leader. The
+  randomness is the serving node's alone and is never
+  replicated — nothing is appended, so two picks at the
+  same read index can name different keys, which is the
+  command. Wall-expired keys are purged before the draw,
+  like every read, so the pick never names a key a `get`
+  would call missing, and picking notes no access on the
+  key it names. RANDOMKEY takes no arguments; an extra
+  field is a client error. It is not a pipeline op, since
+  the pipeline carries writes only.
+  `tests/test_randomkey.py` proves it: empty, single-key,
+  and uniform-index picks across value kinds at the store
+  level (each quarter of the draw naming its key, a bad
+  draw an error, no access noted, log-TTL expiry), the
+  cluster pick through writes with argument and
+  bad-read-param errors, the follower redirect, a
+  wall-expired sole key dropping to a null pick, a stale
+  pick served from a follower lease, and session
+  (read-your-writes), module (against a follower),
+  pipeline rejection, and CLI end to end including `(nil)`
+  on an empty store. The honest limit is what a sample
+  cannot promise: the key existed at the read index, but
+  a delete committed right after it can remove the key
+  before a following `get`, and repeated picks are
+  independent draws, not a walk — `scan` is the way to see
+  every key once. The roadmap is exhausted again, so the
+  next real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: UNLINK, deleting keys as one replicated log
+  entry.
