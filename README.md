@@ -9531,3 +9531,46 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the dominant kind (redirects vs client errors vs
   apply-time failures) instead of quoting one lumped
   share.
+  Since v0.185.0 DOCTOR names them: the failed-call
+  advice quotes the top errorstats kinds over all non-ok
+  outcomes (`'client_error' 6, 'not_leader' 3,
+  'mismatch' 2 of 11`), counted against that outcome
+  total rather than `failed_calls` — kinds are wider,
+  counting redirects, timeouts, and apply-time failures
+  that are not failed calls — and aims its advice at the
+  dominant kind: redirects at client leader discovery,
+  timeouts at quorum health, client errors at the
+  request, apply-time reasons at the shape of the stored
+  values, and unclassified kinds at this node's own
+  logs. A node whose failures stay under the floor but
+  whose non-ok outcomes clear it (at least five, at
+  least a tenth of calls) on a kind that is not a failed
+  call is named for those outcomes instead of passing as
+  healthy — a follower absorbing a redirect storm now
+  diagnoses as one — while kinds that are failed calls
+  stay judged by the failed-share floor alone, and
+  `wrongtype`, which arrives both ways, takes neither
+  shortcut. A no-issue answer quotes the dominant kind
+  beside the slowest p50 and failed share. Node-local
+  and pure-read like the rest of LATENCY, nothing
+  appended, and the CLI needs no new spelling —
+  `latency doctor` prints the new advice.
+  `tests/test_latency_doctor_errorstats.py` proves it:
+  node-level the failed advice splitting kinds against
+  the outcome total, a redirect storm, timeouts, and
+  apply-time failures each named with their own advice
+  and no failures, failed kinds staying under the
+  failed floor, and the below-floor and no-kind healthy
+  quotes; and cluster-level six real writes landing on
+  a follower diagnosing as a redirect storm over the
+  wire, agreeing with INFO errorstats, through a session
+  and the CLI, logging nothing. The honest limit is the
+  classification it inherits: `client_error` is still
+  one bucket, and `wrongtype` cannot say whether it was
+  rejected before or at apply. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: carry the per-op errorstats
+  kinds in LATENCY LATEST, so the entry DOCTOR's advice
+  quotes against shows the same kind split status and
+  INFO already report.

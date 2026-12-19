@@ -4029,9 +4029,12 @@ class Session:
         lifetime histogram tail over at least 100 calls
         that the recent window may have forgotten, a
         failed-call share worth reporting (at
-        least five failures and a tenth of all calls;
-        failed includes client errors and not_leader
-        redirects), or an ``unknown`` bucket of malformed
+        least five failures and a tenth of all calls,
+        naming the dominant errorstats kind — redirects,
+        timeouts, client errors, and apply-time failures
+        split apart — or a non-ok outcome share clearing
+        the same floor on a kind that is not a failed
+        call), or an ``unknown`` bucket of malformed
         or invented op names — or a no-issue answer quoting
         the slowest p50, the failed share, and the slowest
         lifetime histogram p99, and an empty table examined

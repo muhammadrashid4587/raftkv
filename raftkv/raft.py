@@ -2070,11 +2070,8 @@ class RaftNode:
         the failed-call share (at least
         LATENCY_DOCTOR_MIN_FAILED failures and at least
         LATENCY_DOCTOR_FAILED_SHARE of all calls, naming
-        the op with the most failures; errors include
-        client errors and not_leader redirects, so the
-        advice points at clients landing on followers or
-        sending malformed requests before it points at the
-        node), and an ``unknown`` bucket (malformed or
+        the op with the most failures), and an
+        ``unknown`` bucket (malformed or
         invented op names folded there, v0.176.0). Since
         v0.182.0 the lifetime histogram percentiles LATEST
         now carries are quoted beside the window figures
@@ -2088,7 +2085,18 @@ class RaftNode:
         either a histogram p50 itself at or above the
         floor or a p99 at least LATENCY_DOCTOR_TAIL_RATIO
         times that p50 — a slow tail the retained samples
-        may already have forgotten. With none of those,
+        may already have forgotten. Since v0.185.0 the
+        failed-call advice also names the dominant
+        errorstats kind (v0.184.0) over all non-ok
+        outcomes — redirects, timeouts, client errors,
+        and apply-time failure reasons, which are wider
+        than ``failed_calls`` — with the next kinds beside
+        it and advice aimed at that kind, and a node whose
+        failures stay under the floor but whose non-ok
+        outcomes clear it on a kind that is not a failed
+        call (a not_leader redirect storm, timeouts, CAS
+        mismatches) is named for those outcomes instead
+        of passing as healthy. With none of those,
         the reply says no issue was found and quotes the
         slowest p50, the failed share, and that lifetime
         p99; an empty table says there is nothing to
@@ -2154,6 +2162,73 @@ class RaftNode:
                            for e in latest.values())
         failed_share = (total_failed / total_calls
                         if total_calls else 0.0)
+        # Errorstats kinds (v0.184.0) over every op, so the
+        # failed-call advice can name what actually
+        # dominates instead of one lumped share. Kinds are
+        # wider than failed_calls: redirects, timeouts, and
+        # apply-time failures count here without being
+        # failed calls. Ties break to the smallest kind.
+        kind_totals: dict[str, int] = {}
+        for entry in self._op_latency.values():
+            for kind, count in entry.get(
+                    "errors", {}).items():
+                kind_totals[kind] = (
+                    kind_totals.get(kind, 0) + count)
+        kinds = sorted(kind_totals.items(),
+                       key=lambda kv: (-kv[1], kv[0]))
+        total_outcomes = sum(kind_totals.values())
+
+        def kind_advice(kind: str) -> str:
+            if kind == "not_leader":
+                return ("That is clients landing on a "
+                        "follower or holding a stale leader "
+                        "hint, not work this node accepted "
+                        "and failed: check client leader "
+                        "discovery and whether leadership "
+                        "has been moving.")
+            if kind == "timeout":
+                return ("That is calls waiting out their "
+                        "commit or reply deadline: check "
+                        "quorum health and whether a "
+                        "majority can still ack, before "
+                        "blaming the ops themselves.")
+            if kind in ("client_error", "unknown",
+                        "removed", "in_progress"):
+                return ("That is requests this node "
+                        "rejected before doing work — "
+                        "malformed arguments, invented ops, "
+                        "or a removed member — so fix the "
+                        "client or its configuration before "
+                        "treating this as the node failing.")
+            if kind in ("exception", "error", "other"):
+                return ("That is unclassified or "
+                        "node-side failure, the one shape "
+                        "that does point at this node: "
+                        "check its logs for the exceptions "
+                        "behind the count.")
+            return ("That is an apply-time failure "
+                    "against the stored values (a type or "
+                    "content mismatch the entry committed "
+                    "and then could not apply), so look "
+                    "at what shape the keys hold and "
+                    "whether writers are racing, not at "
+                    "this node's health.")
+
+        def kind_quote() -> str:
+            # Dominant kind plus the runners-up, quoted
+            # against the non-ok outcome total — never
+            # against failed_calls, which excludes some
+            # of these kinds.
+            shown = ", ".join(
+                f"{kind!r} {count}" for kind, count
+                in kinds[:3])
+            return (f"By errorstats kind the non-ok "
+                    f"outcomes are {shown} of "
+                    f"{total_outcomes} (INFO errorstats "
+                    f"has the per-op split; kinds count "
+                    f"redirects, timeouts, and apply-time "
+                    f"failures that failed_calls does "
+                    f"not). " + kind_advice(kinds[0][0]))
         # Slowest recent median; ties break to the smallest
         # op name so the advice is deterministic.
         slow_name, slow = min(
@@ -2274,12 +2349,38 @@ class RaftNode:
                 f"failed ({failed_share:.1%}), most of "
                 f"them {worst_name!r} "
                 f"({worst['failed_calls']} of "
-                f"{worst['calls']}). Failed includes "
-                "client errors and not_leader redirects, "
-                "so check for clients landing on a "
-                "follower or sending malformed requests "
-                "before treating this as the node "
-                "failing work it accepted.")
+                f"{worst['calls']}). "
+                + (kind_quote() if kinds else
+                   "No errorstats kind was recorded "
+                   "beside them, so INFO errorstats "
+                   "cannot split them further."))
+        elif (kinds
+                and total_outcomes
+                >= LATENCY_DOCTOR_MIN_FAILED
+                and total_calls
+                and total_outcomes / total_calls
+                >= LATENCY_DOCTOR_FAILED_SHARE
+                and kinds[0][0] not in (
+                    "client_error", "unknown", "removed",
+                    "in_progress", "exception", "error",
+                    "other", "wrongtype")):
+            # Failures stay under the floor, but non-ok
+            # outcomes that are not failed calls clear it:
+            # a redirect storm or a run of apply-time
+            # mismatches is not a healthy node just
+            # because failed_calls cannot see it. Kinds
+            # that are failed calls (client errors,
+            # exceptions) do not take this path — the
+            # failed-share floor above already judged
+            # them — and wrongtype is excluded because it
+            # arrives both ways.
+            issues.append(
+                f"Non-ok outcomes: {total_outcomes} of "
+                f"{total_calls} call(s) on this node "
+                f"answered non-ok "
+                f"({total_outcomes / total_calls:.1%}) "
+                f"while only {total_failed} counted as "
+                f"failed calls. " + kind_quote())
         if "unknown" in latest:
             unknown = latest["unknown"]
             issues.append(
@@ -2308,6 +2409,13 @@ class RaftNode:
                     f"{life_name!r} "
                     f"{hist_pct(life['histogram_p99_us'])} "
                     f"over {life['calls']} call(s). "
+                    + (f"The dominant non-ok outcome kind "
+                       f"is {kinds[0][0]!r} "
+                       f"({kinds[0][1]} of "
+                       f"{total_outcomes}). "
+                       if kinds else
+                       "No non-ok outcome kind has been "
+                       "recorded. ")
                     + limit)
         return ("Sam, I have a few issues to report:\n\n"
                 + "\n\n".join(f"* {issue}"

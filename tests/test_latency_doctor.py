@@ -90,7 +90,11 @@ class TestLatencyDoctorNode(unittest.TestCase):
         self.assertIn("Failed calls: 7 of 18 call(s)", text)
         self.assertIn("most of them 'bogusop' (6 of 10)",
                       text)
-        self.assertIn("not_leader redirects", text)
+        # Kindless failures count as the 'error' kind
+        # (v0.185.0): the advice names it instead of
+        # lumping redirects into failed calls.
+        self.assertIn("By errorstats kind", text)
+        self.assertIn("'error' 7 of 7", text)
         self.assertIn("Unknown ops: 1 call(s)", text)
         self.assertIn("window maximum, not a lifetime tail",
                       text)
