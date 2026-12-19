@@ -16,6 +16,7 @@ import json
 import math
 import random
 import re
+import sys
 import time
 
 # Signed 64-bit bounds, the range Redis's INCR/INCRBY works in: a
@@ -10351,6 +10352,78 @@ class KVStore:
                 f"object refcount failed: value of {key!r} "
                 "is not a string")
         return 1
+
+    # Amortized per-key container overhead MEMORY USAGE
+    # charges beyond the key and value objects themselves:
+    # one _data dict entry plus one sorted-index slot.
+    # Measured on CPython 3.12, a dict entry amortizes to
+    # roughly 32 bytes and a list slot to 8; the exact
+    # figure moves with capacity and Python version, which
+    # is why the command is an approximation, as Redis's is.
+    _MEMORY_USAGE_OVERHEAD = 40
+    _MEMORY_USAGE_ENTRY_OVERHEAD = 32
+
+    def memory_usage(self, key: str,
+                     samples: int = 5) -> int | None:
+        """Approximate bytes ``key`` occupies on this node —
+        Redis MEMORY USAGE. None when the key does not
+        exist, Redis's nil. The estimate is this store's
+        actual representation, not Redis's: ``sys.getsizeof``
+        of the key and value strings (every value kind is
+        one string blob here — a hash, list, set, zset, geo
+        set, or stream is its marker-JSON blob, a
+        HyperLogLog its register blob — so the blob's size
+        is the value's size, with no nested structure left
+        to walk), plus a fixed amortized charge for the
+        ``_data`` dict entry and the sorted-index slot, plus
+        the same entry charge and the deadline object when
+        the key carries a log-entry or wall-clock deadline,
+        plus the local access-metadata entry when this node
+        has one for the key. That last part is node-local,
+        like OBJECT IDLETIME's clock: a node that noted an
+        access holds an entry a node that has not does not,
+        so two nodes can honestly differ by that entry, the
+        way Redis replicas' allocator figures differ; the
+        key, value, and deadline parts are pure functions
+        of the applied state, so every node at the same
+        index agrees on them. It is not RSS and not an
+        allocator figure: shared interpreter overhead, dict
+        spare capacity, and the log/snapshot copies of the
+        value are not charged to the key. ``samples`` is
+        Redis's SAMPLES count (default 5, 0 samples
+        everything): accepted and validated, but it cannot
+        change the answer here, because there is no nested
+        value for sampling to estimate — the whole blob is
+        always measured. A samples count that is not a
+        non-negative integer (a bool is not one) raises
+        ValueError; a non-string value raises TypeError,
+        like ``object_encoding``. Pure read: no log entry,
+        no state change, and not itself an access."""
+        if (not isinstance(samples, int)
+                or isinstance(samples, bool) or samples < 0):
+            raise ValueError(
+                "memory usage samples must be a "
+                "non-negative integer")
+        value = self._data.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError(
+                f"memory usage failed: value of {key!r} "
+                "is not a string")
+        total = (sys.getsizeof(key) + sys.getsizeof(value)
+                 + self._MEMORY_USAGE_OVERHEAD)
+        for deadlines in (self._expiry, self._wall_expiry):
+            if key in deadlines:
+                total += (self._MEMORY_USAGE_ENTRY_OVERHEAD
+                          + sys.getsizeof(deadlines[key]))
+        entry = self._access.get(key)
+        if entry is not None:
+            total += (self._MEMORY_USAGE_ENTRY_OVERHEAD
+                      + sys.getsizeof(entry)
+                      + sum(sys.getsizeof(part)
+                            for part in entry))
+        return total
 
     def key_type(self, key: str) -> str:
         """The type of the value at ``key`` — Redis TYPE:

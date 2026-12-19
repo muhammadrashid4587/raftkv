@@ -8763,3 +8763,63 @@ entries left in `log.jsonl` are dropped by their index on reload.
   this project's purpose, proposed by the next run —
   candidate: MEMORY USAGE, one key's approximate size as
   a linearizable read.
+  Since v0.170.0 one key's approximate size is a read:
+  `memory usage key [--samples n]` (`Session.memory_usage(key)`,
+  `client.memory_usage(addr, key)`) answers `memory_usage`,
+  the bytes the key approximately occupies, or nil when it
+  does not exist — Redis MEMORY USAGE. It is a data read,
+  not node-local introspection like INFO: which key and
+  value are measured is a fact about the replicated
+  keyspace, so it rides the same ReadIndex/lease path as
+  `object` / `dbsize` — the value measured is the committed
+  one as of the read index the reply names, exactly as
+  linearizable, a session read carries the same watermark
+  a get would, a follower redirects to the leader, and a
+  stale read is served from a follower lease. The figure
+  itself is the serving node's estimate of its own
+  representation, not Redis's allocator number and not
+  RSS: `sys.getsizeof` of the key and value strings (every
+  value kind is one flat blob here — a hash, list, set,
+  zset, geo set, or stream its marker-JSON blob, a
+  HyperLogLog its 16 KiB register blob — so the blob's size
+  is the value's size), plus an amortized charge for the
+  dict entry and sorted-index slot, plus the deadline
+  entry when the key carries one, plus the local
+  access-metadata entry when this node has one. The
+  key/value/deadline parts agree on every node at the same
+  index; the access entry is node-local, like OBJECT
+  IDLETIME's clock, so two nodes can honestly differ by
+  that entry, the way Redis replicas' figures differ.
+  Shared interpreter overhead, dict spare capacity, and
+  the log/snapshot copies are not charged to the key.
+  Redis's SAMPLES count (default 5, 0 samples everything)
+  is accepted and validated at every layer — store,
+  leader, Session, module function, CLI — but cannot
+  change the answer, because there is no nested value for
+  sampling to estimate; the whole blob is always measured.
+  A bad subcommand, key, samples count, or extra field is
+  a client error, and the query notes no access. Not a
+  pipeline op: the pipeline carries writes only.
+  `tests/test_memory_usage.py` proves it: store-level a
+  missing key answering nil, an empty value measuring
+  positive, growth tracking the value byte for byte, every
+  value kind measuring its blob (the HyperLogLog past
+  16 KiB), SAMPLES invariant and bad counts raising even
+  for a missing key, deadline and access entries counting,
+  the query noting no access, and a non-string value
+  raising; and cluster-level the linearizable read with
+  its read index, SAMPLES over the wire, bad arguments as
+  client errors, a follower redirect agreeing with the
+  leader, a wall-expired key measuring as missing, a
+  stale figure from a follower lease, and session
+  read-your-writes, module (against a follower), pipeline
+  rejection, and CLI end to end including `(nil)`. The
+  honest limit is the figure's meaning: it compares keys
+  inside this store — which key is big, whether a value
+  grew — and does not predict process memory, where the
+  log, snapshots, and interpreter dominate. The roadmap is
+  exhausted again, so the next real thing is a new roadmap
+  item grounded in this project's purpose, proposed by
+  the next run — candidate: MEMORY STATS, the keyspace-wide
+  roll-up of these per-key estimates as a linearizable
+  read.

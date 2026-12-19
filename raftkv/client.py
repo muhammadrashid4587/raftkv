@@ -1436,6 +1436,54 @@ class Session:
         the query itself notes no access."""
         return self._object("REFCOUNT", key)
 
+    def memory_usage(self, key: str,
+                     samples: int | None = None) -> dict:
+        """Ask how many bytes ``key`` approximately
+        occupies: the reply carries ``memory_usage`` —
+        Redis MEMORY USAGE, or None when the key does not
+        exist. The estimate is the serving node's own
+        representation (the key and value strings, the
+        dict/index overhead, any deadline, and its local
+        access-metadata entry), not Redis's allocator
+        figure and not RSS. It rides the same ReadIndex
+        path as ``get`` with the same session watermark,
+        like ``object_refcount``: a usage query after your
+        own write measures the value that write produced,
+        and the query itself notes no access. ``samples``
+        is Redis's SAMPLES count (default 5, 0 samples
+        everything); it is validated but cannot change
+        the answer, because values here are flat blobs
+        always measured whole — a bad count never goes on
+        the wire and returns the server's error shape
+        instead."""
+        if samples is not None and (
+                not isinstance(samples, int)
+                or isinstance(samples, bool) or samples < 0):
+            return {"type": "client_response", "status": "error",
+                    "error": "memory usage samples must be a "
+                             "non-negative integer"}
+        if self.last_read_index > self.last_write_index:
+            min_index = self.last_read_index
+            term = self.last_read_term
+        else:
+            min_index = self.last_write_index
+            term = self.last_write_term
+        msg: dict = {"type": "client", "op": "memory",
+                     "sub": "USAGE", "key": key,
+                     "client_id": self.client_id,
+                     "min_commit_index": min_index,
+                     "session_term": term}
+        if samples is not None:
+            msg["samples"] = samples
+        resp = request(self.node_addr, msg, pool=self._pooled)
+        if (resp.get("status") == "ok"
+                and resp.get("read_index") is not None):
+            read_index = int(resp["read_index"])
+            if read_index > self.last_read_index:
+                self.last_read_index = read_index
+                self.last_read_term = int(resp.get("read_term") or 0)
+        return resp
+
     def dump(self, key: str) -> dict:
         """Serialize the value at ``key``: the reply carries
         ``serialized`` — a portable payload ``restore`` turns
@@ -8921,6 +8969,41 @@ def object_refcount(node_addr: tuple[str, int], key: str,
                    timeout=timeout)
 
 
+def memory_usage(node_addr: tuple[str, int], key: str,
+                 samples: int | None = None,
+                 timeout: float = 12.0) -> dict:
+    """Ask how many bytes ``key`` approximately occupies,
+    following leader redirects like ``request`` — Redis
+    MEMORY USAGE.
+
+    One request serves the answer through the leader's
+    ReadIndex path, like ``object_refcount``, so the value
+    measured is the committed one as of one read index,
+    exactly as linearizable as a ``get``; the byte figure
+    is the serving node's estimate of its own
+    representation (key and value strings, dict/index
+    overhead, any deadline, its local access-metadata
+    entry), not an allocator or RSS figure. The reply is
+    the plain memory response (``status`` ``ok`` with
+    ``memory_usage`` — None when the key does not exist —
+    plus the ``read_index`` / ``read_term``). ``samples``
+    is Redis's SAMPLES count; validated, but it cannot
+    change the answer for flat blob values, and a bad
+    count never goes on the wire. The query notes no
+    access itself."""
+    if samples is not None and (
+            not isinstance(samples, int)
+            or isinstance(samples, bool) or samples < 0):
+        return {"type": "client_response", "status": "error",
+                "error": "memory usage samples must be a "
+                         "non-negative integer"}
+    msg: dict = {"type": "client", "op": "memory",
+                 "sub": "USAGE", "key": key}
+    if samples is not None:
+        msg["samples"] = samples
+    return request(node_addr, msg, timeout=timeout)
+
+
 def getdel(node_addr: tuple[str, int], key: str,
            timeout: float = 12.0) -> dict:
     """Atomically get a key's value and delete it, following leader
@@ -13243,6 +13326,23 @@ def main(argv: list[str] | None = None) -> int:
                                    "encoding", "refcount"),
                           help="which metadata to print")
     p_object.add_argument("key")
+    p_memory = sub.add_parser(
+        "memory",
+        help="print a key's approximate size in bytes, "
+             "Redis MEMORY USAGE ((nil) when the key does "
+             "not exist); the estimate is the serving "
+             "node's own representation, and a linearizable "
+             "read like object, so a follower redirects to "
+             "the leader")
+    p_memory.add_argument("sub", choices=("usage",),
+                          help="which memory query to print")
+    p_memory.add_argument("key")
+    p_memory.add_argument("--samples", type=int, default=None,
+                          help="Redis's SAMPLES count "
+                               "(default 5, 0 samples "
+                               "everything); accepted but "
+                               "cannot change the figure "
+                               "for flat blob values")
     p_getdel = sub.add_parser(
         "getdel",
         help="atomically print the value at key and delete it "
@@ -15465,6 +15565,7 @@ def main(argv: list[str] | None = None) -> int:
               "expiretime", "pexpiretime", "expire", "incr",
               "incrbyfloat",
               "setnx", "getset", "append", "strlen", "type", "object",
+              "memory",
               "getdel", "rename", "renamenx", "copy", "dump", "sort",
               "sort_ro",
               "restore", "getex", "getrange", "setrange", "setbit", "getbit",
@@ -15503,6 +15604,10 @@ def main(argv: list[str] | None = None) -> int:
         msg["key"] = args.key
         if op == "object":
             msg["sub"] = args.sub.upper()
+        if op == "memory":
+            msg["sub"] = args.sub.upper()
+            if args.samples is not None:
+                msg["samples"] = args.samples
     elif op in ("mset", "msetnx"):
         if len(args.pairs) % 2:
             parser.error(f"{op} takes alternating keys and "
@@ -16208,6 +16313,9 @@ def main(argv: list[str] | None = None) -> int:
         elif op == "object":
             value = resp.get(args.sub)
             print(value if value is not None else "(nil)")
+        elif op == "memory":
+            usage = resp.get("memory_usage")
+            print(usage if usage is not None else "(nil)")
         elif op == "getdel":
             old = resp.get("value")
             print(old if old is not None else "(nil)")
