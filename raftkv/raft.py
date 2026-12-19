@@ -391,6 +391,18 @@ LATENCY_DOCTOR_FAILED_SHARE = 0.10
 # is a recent-slow-calls view, never a complete record.
 LATENCY_HISTORY_THRESHOLD_US = LATENCY_DOCTOR_SLOW_US
 LATENCY_HISTORY_MAX = 128
+# LATENCY GRAPH sparkline (v0.180.0): the HISTORY ring
+# bucketed by time into at most this many equal-width
+# buckets, each bucket's height its peak elapsed time
+# scaled against the ring's peak. 32 fits a terminal
+# line beside a caption and, with at most 128 retained
+# calls, keeps buckets from pretending to a resolution
+# the ring does not have. Levels run low to high; an
+# empty bucket is a space, so a gap in slow calls reads
+# as a gap, not as a fast call (fast calls never enter
+# the ring at all).
+LATENCY_GRAPH_BUCKETS = 32
+LATENCY_GRAPH_LEVELS = ".:-=+*#%@"
 
 
 def _dedup_key(command: dict) -> tuple[str, str] | None:
@@ -1750,6 +1762,88 @@ class RaftNode:
                     if entry["op"] in wanted]
         return [dict(entry)
                 for entry in self._latency_history]
+
+    def _op_latency_graph(self, events=None) -> dict:
+        """The LATENCY GRAPH view (v0.180.0): an ASCII
+        sparkline of the HISTORY ring bucketed by time,
+        the last Redis LATENCY subcommand. The retained
+        slow calls (``events`` filtering exactly as
+        HISTORY) are spread over at most
+        LATENCY_GRAPH_BUCKETS equal-width buckets spanning
+        the earliest to the latest retained stamp; each
+        bucket reports its ``start_at`` (Unix seconds),
+        ``count`` of slow calls, and ``max_us``, their
+        peak handler time. ``sparkline`` is one character
+        per bucket, oldest first: a space for a bucket
+        with no retained slow call, otherwise a
+        LATENCY_GRAPH_LEVELS character scaled by that
+        bucket's peak against the ring's ``peak_us`` — so
+        the shape is relative to the worst retained call,
+        never an absolute scale, and the exact figures
+        ride along in ``buckets`` for anyone who needs
+        them. A single stamp (or several at one instant)
+        is one bucket, not 32 buckets of invented empty
+        future; an empty ring is an empty sparkline with
+        ``from_at`` / ``to_at`` None, meaning no slow
+        call is retained, not that none ever happened
+        (fast calls never enter the ring, older slow
+        ones fall off it, RESET clears it). Lock held.
+        Pure read, like HISTORY."""
+        entries = self._op_latency_history(events)
+        graph = {
+            "sparkline": "",
+            "buckets": [],
+            "count": len(entries),
+            "peak_us": 0,
+            "from_at": None,
+            "to_at": None,
+            "bucket_seconds": 0.0,
+            "threshold_us": LATENCY_HISTORY_THRESHOLD_US,
+            "retained_max": LATENCY_HISTORY_MAX,
+            "events": (sorted({e.lower() for e in events})
+                       if events else None),
+        }
+        if not entries:
+            return graph
+        from_at = min(e["at"] for e in entries)
+        to_at = max(e["at"] for e in entries)
+        peak_us = max(e["elapsed_us"] for e in entries)
+        span = to_at - from_at
+        if span <= 0:
+            width = 0.0
+            buckets = [{"start_at": from_at, "count": 0,
+                        "max_us": 0}]
+        else:
+            width = span / LATENCY_GRAPH_BUCKETS
+            buckets = [{"start_at": from_at + i * width,
+                        "count": 0, "max_us": 0}
+                       for i in range(LATENCY_GRAPH_BUCKETS)]
+        for entry in entries:
+            if width:
+                index = min(
+                    LATENCY_GRAPH_BUCKETS - 1,
+                    int((entry["at"] - from_at) / width))
+            else:
+                index = 0
+            bucket = buckets[index]
+            bucket["count"] += 1
+            bucket["max_us"] = max(bucket["max_us"],
+                                   entry["elapsed_us"])
+        levels = LATENCY_GRAPH_LEVELS
+        graph.update({
+            "sparkline": "".join(
+                " " if not bucket["count"] else levels[min(
+                    len(levels) - 1,
+                    int(bucket["max_us"] / peak_us
+                        * len(levels)))]
+                for bucket in buckets),
+            "buckets": buckets,
+            "peak_us": peak_us,
+            "from_at": from_at,
+            "to_at": to_at,
+            "bucket_seconds": width,
+        })
+        return graph
 
     def _op_latency_doctor(self) -> str:
         """Advice derived from the per-op latency table —
@@ -4409,7 +4503,7 @@ class RaftNode:
 
     def _on_latency(self, msg: dict) -> dict:
         """Serve LATENCY (v0.177.0, DOCTOR v0.178.0,
-        HISTORY v0.179.0):
+        HISTORY v0.179.0, GRAPH v0.180.0):
         Redis's latency introspection over this node's
         per-op samples (v0.176.0), the subcommands this
         table can answer honestly. LATEST replies ``latency_latest`` — per op
@@ -4444,7 +4538,16 @@ class RaftNode:
         clears the ring with the table: a full reset
         empties it, a named reset drops that op's entries
         (the reply still counts op table entries cleared,
-        as before). Node-local by design,
+        as before). GRAPH replies ``latency_graph`` —
+        that same ring as an ASCII sparkline bucketed by
+        time (see _op_latency_graph): at most
+        LATENCY_GRAPH_BUCKETS buckets from the earliest
+        to the latest retained stamp, each bucket's
+        height its peak handler time scaled against the
+        ring's peak, a space where no slow call is
+        retained, with the exact per-bucket count and
+        peak alongside — every op, or only the named
+        ``events`` as HISTORY filters. Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node
         answers, because the samples are that node's own
@@ -4454,9 +4557,9 @@ class RaftNode:
         empty and first shows itself in the next LATEST, and
         a RESET leaves exactly the reset's own ``latency``
         entry behind, and a DOCTOR on a fresh node examines
-        an empty table, and a HISTORY on a fresh node
-        answers empty. Another subcommand (GRAPH is not
-        offered yet), events with LATEST or DOCTOR, a
+        an empty table, and a HISTORY or GRAPH on a fresh
+        node answers empty. Another subcommand, events
+        with LATEST or DOCTOR, a
         non-list or non-string events field, or an extra
         field is a client error and clears nothing. Nothing
         is appended to the log and no leadership is
@@ -4469,11 +4572,12 @@ class RaftNode:
         sub = msg.get("sub")
         if (not isinstance(sub, str)
                 or sub.upper() not in ("LATEST", "RESET",
-                                       "DOCTOR", "HISTORY")):
+                                       "DOCTOR", "HISTORY",
+                                       "GRAPH")):
             return {"type": "client_response", "status": "error",
                     "error": "latency subcommand must be "
-                             "LATEST, RESET, DOCTOR, or "
-                             "HISTORY"}
+                             "LATEST, RESET, DOCTOR, "
+                             "HISTORY, or GRAPH"}
         events = msg.get("events")
         if events is not None and (
                 not isinstance(events, list)
@@ -4499,6 +4603,9 @@ class RaftNode:
             elif sub.upper() == "DOCTOR":
                 reply["latency_doctor"] = \
                     self._op_latency_doctor()
+            elif sub.upper() == "GRAPH":
+                reply["latency_graph"] = \
+                    self._op_latency_graph(events)
             elif sub.upper() == "HISTORY":
                 reply["latency_history"] = \
                     self._op_latency_history(events)

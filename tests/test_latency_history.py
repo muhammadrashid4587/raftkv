@@ -163,9 +163,10 @@ class TestLatencyHistoryCluster(unittest.TestCase):
             resp = latency_req(follower_addr, sub="HISTORY")
             self.assertEqual(resp["latency_history"], [], resp)
             # Bad arguments are client errors and clear
-            # nothing: GRAPH stays un-offered, a malformed
-            # events field and an extra field fail.
-            for extra in ({"sub": "GRAPH"},
+            # nothing: an un-offered subcommand, a
+            # malformed events field and an extra field
+            # fail.
+            for extra in ({"sub": "HELP"},
                           {"sub": "HISTORY", "events": "get"},
                           {"sub": "HISTORY", "events": [1]},
                           {"sub": "HISTORY", "seconds": 1}):

@@ -164,7 +164,7 @@ class TestLatencyDoctorCluster(unittest.TestCase):
             # are client errors and clear nothing.
             for extra in ({"sub": "DOCTOR",
                            "events": ["set"]},
-                          {"sub": "GRAPH"},
+                          {"sub": "HELP"},
                           {"sub": "DOCTOR", "seconds": 1}):
                 resp = latency_req(addr, **extra)
                 self.assertEqual(resp.get("status"), "error",

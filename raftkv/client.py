@@ -219,8 +219,8 @@ def _validate_ping_echo_args(op, message):
 
 
 def _validate_latency_events(events):
-    """Validate LATENCY RESET / HISTORY events the way the
-    node does;
+    """Validate LATENCY RESET / HISTORY / GRAPH events
+    the way the node does;
     return (error, normalized) — an error response dict or
     None, and the event list to put on the wire (None for
     every op). ``events`` is None, one op name, or a list of
@@ -4062,6 +4062,42 @@ class Session:
             return error
         msg: dict = {"type": "client", "op": "latency",
                      "sub": "HISTORY"}
+        if normalized:
+            msg["events"] = normalized
+        return request(self.node_addr, msg, pool=self._pooled)
+
+    def latency_graph(self, events=None) -> dict:
+        """Ask the node this session was opened against for
+        a sparkline of its retained slow calls, Redis
+        LATENCY GRAPH: the reply carries ``latency_graph``
+        — the HISTORY ring (calls at or above 10ms handler
+        time, at most 128 retained) bucketed by time into
+        at most 32 equal-width buckets from the earliest
+        to the latest retained stamp, ``sparkline`` one
+        ASCII character per bucket (a space where no slow
+        call is retained, otherwise scaled by the bucket's
+        peak against the ring's ``peak_us``, so the shape
+        is relative, not absolute), with exact per-bucket
+        ``count`` / ``max_us``, ``count``, ``from_at`` /
+        ``to_at``, ``bucket_seconds``, and the threshold
+        and cap alongside — every op, or only the named
+        ``events`` (one op name or a list, matched
+        case-insensitively; an unknown name matches
+        nothing). An empty sparkline means no slow call
+        is retained on that node, not that none ever
+        happened. Node-local, like ``latency_history``: a
+        follower graphs its own slow calls and never
+        redirects. The call itself is recorded after its
+        reply, so a fresh node answers empty. Nothing is
+        appended, no request id is spent, and the
+        watermarks do not move; bad arguments are answered
+        locally. Not a pipeline op: the pipeline carries
+        writes only."""
+        error, normalized = _validate_latency_events(events)
+        if error is not None:
+            return error
+        msg: dict = {"type": "client", "op": "latency",
+                     "sub": "GRAPH"}
         if normalized:
             msg["events"] = normalized
         return request(self.node_addr, msg, pool=self._pooled)
@@ -11393,6 +11429,36 @@ def latency_history(node_addr: tuple[str, int], events=None,
     return request(node_addr, msg, timeout=timeout)
 
 
+def latency_graph(node_addr: tuple[str, int], events=None,
+                  timeout: float = 12.0) -> dict:
+    """Ask the node at ``node_addr`` for a sparkline of
+    its retained slow calls, Redis LATENCY GRAPH: the
+    reply carries ``latency_graph`` — the HISTORY ring
+    bucketed by time into at most 32 buckets, ``sparkline``
+    one ASCII character per bucket scaled by each
+    bucket's peak handler time against the ring's peak
+    (a space where no slow call is retained), with exact
+    per-bucket count / max_us and the span alongside —
+    every op, or only the named ``events`` (one op name
+    or a list, matched case-insensitively). Empty means
+    no slow call is retained there, not that none ever
+    happened. Node-local, like ``latency_history``: a
+    follower graphs its own slow calls instead of
+    redirecting, so this is how when each replica
+    stalled is compared at a glance. The call itself is
+    recorded after its reply, so a fresh node answers
+    empty. Bad arguments are answered locally and never
+    go on the wire."""
+    error, normalized = _validate_latency_events(events)
+    if error is not None:
+        return error
+    msg: dict = {"type": "client", "op": "latency",
+                 "sub": "GRAPH"}
+    if normalized:
+        msg["events"] = normalized
+    return request(node_addr, msg, timeout=timeout)
+
+
 def bgsave(node_addr: tuple[str, int],
            timeout: float = 12.0) -> dict:
     """Ask the node at ``node_addr`` to snapshot its applied
@@ -14948,16 +15014,19 @@ def main(argv: list[str] | None = None) -> int:
              "or with history print the retained timestamped "
              "slow calls as JSON, Redis LATENCY HISTORY "
              "(only calls at or above 10ms, capped; name ops "
-             "to filter to those); node-local, so a follower "
+             "to filter to those), or with graph print that "
+             "ring as an ASCII sparkline bucketed by time, "
+             "Redis LATENCY GRAPH (name ops to filter to "
+             "those); node-local, so a follower "
              "reports its own handler times instead of "
              "redirecting")
     p_latency.add_argument("sub",
                            choices=("latest", "reset", "doctor",
-                                    "history"),
+                                    "history", "graph"),
                            help="which latency query to print")
     p_latency.add_argument("events", nargs="*",
                            help="op names to clear (reset) or "
-                                "filter to (history); "
+                                "filter to (history, graph); "
                                 "default: every op")
     sub.add_parser(
         "bgsave",
@@ -16233,7 +16302,7 @@ def main(argv: list[str] | None = None) -> int:
     elif op == "latency":
         msg["sub"] = args.sub.upper()
         if args.events:
-            if args.sub not in ("reset", "history"):
+            if args.sub not in ("reset", "history", "graph"):
                 parser.error(
                     f"latency {args.sub} takes no events")
             msg["events"] = args.events
@@ -17103,6 +17172,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(resp.get("latency_doctor"))
             elif args.sub == "history":
                 print(json.dumps(resp.get("latency_history")))
+            elif args.sub == "graph":
+                graph = resp.get("latency_graph") or {}
+                print(graph.get("sparkline")
+                      or "(no slow calls retained)")
+                print(f"{graph.get('count', 0)} slow call(s) "
+                      f"at or above "
+                      f"{graph.get('threshold_us')} us, peak "
+                      f"{graph.get('peak_us', 0)} us, "
+                      f"{graph.get('from_at')} to "
+                      f"{graph.get('to_at')} "
+                      f"({len(graph.get('buckets') or [])} "
+                      f"bucket(s) of "
+                      f"{graph.get('bucket_seconds'):g}s)")
             else:
                 print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":

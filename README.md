@@ -9319,4 +9319,51 @@ entries left in `log.jsonl` are dropped by their index on reload.
   purpose, proposed by the next run — candidate: LATENCY
   GRAPH, an ASCII sparkline of the HISTORY ring bucketed
   by time, the last Redis LATENCY subcommand this table
-  can now answer honestly.
+  can now answer honestly. Since v0.180.0 that GRAPH
+  exists, completing the Redis LATENCY set (LATEST,
+  RESET, DOCTOR, HISTORY, GRAPH): `latency` with
+  subcommand GRAPH replies `latency_graph`, the retained
+  slow-call ring spread over at most 32 equal-width
+  buckets from its earliest to its latest stamp, as a
+  one-character-per-bucket ASCII sparkline — a space
+  where no slow call is retained, otherwise a level
+  scaled by that bucket's peak handler time against the
+  ring's peak, so the shape is relative to the worst
+  retained call and never an absolute scale — with the
+  exact figures alongside: per-bucket start, slow-call
+  count, and peak microseconds, plus the total count,
+  peak, span, bucket width, threshold, and cap. The
+  named events filter it exactly as HISTORY (an unknown
+  name graphs nothing); one stamp is one bucket rather
+  than 32 buckets of invented empty future, and an
+  empty ring is an empty sparkline, meaning no slow
+  call retained, not none ever. Node-local like
+  HISTORY: a follower graphs its own slow calls and
+  never redirects, a GRAPH on a fresh node answers
+  empty (the call is recorded after its reply), RESET
+  clears the ring it reads, a malformed events field or
+  an extra field is a client error that clears nothing,
+  and nothing is appended to the log; not a pipeline
+  op. The CLI prints the sparkline over a one-line
+  caption (count, threshold, peak, span, bucket width).
+  `tests/test_latency_graph.py` proves it: node-level
+  the empty and single-stamp graphs, bucketing with
+  gaps, peak-relative scaling, filtering recomputing
+  span and peak, and reply copies; and cluster-level
+  the fresh follower's empty graph, a seeded leader
+  graphed and filtered, bad arguments clearing and
+  logging nothing, named and full RESET emptying the
+  graph, the follower's ring unaffected, and session,
+  module (against a follower), CLI (graph with an op
+  filter; latest/doctor with events still CLI errors),
+  and pipeline rejection. The honest limit is the ring
+  under it: at most 128 slow calls and nothing below
+  10ms, so a quiet stretch and a merely fast stretch
+  graph identically — as space. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: a fixed
+  per-op latency histogram (log-spaced buckets) in
+  status, so a tail percentile survives past the
+  16-sample window LATEST and DOCTOR currently
+  disclaim.
