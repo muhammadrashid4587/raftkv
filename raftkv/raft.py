@@ -2001,8 +2001,17 @@ class RaftNode:
         LATENCY_GRAPH_BUCKETS equal-width buckets spanning
         the earliest to the latest retained stamp; each
         bucket reports its ``start_at`` (Unix seconds),
-        ``count`` of slow calls, and ``max_us``, their
-        peak handler time. ``sparkline`` is one character
+        ``count`` of slow calls, ``max_us``, their
+        peak handler time, and since v0.188.0 ``errors``,
+        the per-kind errorstats counts (v0.184.0) of the
+        retained calls in that bucket — sorted by kind,
+        empty for an ok-only or empty bucket, wider than
+        failed calls exactly as HISTORY's per-call
+        ``error_kind`` (v0.187.0) is, so a slow stretch
+        says whether it was redirects, timeouts, or real
+        failures, and summing ``errors`` over the buckets
+        counts the kinds off the filtered ring.
+        ``sparkline`` is one character
         per bucket, oldest first: a space for a bucket
         with no retained slow call, otherwise a
         LATENCY_GRAPH_LEVELS character scaled by that
@@ -2041,11 +2050,11 @@ class RaftNode:
         if span <= 0:
             width = 0.0
             buckets = [{"start_at": from_at, "count": 0,
-                        "max_us": 0}]
+                        "max_us": 0, "errors": {}}]
         else:
             width = span / LATENCY_GRAPH_BUCKETS
             buckets = [{"start_at": from_at + i * width,
-                        "count": 0, "max_us": 0}
+                        "count": 0, "max_us": 0, "errors": {}}
                        for i in range(LATENCY_GRAPH_BUCKETS)]
         for entry in entries:
             if width:
@@ -2058,6 +2067,13 @@ class RaftNode:
             bucket["count"] += 1
             bucket["max_us"] = max(bucket["max_us"],
                                    entry["elapsed_us"])
+            kind = entry.get("error_kind")
+            if kind is not None:
+                bucket["errors"][kind] = \
+                    bucket["errors"].get(kind, 0) + 1
+        for bucket in buckets:
+            bucket["errors"] = dict(
+                sorted(bucket["errors"].items()))
         levels = LATENCY_GRAPH_LEVELS
         graph.update({
             "sparkline": "".join(
@@ -5038,8 +5054,9 @@ class RaftNode:
         to the latest retained stamp, each bucket's
         height its peak handler time scaled against the
         ring's peak, a space where no slow call is
-        retained, with the exact per-bucket count and
-        peak alongside — every op, or only the named
+        retained, with the exact per-bucket count, peak,
+        and since v0.188.0 per-bucket ``errors`` kind
+        counts alongside — every op, or only the named
         ``events`` as HISTORY filters. Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node

@@ -4104,7 +4104,12 @@ class Session:
         call is retained, otherwise scaled by the bucket's
         peak against the ring's ``peak_us``, so the shape
         is relative, not absolute), with exact per-bucket
-        ``count`` / ``max_us``, ``count``, ``from_at`` /
+        ``count`` / ``max_us`` / ``errors`` (since
+        v0.188.0 the sorted per-kind errorstats counts of
+        that bucket's retained calls, empty when ok-only,
+        so a slow stretch says whether it was redirects,
+        timeouts, or real failures), ``count``,
+        ``from_at`` /
         ``to_at``, ``bucket_seconds``, and the threshold
         and cap alongside — every op, or only the named
         ``events`` (one op name or a list, matched
@@ -11481,7 +11486,10 @@ def latency_graph(node_addr: tuple[str, int], events=None,
     one ASCII character per bucket scaled by each
     bucket's peak handler time against the ring's peak
     (a space where no slow call is retained), with exact
-    per-bucket count / max_us and the span alongside —
+    per-bucket count / max_us / errors (since v0.188.0
+    the sorted per-kind errorstats counts of that
+    bucket's retained calls, empty when ok-only) and
+    the span alongside —
     every op, or only the named ``events`` (one op name
     or a list, matched case-insensitively). Empty means
     no slow call is retained there, not that none ever
@@ -17230,6 +17238,17 @@ def main(argv: list[str] | None = None) -> int:
                       f"({len(graph.get('buckets') or [])} "
                       f"bucket(s) of "
                       f"{graph.get('bucket_seconds'):g}s)")
+                kinded = [
+                    f"#{i} " + ", ".join(
+                        f"{kind}={n}"
+                        for kind, n in
+                        (bucket.get("errors") or {}).items())
+                    for i, bucket in enumerate(
+                        graph.get("buckets") or [])
+                    if bucket.get("errors")]
+                if kinded:
+                    print("error kinds by bucket: "
+                          + "; ".join(kinded))
             else:
                 print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":

@@ -9641,3 +9641,40 @@ entries left in `log.jsonl` are dropped by their index on reload.
   candidate: per-bucket error-kind counts in LATENCY
   GRAPH, so the sparkline's buckets say whether a slow
   stretch was redirects, timeouts, or real failures.
+  Since v0.188.0 GRAPH buckets carry them: each bucket
+  gains `errors`, the sorted per-kind errorstats counts
+  of the retained slow calls in that bucket — empty for
+  an ok-only or empty bucket — beside `count` and
+  `max_us`, so a slow stretch on the sparkline says
+  whether it was redirects, timeouts, or real failures
+  without leaving the graph for HISTORY. It stays wider
+  than failed calls exactly as HISTORY's per-call
+  `error_kind` does, and summing `errors` over the
+  buckets counts the kinds off the filtered ring,
+  agreeing with HISTORY and, for the calls the ring
+  retains, with the LATEST aggregate. Fast non-ok calls
+  still never enter the ring, node-local and pure-read
+  like the rest of LATENCY, LATENCY RESET clears the
+  kinded buckets with the ring, nothing is appended to
+  the log, and the CLI needs no new spelling —
+  `latency graph` prints an `error kinds by bucket:`
+  line under its caption when any bucket carries a
+  kind. `tests/test_latency_graph_errorstats.py` proves
+  it: node-level kinds sorted per bucket with empty and
+  ok-only buckets empty, bucket sums agreeing with
+  HISTORY and LATEST, the events filter re-bucketing
+  only what it keeps, a fast redirect staying out, and
+  the copy isolated; and cluster-level seeded slow kinds
+  over the wire agreeing with INFO errorstats, through
+  a session and the CLI, a named RESET dropping them,
+  logging nothing. The honest limit is the
+  classification it inherits: `client_error` is still
+  one bucket, and `wrongtype` cannot say whether it was
+  rejected before or at apply. The roadmap is exhausted
+  again, so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: a per-bucket failed-call count
+  in LATENCY GRAPH beside `errors`, so a bucket says
+  how many of its kinded calls were actual failures
+  rather than redirects or apply-time outcomes the
+  wider kind counts cannot separate.
