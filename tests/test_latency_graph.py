@@ -80,7 +80,8 @@ class TestLatencyGraphNode(unittest.TestCase):
                          LATENCY_GRAPH_LEVELS[-1])
         self.assertEqual(graph["buckets"], [
             {"start_at": 1000.0, "count": 2,
-             "max_us": 20_000, "errors": {"error": 1}}])
+             "max_us": 20_000, "errors": {"error": 1},
+             "failed_calls": 1}])
         self.assertEqual(graph["count"], 2)
         self.assertEqual(graph["peak_us"], 20_000)
         self.assertEqual(graph["from_at"], 1000.0)
@@ -115,7 +116,8 @@ class TestLatencyGraphNode(unittest.TestCase):
         # full height; everything between is a gap.
         self.assertEqual(graph["buckets"][0],
                          {"start_at": 0.0, "count": 2,
-                          "max_us": 20_000, "errors": {}})
+                          "max_us": 20_000, "errors": {},
+                          "failed_calls": 0})
         self.assertEqual(graph["buckets"][15]["count"], 1)
         self.assertEqual(graph["buckets"][15]["max_us"],
                          40_000)

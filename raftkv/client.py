@@ -4108,7 +4108,10 @@ class Session:
         v0.188.0 the sorted per-kind errorstats counts of
         that bucket's retained calls, empty when ok-only,
         so a slow stretch says whether it was redirects,
-        timeouts, or real failures), ``count``,
+        timeouts, or real failures) / ``failed_calls``
+        (since v0.189.0 how many of that bucket's retained
+        calls were actual failures, narrower than the
+        wider ``errors`` total), ``count``,
         ``from_at`` /
         ``to_at``, ``bucket_seconds``, and the threshold
         and cap alongside — every op, or only the named
@@ -11488,7 +11491,9 @@ def latency_graph(node_addr: tuple[str, int], events=None,
     (a space where no slow call is retained), with exact
     per-bucket count / max_us / errors (since v0.188.0
     the sorted per-kind errorstats counts of that
-    bucket's retained calls, empty when ok-only) and
+    bucket's retained calls, empty when ok-only) /
+    failed_calls (since v0.189.0 that bucket's actual
+    failed calls, narrower than errors) and
     the span alongside —
     every op, or only the named ``events`` (one op name
     or a list, matched case-insensitively). Empty means
@@ -17249,6 +17254,14 @@ def main(argv: list[str] | None = None) -> int:
                 if kinded:
                     print("error kinds by bucket: "
                           + "; ".join(kinded))
+                failed = [
+                    f"#{i} {bucket['failed_calls']}"
+                    for i, bucket in enumerate(
+                        graph.get("buckets") or [])
+                    if bucket.get("failed_calls")]
+                if failed:
+                    print("failed calls by bucket: "
+                          + "; ".join(failed))
             else:
                 print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":

@@ -9678,3 +9678,39 @@ entries left in `log.jsonl` are dropped by their index on reload.
   how many of its kinded calls were actual failures
   rather than redirects or apply-time outcomes the
   wider kind counts cannot separate.
+  Since v0.189.0 GRAPH buckets also carry the narrower
+  count: each bucket gains `failed_calls`, how many of
+  its retained slow calls were actual failed calls
+  (HISTORY's per-call `failed`) beside `errors`, so a
+  bucket says how many of its kinded calls were real
+  failures rather than redirects, timeouts, or
+  apply-time outcomes the wider kind counts cannot
+  separate — a bucket of pure redirects reads kinded
+  with `failed_calls` 0, and summing `failed_calls`
+  over the buckets counts the filtered ring's failed
+  calls, agreeing with HISTORY and never exceeding the
+  kind total. Fast failed calls still never enter the
+  ring, node-local and pure-read like the rest of
+  LATENCY, LATENCY RESET clears the counted buckets
+  with the ring, nothing is appended to the log, and
+  the CLI needs no new spelling — `latency graph`
+  prints a `failed calls by bucket:` line under its
+  error-kinds line when any bucket holds a failure.
+  `tests/test_latency_graph_failed.py` proves it:
+  node-level kinded-but-not-failed buckets reading 0
+  beside a two-failure bucket, bucket sums agreeing
+  with HISTORY under the kind total, the events filter
+  re-bucketing only what it keeps, a fast failure
+  staying out, and the copy isolated; and cluster-level
+  seeded slow kinds over the wire, through a session
+  and the CLI, a named RESET dropping them, logging
+  nothing. The honest limit is the classification it
+  inherits: `client_error` is still one bucket, and
+  `wrongtype` cannot say whether it was rejected
+  before or at apply. The roadmap is exhausted again,
+  so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by the
+  next run — candidate: a top-level `failed_calls`
+  total in the LATENCY GRAPH reply beside `count`, so
+  the headline says how many retained slow calls
+  failed without summing the buckets.

@@ -2010,7 +2010,15 @@ class RaftNode:
         ``error_kind`` (v0.187.0) is, so a slow stretch
         says whether it was redirects, timeouts, or real
         failures, and summing ``errors`` over the buckets
-        counts the kinds off the filtered ring.
+        counts the kinds off the filtered ring. Since
+        v0.189.0 each bucket also reports ``failed_calls``,
+        how many of its retained calls were actual failed
+        calls (HISTORY's per-call ``failed``) — narrower
+        than ``errors``, which also counts redirects,
+        timeouts, and apply-time outcomes, so a bucket
+        separates real failures from the wider kind total
+        beside it; summing it over the buckets counts the
+        filtered ring's failed calls.
         ``sparkline`` is one character
         per bucket, oldest first: a space for a bucket
         with no retained slow call, otherwise a
@@ -2050,11 +2058,13 @@ class RaftNode:
         if span <= 0:
             width = 0.0
             buckets = [{"start_at": from_at, "count": 0,
-                        "max_us": 0, "errors": {}}]
+                        "max_us": 0, "errors": {},
+                        "failed_calls": 0}]
         else:
             width = span / LATENCY_GRAPH_BUCKETS
             buckets = [{"start_at": from_at + i * width,
-                        "count": 0, "max_us": 0, "errors": {}}
+                        "count": 0, "max_us": 0, "errors": {},
+                        "failed_calls": 0}
                        for i in range(LATENCY_GRAPH_BUCKETS)]
         for entry in entries:
             if width:
@@ -2065,6 +2075,8 @@ class RaftNode:
                 index = 0
             bucket = buckets[index]
             bucket["count"] += 1
+            if entry.get("failed"):
+                bucket["failed_calls"] += 1
             bucket["max_us"] = max(bucket["max_us"],
                                    entry["elapsed_us"])
             kind = entry.get("error_kind")
@@ -5055,8 +5067,9 @@ class RaftNode:
         height its peak handler time scaled against the
         ring's peak, a space where no slow call is
         retained, with the exact per-bucket count, peak,
-        and since v0.188.0 per-bucket ``errors`` kind
-        counts alongside — every op, or only the named
+        since v0.188.0 per-bucket ``errors`` kind counts,
+        and since v0.189.0 per-bucket ``failed_calls``
+        alongside — every op, or only the named
         ``events`` as HISTORY filters. Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node
