@@ -2018,7 +2018,12 @@ class RaftNode:
         timeouts, and apply-time outcomes, so a bucket
         separates real failures from the wider kind total
         beside it; summing it over the buckets counts the
-        filtered ring's failed calls.
+        filtered ring's failed calls. Since v0.190.0 the
+        reply also carries a top-level ``failed_calls``
+        total beside ``count`` — that same filtered-ring
+        sum, so the headline says how many retained slow
+        calls failed without summing the buckets; it is 0
+        on an empty ring and never exceeds ``count``.
         ``sparkline`` is one character
         per bucket, oldest first: a space for a bucket
         with no retained slow call, otherwise a
@@ -2040,6 +2045,8 @@ class RaftNode:
             "sparkline": "",
             "buckets": [],
             "count": len(entries),
+            "failed_calls": sum(
+                1 for e in entries if e.get("failed")),
             "peak_us": 0,
             "from_at": None,
             "to_at": None,
@@ -5068,9 +5075,10 @@ class RaftNode:
         ring's peak, a space where no slow call is
         retained, with the exact per-bucket count, peak,
         since v0.188.0 per-bucket ``errors`` kind counts,
-        and since v0.189.0 per-bucket ``failed_calls``
-        alongside — every op, or only the named
-        ``events`` as HISTORY filters. Node-local by design,
+        since v0.189.0 per-bucket ``failed_calls``, and
+        since v0.190.0 a top-level ``failed_calls`` total
+        beside ``count`` alongside — every op, or only
+        the named ``events`` as HISTORY filters. Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node
         answers, because the samples are that node's own

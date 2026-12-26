@@ -9714,3 +9714,38 @@ entries left in `log.jsonl` are dropped by their index on reload.
   total in the LATENCY GRAPH reply beside `count`, so
   the headline says how many retained slow calls
   failed without summing the buckets.
+  Since v0.190.0 the GRAPH reply carries that headline
+  total: a top-level `failed_calls` beside `count`,
+  how many of the retained slow calls in the filtered
+  ring were actual failed calls — the per-bucket
+  `failed_calls` sum (v0.189.0) without summing the
+  buckets, agreeing with HISTORY's per-call `failed`
+  flags, 0 on an empty ring, and never exceeding
+  `count`. It stays narrower than the wider per-bucket
+  `errors` kind total, which also counts redirects,
+  timeouts, and apply-time outcomes. Fast failed calls
+  still never enter the ring, node-local and pure-read
+  like the rest of LATENCY, LATENCY RESET clears it
+  with the ring, nothing is appended to the log, and
+  the CLI needs no new spelling — the `latency graph`
+  caption now reads how many of its slow calls failed
+  beside the threshold.
+  `tests/test_latency_graph_failed_total.py` proves it:
+  node-level empty and kinded-but-not-failed rings
+  reading 0 beside a two-failure total agreeing with
+  the bucket sum and HISTORY, the events filter
+  recounting only what it keeps, a fast failure
+  staying out, and the copy isolated; and
+  cluster-level seeded slow kinds over the wire,
+  through a session and the CLI caption, a named RESET
+  dropping the total, logging nothing. The honest
+  limit is the classification it inherits:
+  `client_error` is still one bucket, and `wrongtype`
+  cannot say whether it was rejected before or at
+  apply. The roadmap is exhausted again, so the next
+  real thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: a top-level `errors` kind total in the
+  LATENCY GRAPH reply beside `failed_calls`, so the
+  headline carries the wider kind split without
+  summing the buckets.

@@ -1,1 +1,0 @@
-{"current_term": 0, "voted_for": null, "commit_index": 0, "config": [["node1", ["127.0.0.1", 36893]], ["node2", ["127.0.0.1", 42359]], ["node3", ["127.0.0.1", 44313]]], "joint_new": null, "learners": [], "removed": false, "was_member": false}

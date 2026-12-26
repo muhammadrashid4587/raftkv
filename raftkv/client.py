@@ -4111,7 +4111,10 @@ class Session:
         timeouts, or real failures) / ``failed_calls``
         (since v0.189.0 how many of that bucket's retained
         calls were actual failures, narrower than the
-        wider ``errors`` total), ``count``,
+        wider ``errors`` total), ``count`` beside a
+        top-level ``failed_calls`` total (since v0.190.0
+        how many of the retained slow calls failed, the
+        per-bucket sum without summing buckets),
         ``from_at`` /
         ``to_at``, ``bucket_seconds``, and the threshold
         and cap alongside — every op, or only the named
@@ -11493,8 +11496,9 @@ def latency_graph(node_addr: tuple[str, int], events=None,
     the sorted per-kind errorstats counts of that
     bucket's retained calls, empty when ok-only) /
     failed_calls (since v0.189.0 that bucket's actual
-    failed calls, narrower than errors) and
-    the span alongside —
+    failed calls, narrower than errors), a top-level
+    failed_calls total beside count (since v0.190.0),
+    and the span alongside —
     every op, or only the named ``events`` (one op name
     or a list, matched case-insensitively). Empty means
     no slow call is retained there, not that none ever
@@ -17236,7 +17240,9 @@ def main(argv: list[str] | None = None) -> int:
                       or "(no slow calls retained)")
                 print(f"{graph.get('count', 0)} slow call(s) "
                       f"at or above "
-                      f"{graph.get('threshold_us')} us, peak "
+                      f"{graph.get('threshold_us')} us, "
+                      f"{graph.get('failed_calls', 0)} "
+                      f"failed, peak "
                       f"{graph.get('peak_us', 0)} us, "
                       f"{graph.get('from_at')} to "
                       f"{graph.get('to_at')} "
