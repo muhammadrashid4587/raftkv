@@ -2024,6 +2024,14 @@ class RaftNode:
         sum, so the headline says how many retained slow
         calls failed without summing the buckets; it is 0
         on an empty ring and never exceeds ``count``.
+        Since v0.191.0 the reply also carries a top-level
+        ``errors`` kind total beside ``failed_calls`` —
+        the per-bucket ``errors`` counts summed over the
+        filtered ring, sorted by kind, empty on an empty
+        or ok-only ring — so the headline carries the
+        wider kind split (redirects, timeouts, and
+        apply-time outcomes included) without summing
+        the buckets; its values sum to at most ``count``.
         ``sparkline`` is one character
         per bucket, oldest first: a space for a bucket
         with no retained slow call, otherwise a
@@ -2047,6 +2055,13 @@ class RaftNode:
             "count": len(entries),
             "failed_calls": sum(
                 1 for e in entries if e.get("failed")),
+            "errors": dict(sorted(
+                (kind, sum(1 for e in entries
+                           if e.get("error_kind") == kind))
+                for kind in {e["error_kind"]
+                             for e in entries
+                             if e.get("error_kind")
+                             is not None})),
             "peak_us": 0,
             "from_at": None,
             "to_at": None,
@@ -5075,9 +5090,10 @@ class RaftNode:
         ring's peak, a space where no slow call is
         retained, with the exact per-bucket count, peak,
         since v0.188.0 per-bucket ``errors`` kind counts,
-        since v0.189.0 per-bucket ``failed_calls``, and
+        since v0.189.0 per-bucket ``failed_calls``,
         since v0.190.0 a top-level ``failed_calls`` total
-        beside ``count`` alongside — every op, or only
+        beside ``count``, and since v0.191.0 a top-level
+        ``errors`` kind total beside it alongside — every op, or only
         the named ``events`` as HISTORY filters. Node-local by design,
         like INFO: any node answers for itself and never
         redirects, and even a removed or candidate node

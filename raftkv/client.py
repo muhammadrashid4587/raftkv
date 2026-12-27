@@ -4114,7 +4114,11 @@ class Session:
         wider ``errors`` total), ``count`` beside a
         top-level ``failed_calls`` total (since v0.190.0
         how many of the retained slow calls failed, the
-        per-bucket sum without summing buckets),
+        per-bucket sum without summing buckets) beside a
+        top-level ``errors`` kind total (since v0.191.0
+        the sorted per-kind counts summed over the
+        filtered ring, empty when ok-only, wider than
+        ``failed_calls``),
         ``from_at`` /
         ``to_at``, ``bucket_seconds``, and the threshold
         and cap alongside — every op, or only the named
@@ -11497,7 +11501,9 @@ def latency_graph(node_addr: tuple[str, int], events=None,
     bucket's retained calls, empty when ok-only) /
     failed_calls (since v0.189.0 that bucket's actual
     failed calls, narrower than errors), a top-level
-    failed_calls total beside count (since v0.190.0),
+    failed_calls total beside count (since v0.190.0)
+    beside a top-level errors kind total (since
+    v0.191.0, sorted by kind, empty when ok-only),
     and the span alongside —
     every op, or only the named ``events`` (one op name
     or a list, matched case-insensitively). Empty means
@@ -17268,6 +17274,12 @@ def main(argv: list[str] | None = None) -> int:
                 if failed:
                     print("failed calls by bucket: "
                           + "; ".join(failed))
+                if graph.get("errors"):
+                    print("error kinds total: "
+                          + ", ".join(
+                              f"{kind}={n}"
+                              for kind, n in
+                              graph["errors"].items()))
             else:
                 print(json.dumps(resp.get("latency_latest")))
         elif op == "bgsave":

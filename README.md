@@ -9749,3 +9749,38 @@ entries left in `log.jsonl` are dropped by their index on reload.
   LATENCY GRAPH reply beside `failed_calls`, so the
   headline carries the wider kind split without
   summing the buckets.
+  Since v0.191.0 the GRAPH reply carries the wider
+  headline split too: a top-level `errors` beside
+  `failed_calls`, the per-bucket `errors` kind counts
+  (v0.188.0) summed over the filtered ring, sorted by
+  kind and empty on an empty or ok-only ring, so the
+  headline says whether the retained slow calls were
+  redirects, timeouts, apply-time outcomes, or real
+  failures without summing the buckets. It agrees with
+  HISTORY's per-call `error_kind` flags, stays wider
+  than the top-level `failed_calls` total (v0.190.0),
+  and its values sum to at most `count`. Fast kinded
+  calls still never enter the ring, node-local and
+  pure-read like the rest of LATENCY, LATENCY RESET
+  clears it with the ring, nothing is appended to the
+  log, and the CLI needs no new spelling — `latency
+  graph` prints an `error kinds total:` line under its
+  per-bucket lines when any kind is present.
+  `tests/test_latency_graph_errors_total.py` proves
+  it: node-level empty and ok-only rings reading {}
+  beside a four-kind total agreeing with the bucket
+  sum and HISTORY, the events filter recounting only
+  what it keeps, a fast kinded failure staying out,
+  and the copy isolated; and cluster-level seeded slow
+  kinds over the wire, through a session and the CLI
+  total line, a named RESET dropping that op's kinds,
+  logging nothing. The honest limit is the
+  classification it inherits: `client_error` is still
+  one bucket, and `wrongtype` cannot say whether it
+  was rejected before or at apply. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: a top-level
+  `errors` kind total in the LATENCY HISTORY reply
+  beside its entries, so the retained ring's wider
+  kind split is readable without scanning every call.
