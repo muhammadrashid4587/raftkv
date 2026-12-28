@@ -9784,3 +9784,41 @@ entries left in `log.jsonl` are dropped by their index on reload.
   `errors` kind total in the LATENCY HISTORY reply
   beside its entries, so the retained ring's wider
   kind split is readable without scanning every call.
+  Since v0.192.0 the HISTORY reply carries that wider
+  split beside its entries too: a top-level
+  `latency_history_errors`, the filtered entries'
+  per-call `error_kind` flags (v0.187.0) counted by
+  kind, sorted by kind and empty on an empty or ok-only
+  ring, so the retained ring's kind split is readable
+  without scanning every call. It agrees with GRAPH's
+  top-level `errors` total (v0.191.0) for the same
+  filter — both count the same filtered ring through
+  one shared helper — stays wider than the entries'
+  `failed` flags, and its values sum to at most the
+  entry count. Fast kinded calls still never enter the
+  ring, node-local and pure-read like the rest of
+  LATENCY, LATENCY RESET clears it with the ring, and
+  nothing is appended to the log. The CLI needs no new
+  spelling and is unchanged: `latency history` still
+  prints the entries as JSON, so existing JSON
+  consumers keep parsing it; the total rides the wire
+  reply for sessions and raw clients.
+  `tests/test_latency_history_errors_total.py` proves
+  it: node-level empty and ok-only rings reading {}
+  beside a four-kind total agreeing with the entries
+  and GRAPH, the events filter recounting only what it
+  keeps, a fast kinded failure staying out, and the
+  copy isolated; and cluster-level seeded slow kinds
+  over the wire, through a session and the CLI's JSON
+  entries, a named RESET dropping that op's kinds,
+  logging nothing. The honest limit is the
+  classification it inherits: `client_error` is still
+  one bucket, and `wrongtype` cannot say whether it
+  was rejected before or at apply. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: a top-level
+  failed-call total in the LATENCY HISTORY reply
+  beside its entries, mirroring GRAPH's `failed_calls`
+  (v0.190.0), so how many retained slow calls actually
+  failed is readable without scanning every call.
