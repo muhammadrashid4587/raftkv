@@ -9822,3 +9822,42 @@ entries left in `log.jsonl` are dropped by their index on reload.
   beside its entries, mirroring GRAPH's `failed_calls`
   (v0.190.0), so how many retained slow calls actually
   failed is readable without scanning every call.
+  Since v0.193.0 the HISTORY reply carries the
+  failed-call headline beside its entries too: a
+  top-level `latency_history_failed_calls`, how many
+  of the filtered entries actually failed, 0 on an
+  empty or ok-only ring, so how many retained slow
+  calls failed is readable without scanning every
+  call. It mirrors GRAPH's top-level `failed_calls`
+  (v0.190.0) and agrees with it for the same filter —
+  both count the same filtered ring through one
+  shared helper — stays narrower than the
+  `latency_history_errors` kind total (v0.192.0),
+  which also counts redirects, timeouts, and
+  apply-time outcomes, and never exceeds the entry
+  count. Fast failed calls still never enter the
+  ring, node-local and pure-read like the rest of
+  LATENCY, LATENCY RESET clears it with the ring, and
+  nothing is appended to the log. The CLI needs no new
+  spelling and is unchanged: `latency history` still
+  prints the entries as JSON, so existing JSON
+  consumers keep parsing it; the total rides the wire
+  reply for sessions and raw clients.
+  `tests/test_latency_history_failed_total.py` proves
+  it: node-level empty and ok/kinded-only rings
+  reading 0 beside a two-failure total agreeing with
+  the entries and GRAPH, the events filter recounting
+  only what it keeps, and a fast failure staying out;
+  and cluster-level seeded slow calls over the wire,
+  through a session and the CLI's JSON entries, a
+  named RESET dropping that op's failures, logging
+  nothing. The honest limit is the flag it inherits:
+  `failed` still cannot say why a call failed — that
+  is what the kind total beside it is for. The
+  roadmap is exhausted again, so the next real thing
+  is a new roadmap item grounded in this project's
+  purpose, proposed by the next run — candidate: a
+  top-level peak handler time in the LATENCY HISTORY
+  reply beside its entries, mirroring GRAPH's
+  `peak_us`, so the worst retained slow call is
+  readable without scanning every call.

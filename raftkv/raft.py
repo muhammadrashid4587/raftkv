@@ -1988,7 +1988,11 @@ class RaftNode:
         the kind total over exactly these filtered
         entries (see _latency_errors_total), so the
         ring's wider kind split is readable without
-        scanning every call."""
+        scanning every call, and since v0.193.0
+        ``latency_history_failed_calls``, how many of
+        exactly these filtered entries actually failed
+        (see _latency_failed_total), mirroring GRAPH's
+        top-level ``failed_calls`` (v0.190.0)."""
         if events:
             wanted = {e.lower() for e in events}
             return [dict(entry)
@@ -2017,6 +2021,20 @@ class RaftNode:
             if kind is not None:
                 counts[kind] = counts.get(kind, 0) + 1
         return dict(sorted(counts.items()))
+
+    @staticmethod
+    def _latency_failed_total(entries) -> int:
+        """The failed-call total over retained slow calls:
+        how many entries carry ``failed`` — narrower than
+        the error-kind total, since redirects, timeouts,
+        and apply-time outcomes carry a kind without
+        failing, 0 on an empty or ok-only ring, and never
+        past ``len(entries)``. Shared by the HISTORY
+        reply's ``latency_history_failed_calls``
+        (v0.193.0) and the GRAPH reply's top-level
+        ``failed_calls`` (v0.190.0), so both headlines
+        count the same filtered ring the same way."""
+        return sum(1 for e in entries if e.get("failed"))
 
     def _op_latency_graph(self, events=None) -> dict:
         """The LATENCY GRAPH view (v0.180.0): an ASCII
@@ -2079,8 +2097,8 @@ class RaftNode:
             "sparkline": "",
             "buckets": [],
             "count": len(entries),
-            "failed_calls": sum(
-                1 for e in entries if e.get("failed")),
+            "failed_calls":
+                self._latency_failed_total(entries),
             "errors": self._latency_errors_total(entries),
             "peak_us": 0,
             "from_at": None,
@@ -5101,7 +5119,13 @@ class RaftNode:
         entries beside them (sorted by kind, empty on an
         empty or ok-only ring, wider than the entries'
         ``failed`` flags, agreeing with GRAPH's top-level
-        ``errors`` for the same filter), and the
+        ``errors`` for the same filter), since v0.193.0
+        ``latency_history_failed_calls``, how many of
+        exactly the filtered entries actually failed
+        (0 on an empty or ok-only ring, never past the
+        entry count, narrower than the kind total,
+        agreeing with GRAPH's top-level ``failed_calls``
+        for the same filter), and the
         threshold and cap, so an empty reply is readable
         as no slow call retained, not none ever. RESET
         clears the ring with the table: a full reset
@@ -5184,6 +5208,8 @@ class RaftNode:
                 reply["latency_history"] = entries
                 reply["latency_history_errors"] = \
                     self._latency_errors_total(entries)
+                reply["latency_history_failed_calls"] = \
+                    self._latency_failed_total(entries)
                 reply["latency_history_threshold_us"] = \
                     LATENCY_HISTORY_THRESHOLD_US
                 reply["latency_history_max"] = \

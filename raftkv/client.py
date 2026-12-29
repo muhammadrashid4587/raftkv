@@ -4074,7 +4074,12 @@ class Session:
         error-kind total over exactly the filtered
         entries beside them (sorted by kind, empty when
         ok-only, wider than the ``failed`` flags,
-        agreeing with GRAPH's top-level ``errors``), and
+        agreeing with GRAPH's top-level ``errors``),
+        since v0.193.0 ``latency_history_failed_calls``,
+        how many of exactly the filtered entries
+        actually failed (0 when ok-only, narrower than
+        the kind total, agreeing with GRAPH's top-level
+        ``failed_calls``), and
         the threshold and cap. An empty history means no slow
         call is retained on that node, not that none ever
         happened: fast calls never enter the ring, older
@@ -11477,7 +11482,11 @@ def latency_history(node_addr: tuple[str, int], events=None,
     v0.192.0 ``latency_history_errors``, the sorted
     error-kind total over exactly the filtered entries
     (empty when ok-only, wider than the ``failed``
-    flags), and the threshold
+    flags), since v0.193.0
+    ``latency_history_failed_calls``, how many of
+    exactly the filtered entries actually failed (0
+    when ok-only, narrower than the kind total), and
+    the threshold
     and cap. Empty means no slow call is retained there,
     not that none ever happened. Node-local, like
     ``latency_latest``: a follower reports its own slow
