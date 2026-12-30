@@ -9861,3 +9861,38 @@ entries left in `log.jsonl` are dropped by their index on reload.
   reply beside its entries, mirroring GRAPH's
   `peak_us`, so the worst retained slow call is
   readable without scanning every call.
+  Since v0.194.0 the HISTORY reply carries the peak
+  handler time beside its entries too: a top-level
+  `latency_history_peak_us`, the largest `elapsed_us`
+  among the filtered entries, 0 on an empty ring, so
+  the worst retained slow call is readable without
+  scanning every call. It mirrors GRAPH's `peak_us`
+  and agrees with it for the same filter — both peak
+  the same filtered ring through one shared helper —
+  and never sits below the history threshold on a
+  non-empty ring. Fast calls still never enter the
+  ring, node-local and pure-read like the rest of
+  LATENCY, LATENCY RESET clears it with the ring, and
+  nothing is appended to the log. The CLI needs no new
+  spelling and is unchanged: `latency history` still
+  prints the entries as JSON, so existing JSON
+  consumers keep parsing it; the peak rides the wire
+  reply for sessions and raw clients.
+  `tests/test_latency_history_peak.py` proves it:
+  node-level empty ring reading 0 beside a peak
+  agreeing with the entries and GRAPH, the events
+  filter peaking only what it keeps, and a fast call
+  staying out; and cluster-level seeded slow calls
+  over the wire, through a session and the CLI's JSON
+  entries, a named RESET dropping that op's peak,
+  logging nothing. The honest limit is the figure it
+  inherits: one worst call says nothing about how
+  many were nearly as slow — that is what the entries
+  and GRAPH's buckets are for. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: the retained
+  span (`from_at` / `to_at`) in the LATENCY HISTORY
+  reply beside its entries, mirroring GRAPH's span,
+  so how far back the retained slow calls reach is
+  readable without scanning every call.
