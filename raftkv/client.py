@@ -4082,7 +4082,12 @@ class Session:
         ``failed_calls``), since v0.194.0
         ``latency_history_peak_us``, the peak handler
         time over exactly the filtered entries (0 when
-        empty, agreeing with GRAPH's ``peak_us``), and
+        empty, agreeing with GRAPH's ``peak_us``), since
+        v0.195.0 ``latency_history_from_at`` /
+        ``latency_history_to_at``, the retained span of
+        exactly the filtered entries in Unix seconds
+        (both None when empty, agreeing with GRAPH's
+        ``from_at`` / ``to_at``), and
         the threshold and cap. An empty history means no slow
         call is retained on that node, not that none ever
         happened: fast calls never enter the ring, older
@@ -11491,7 +11496,11 @@ def latency_history(node_addr: tuple[str, int], events=None,
     when ok-only, narrower than the kind total), since
     v0.194.0 ``latency_history_peak_us``, the peak
     handler time over exactly the filtered entries (0
-    when empty), and
+    when empty), since v0.195.0
+    ``latency_history_from_at`` /
+    ``latency_history_to_at``, the retained span of
+    exactly the filtered entries in Unix seconds (both
+    None when empty), and
     the threshold
     and cap. Empty means no slow call is retained there,
     not that none ever happened. Node-local, like

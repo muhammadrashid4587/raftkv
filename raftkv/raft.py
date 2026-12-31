@@ -1996,7 +1996,12 @@ class RaftNode:
         v0.194.0 ``latency_history_peak_us``, the peak
         handler time over exactly these filtered entries
         (see _latency_peak_us), mirroring GRAPH's
-        ``peak_us``."""
+        ``peak_us``, and since v0.195.0
+        ``latency_history_from_at`` /
+        ``latency_history_to_at``, the retained span of
+        exactly these filtered entries (see
+        _latency_span), mirroring GRAPH's ``from_at`` /
+        ``to_at``."""
         if events:
             wanted = {e.lower() for e in events}
             return [dict(entry)
@@ -2054,6 +2059,27 @@ class RaftNode:
         way."""
         return max((e["elapsed_us"] for e in entries),
                    default=0)
+
+    @staticmethod
+    def _latency_span(entries) -> tuple:
+        """The retained span over slow calls: the
+        earliest and latest ``at`` stamps among them as
+        ``(from_at, to_at)`` in Unix seconds, both None
+        on an empty ring — so how far back the retained
+        slow calls reach is readable without scanning
+        every call, and a single retained call (or
+        several at one instant) spans that one stamp.
+        Min/max, not first/last, so out-of-order stamps
+        still span every retained call. Shared by the
+        HISTORY reply's ``latency_history_from_at`` /
+        ``latency_history_to_at`` (v0.195.0) and the
+        GRAPH reply's ``from_at`` / ``to_at``
+        (v0.180.0), so both headlines span the same
+        filtered ring the same way."""
+        if not entries:
+            return None, None
+        return (min(e["at"] for e in entries),
+                max(e["at"] for e in entries))
 
     def _op_latency_graph(self, events=None) -> dict:
         """The LATENCY GRAPH view (v0.180.0): an ASCII
@@ -2130,8 +2156,7 @@ class RaftNode:
         }
         if not entries:
             return graph
-        from_at = min(e["at"] for e in entries)
-        to_at = max(e["at"] for e in entries)
+        from_at, to_at = self._latency_span(entries)
         peak_us = graph["peak_us"]
         span = to_at - from_at
         if span <= 0:
@@ -5149,7 +5174,13 @@ class RaftNode:
         time over exactly the filtered entries (0 on an
         empty ring, never below the threshold otherwise,
         agreeing with GRAPH's ``peak_us`` for the same
-        filter), and the
+        filter), since v0.195.0
+        ``latency_history_from_at`` /
+        ``latency_history_to_at``, the retained span of
+        exactly the filtered entries (both None on an
+        empty ring, one stamp for a single retained
+        call, agreeing with GRAPH's ``from_at`` /
+        ``to_at`` for the same filter), and the
         threshold and cap, so an empty reply is readable
         as no slow call retained, not none ever. RESET
         clears the ring with the table: a full reset
@@ -5236,6 +5267,9 @@ class RaftNode:
                     self._latency_failed_total(entries)
                 reply["latency_history_peak_us"] = \
                     self._latency_peak_us(entries)
+                (reply["latency_history_from_at"],
+                 reply["latency_history_to_at"]) = \
+                    self._latency_span(entries)
                 reply["latency_history_threshold_us"] = \
                     LATENCY_HISTORY_THRESHOLD_US
                 reply["latency_history_max"] = \

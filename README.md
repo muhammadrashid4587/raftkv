@@ -9896,3 +9896,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   reply beside its entries, mirroring GRAPH's span,
   so how far back the retained slow calls reach is
   readable without scanning every call.
+  Since v0.195.0 the HISTORY reply carries that
+  retained span beside its entries too: top-level
+  `latency_history_from_at` / `latency_history_to_at`,
+  the earliest and latest `at` stamps among the
+  filtered entries in Unix seconds, both None on an
+  empty ring and one stamp for a single retained
+  call, so how far back the retained slow calls
+  reach is readable without scanning every call. It
+  mirrors GRAPH's `from_at` / `to_at` and agrees
+  with it for the same filter — both span the same
+  filtered ring through one shared helper, min/max
+  rather than first/last so out-of-order stamps
+  still span every retained call. Fast calls still
+  never enter the ring, so they never stretch the
+  span, node-local and pure-read like the rest of
+  LATENCY, LATENCY RESET clears it with the ring, and
+  nothing is appended to the log. The CLI needs no new
+  spelling and is unchanged: `latency history` still
+  prints the entries as JSON, so existing JSON
+  consumers keep parsing it; the span rides the wire
+  reply for sessions and raw clients.
+  `tests/test_latency_history_span.py` proves it:
+  node-level empty ring reading None/None beside a
+  span agreeing with the entries and GRAPH even when
+  recorded out of stamp order, the events filter
+  spanning only what it keeps, and a fast call
+  staying out; and cluster-level seeded slow calls
+  over the wire, through a session and the CLI's JSON
+  entries, a named RESET dropping that op's stamps,
+  logging nothing. The honest limit is the stamps it
+  inherits: the span says when the retained slow
+  calls landed, not whether the gaps between them
+  were quiet or merely fast — that is what the
+  entries and GRAPH's buckets are for. The roadmap is
+  exhausted again, so the next real thing is a new
+  roadmap item grounded in this project's purpose,
+  proposed by the next run — candidate: a top-level
+  entry count in the LATENCY HISTORY reply beside
+  its entries, mirroring GRAPH's `count`, so how
+  many slow calls are retained is readable without
+  counting every call.
