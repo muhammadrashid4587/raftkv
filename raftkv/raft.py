@@ -2001,7 +2001,10 @@ class RaftNode:
         ``latency_history_to_at``, the retained span of
         exactly these filtered entries (see
         _latency_span), mirroring GRAPH's ``from_at`` /
-        ``to_at``."""
+        ``to_at``, and since v0.196.0
+        ``latency_history_count``, how many entries
+        exactly this filtered view retains, mirroring
+        GRAPH's ``count``."""
         if events:
             wanted = {e.lower() for e in events}
             return [dict(entry)
@@ -5180,8 +5183,13 @@ class RaftNode:
         exactly the filtered entries (both None on an
         empty ring, one stamp for a single retained
         call, agreeing with GRAPH's ``from_at`` /
-        ``to_at`` for the same filter), and the
-        threshold and cap, so an empty reply is readable
+        ``to_at`` for the same filter), since v0.196.0
+        ``latency_history_count``, how many entries
+        exactly the filtered view retains (0 on an
+        empty ring, never past LATENCY_HISTORY_MAX,
+        agreeing with GRAPH's ``count`` for the same
+        filter), and the threshold and cap, so an
+        empty reply is readable
         as no slow call retained, not none ever. RESET
         clears the ring with the table: a full reset
         empties it, a named reset drops that op's entries
@@ -5270,6 +5278,8 @@ class RaftNode:
                 (reply["latency_history_from_at"],
                  reply["latency_history_to_at"]) = \
                     self._latency_span(entries)
+                reply["latency_history_count"] = \
+                    len(entries)
                 reply["latency_history_threshold_us"] = \
                     LATENCY_HISTORY_THRESHOLD_US
                 reply["latency_history_max"] = \

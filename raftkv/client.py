@@ -4087,7 +4087,10 @@ class Session:
         ``latency_history_to_at``, the retained span of
         exactly the filtered entries in Unix seconds
         (both None when empty, agreeing with GRAPH's
-        ``from_at`` / ``to_at``), and
+        ``from_at`` / ``to_at``), since v0.196.0
+        ``latency_history_count``, how many entries
+        exactly the filtered view retains (0 when
+        empty, agreeing with GRAPH's ``count``), and
         the threshold and cap. An empty history means no slow
         call is retained on that node, not that none ever
         happened: fast calls never enter the ring, older
@@ -11500,9 +11503,11 @@ def latency_history(node_addr: tuple[str, int], events=None,
     ``latency_history_from_at`` /
     ``latency_history_to_at``, the retained span of
     exactly the filtered entries in Unix seconds (both
-    None when empty), and
-    the threshold
-    and cap. Empty means no slow call is retained there,
+    None when empty), since v0.196.0
+    ``latency_history_count``, how many entries
+    exactly the filtered view retains (0 when
+    empty), and the threshold and cap. Empty means
+    no slow call is retained there,
     not that none ever happened. Node-local, like
     ``latency_latest``: a follower reports its own slow
     calls instead of redirecting, so this is how when each

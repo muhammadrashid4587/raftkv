@@ -9937,3 +9937,44 @@ entries left in `log.jsonl` are dropped by their index on reload.
   its entries, mirroring GRAPH's `count`, so how
   many slow calls are retained is readable without
   counting every call.
+  Since v0.196.0 the HISTORY reply carries that
+  entry count beside its entries too: a top-level
+  `latency_history_count`, how many entries exactly
+  the filtered view retains, 0 on an empty ring and
+  never past the history cap, so how many slow calls
+  are retained is readable without counting every
+  call. It mirrors GRAPH's `count` and agrees with
+  it for the same filter — both count the same
+  filtered ring — and it bounds the headlines beside
+  it: `latency_history_failed_calls` and the
+  `latency_history_errors` values never exceed it.
+  Fast calls still never enter the ring, so they
+  never inflate the count, node-local and pure-read
+  like the rest of LATENCY, LATENCY RESET clears it
+  with the ring, and nothing is appended to the log.
+  The CLI needs no new spelling and is unchanged:
+  `latency history` still prints the entries as
+  JSON, so existing JSON consumers keep parsing it;
+  the count rides the wire reply for sessions and
+  raw clients.
+  `tests/test_latency_history_count.py` proves it:
+  node-level empty ring reading 0 beside a count
+  agreeing with the entries and GRAPH, the events
+  filter counting only what it keeps, and a fast
+  call staying out; and cluster-level seeded slow
+  calls over the wire, through a session and the
+  CLI's JSON entries, a named RESET dropping that
+  op's entries from the count, logging nothing. The
+  honest limit is the figure it inherits: the count
+  says how many slow calls are retained, not how
+  many ever happened — older ones fall off the ring
+  at the cap, which is what the threshold and cap
+  beside it are for. The roadmap is exhausted again,
+  so the next real thing is a new roadmap item
+  grounded in this project's purpose, proposed by
+  the next run — candidate: a top-level total
+  handler time (`latency_history_total_us`) in the
+  LATENCY HISTORY reply beside its entries, summing
+  the filtered entries' `elapsed_us`, so the retained
+  slow calls' combined handler time is readable
+  without scanning every call.
