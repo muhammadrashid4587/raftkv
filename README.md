@@ -9978,3 +9978,43 @@ entries left in `log.jsonl` are dropped by their index on reload.
   the filtered entries' `elapsed_us`, so the retained
   slow calls' combined handler time is readable
   without scanning every call.
+  Since v0.197.0 the HISTORY reply carries that
+  total handler time beside its entries too: a
+  top-level `latency_history_total_us`, the sum of
+  the filtered entries' `elapsed_us`, 0 on an empty
+  ring and never below `latency_history_peak_us` on
+  a non-empty one, so the retained slow calls'
+  combined handler time is readable without
+  scanning every call — and with
+  `latency_history_count` beside it, their mean
+  handler time is one division away. Fast calls
+  still never enter the ring, so they never inflate
+  the total, node-local and pure-read like the rest
+  of LATENCY, LATENCY RESET clears it with the
+  ring, and nothing is appended to the log. The CLI
+  needs no new spelling and is unchanged: `latency
+  history` still prints the entries as JSON, so
+  existing JSON consumers keep parsing it; the
+  total rides the wire reply for sessions and raw
+  clients.
+  `tests/test_latency_history_total.py` proves it:
+  node-level empty ring reading 0 beside a total
+  agreeing with the entries' own sum and bounded by
+  the peak and count beside it, the events filter
+  summing only what it keeps, and a fast call
+  staying out; and cluster-level seeded slow calls
+  over the wire, through a session and the CLI's
+  JSON entries, a named RESET dropping that op's
+  entries from the total, logging nothing. The
+  honest limit is the figure it inherits: the total
+  sums only the retained slow calls, not every
+  call's handler time — older ones fall off the
+  ring at the cap, and fast calls never enter it.
+  The roadmap is exhausted again, so the next real
+  thing is a new roadmap item grounded in this
+  project's purpose, proposed by the next run —
+  candidate: a top-level `total_us` in the LATENCY
+  GRAPH reply beside its `count` and `peak_us`,
+  mirroring HISTORY's `latency_history_total_us`,
+  so the graphed ring's combined handler time is
+  readable without summing its buckets.

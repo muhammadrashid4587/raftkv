@@ -2004,7 +2004,10 @@ class RaftNode:
         ``to_at``, and since v0.196.0
         ``latency_history_count``, how many entries
         exactly this filtered view retains, mirroring
-        GRAPH's ``count``."""
+        GRAPH's ``count``, and since v0.197.0
+        ``latency_history_total_us``, the summed handler
+        time over exactly these filtered entries (see
+        _latency_total_us)."""
         if events:
             wanted = {e.lower() for e in events}
             return [dict(entry)
@@ -2062,6 +2065,19 @@ class RaftNode:
         way."""
         return max((e["elapsed_us"] for e in entries),
                    default=0)
+
+    @staticmethod
+    def _latency_total_us(entries) -> int:
+        """The total handler time over retained slow
+        calls: the sum of their ``elapsed_us``, 0 on an
+        empty ring — so the retained slow calls'
+        combined handler time is readable without
+        scanning every call, and with the count beside
+        it their mean handler time is one division
+        away. Never below the peak on a non-empty ring.
+        Serves the HISTORY reply's
+        ``latency_history_total_us`` (v0.197.0)."""
+        return sum(e["elapsed_us"] for e in entries)
 
     @staticmethod
     def _latency_span(entries) -> tuple:
@@ -5188,7 +5204,11 @@ class RaftNode:
         exactly the filtered view retains (0 on an
         empty ring, never past LATENCY_HISTORY_MAX,
         agreeing with GRAPH's ``count`` for the same
-        filter), and the threshold and cap, so an
+        filter), since v0.197.0
+        ``latency_history_total_us``, the summed handler
+        time over exactly the filtered entries (0 on an
+        empty ring, never below the peak otherwise),
+        and the threshold and cap, so an
         empty reply is readable
         as no slow call retained, not none ever. RESET
         clears the ring with the table: a full reset
@@ -5280,6 +5300,8 @@ class RaftNode:
                     self._latency_span(entries)
                 reply["latency_history_count"] = \
                     len(entries)
+                reply["latency_history_total_us"] = \
+                    self._latency_total_us(entries)
                 reply["latency_history_threshold_us"] = \
                     LATENCY_HISTORY_THRESHOLD_US
                 reply["latency_history_max"] = \

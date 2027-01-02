@@ -4090,7 +4090,10 @@ class Session:
         ``from_at`` / ``to_at``), since v0.196.0
         ``latency_history_count``, how many entries
         exactly the filtered view retains (0 when
-        empty, agreeing with GRAPH's ``count``), and
+        empty, agreeing with GRAPH's ``count``), since
+        v0.197.0 ``latency_history_total_us``, the
+        summed handler time over exactly the filtered
+        entries (0 when empty), and
         the threshold and cap. An empty history means no slow
         call is retained on that node, not that none ever
         happened: fast calls never enter the ring, older
@@ -11506,6 +11509,9 @@ def latency_history(node_addr: tuple[str, int], events=None,
     None when empty), since v0.196.0
     ``latency_history_count``, how many entries
     exactly the filtered view retains (0 when
+    empty), since v0.197.0
+    ``latency_history_total_us``, the summed handler
+    time over exactly the filtered entries (0 when
     empty), and the threshold and cap. Empty means
     no slow call is retained there,
     not that none ever happened. Node-local, like
